@@ -239,5 +239,27 @@ MIIEowIBAAKCAQEA0Y...
     const ranges = findSecretRanges(complex);
     expect(ranges.length).toBeGreaterThanOrEqual(1);
   });
+
+  it('preserves OSC BEL and ST terminators when masking KeyValueSecret values (D-P0-03)', () => {
+    const osc633Bel = '\x1b]633;E;export API_KEY=supersecret1234\x07';
+    const resBel = maskSecrets(osc633Bel);
+    expect(resBel.count).toBe(1);
+    expect(resBel.maskedText.endsWith('\x07')).toBe(true);
+    expect(resBel.maskedText).not.toContain('supersecret1234');
+    expect(resBel.maskedText).toContain('••••••••[REDACTED]\x07');
+
+    const osc633St = '\x1b]633;E;export API_KEY=supersecret1234\x1b\\';
+    const resSt = maskSecrets(osc633St);
+    expect(resSt.count).toBe(1);
+    expect(resSt.maskedText.endsWith('\x1b\\')).toBe(true);
+    expect(resSt.maskedText).not.toContain('supersecret1234');
+    expect(resSt.maskedText).toContain('••••••••[REDACTED]\x1b\\');
+
+    const osc7Bel = '\x1b]7;file://localhost/home/user/token=abcdefghij\x07';
+    const resOsc7 = maskSecrets(osc7Bel);
+    expect(resOsc7.count).toBe(1);
+    expect(resOsc7.maskedText.endsWith('\x07')).toBe(true);
+    expect(resOsc7.maskedText).not.toContain('abcdefghij');
+  });
 });
 
