@@ -761,6 +761,28 @@ impl PtyManager {
         }
     }
 
+    pub async fn mark_shell_integration_fallback(
+        &self,
+        session_id: &str,
+        reason: String,
+    ) -> Result<ShellIntegrationStatus, String> {
+        let mut sessions = self.sessions.lock().await;
+        if let Some(session) = sessions.get_mut(session_id) {
+            if session.shell_integration_status.state == ShellIntegrationState::Active {
+                session.shell_integration_status.state = ShellIntegrationState::Fallback;
+                let trimmed = reason.trim();
+                session.shell_integration_status.reason = if trimmed.is_empty() {
+                    Some("Shell integration fell back at runtime".to_string())
+                } else {
+                    Some(trimmed.to_string())
+                };
+            }
+            Ok(session.shell_integration_status.clone())
+        } else {
+            Err("Session not found".to_string())
+        }
+    }
+
     pub async fn start_pty(&self, session_id: &str) -> Result<(), String> {
         let sessions = self.sessions.lock().await;
         if let Some(session) = sessions.get(session_id) {
@@ -854,6 +876,21 @@ impl PtyManager {
                 }
             }
             Ok(session.last_known_cwd.clone())
+        } else {
+            Err("Session not found".to_string())
+        }
+    }
+
+    pub async fn update_cwd(
+        &self,
+        session_id: &str,
+        candidate_cwd: &str,
+    ) -> Result<String, String> {
+        let validated = validate_cwd_candidate(candidate_cwd)?;
+        let mut sessions = self.sessions.lock().await;
+        if let Some(session) = sessions.get_mut(session_id) {
+            session.last_known_cwd = validated.clone();
+            Ok(validated)
         } else {
             Err("Session not found".to_string())
         }
@@ -1571,6 +1608,37 @@ pub fn git_pull(path_str: &str, restrict_to_github: bool) -> Result<String, Stri
     }
 }
 
+/// Validates and normalizes an OSC 7 / session CWD candidate path before updating state.
+pub fn validate_cwd_candidate(raw_cwd: &str) -> Result<String, String> {
+    if raw_cwd.is_empty() || raw_cwd.len() > 4096 {
+        return Err("Invalid CWD length".to_string());
+    }
+    if raw_cwd.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("CWD contains control characters".to_string());
+    }
+    let path = std::path::Path::new(raw_cwd);
+    if !path.is_absolute() {
+        return Err("CWD must be an absolute path".to_string());
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("CWD must not contain parent traversal".to_string());
+    }
+    let meta = std::fs::metadata(path).map_err(|e| format!("Invalid CWD directory: {}", e))?;
+    if !meta.is_dir() {
+        return Err("CWD path is not a directory".to_string());
+    }
+
+    let trimmed = raw_cwd.trim_end_matches('/');
+    if trimmed.is_empty() {
+        Ok("/".to_string())
+    } else {
+        Ok(trimmed.to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1906,5 +1974,83 @@ mod tests {
             !file_path.exists(),
             "Temporary file must be deleted upon inlining!"
         );
+    }
+
+    #[test]
+    fn test_validate_cwd_candidate_accepts_existing_dir_and_normalizes_trailing_slash() {
+        let base = std::env::temp_dir().join(format!(
+            "waddle_cwd_valid_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let hidden_dir = base.join("..hidden");
+        std::fs::create_dir_all(&hidden_dir).unwrap();
+
+        let with_slash = format!("{}/", base.display());
+        assert_eq!(
+            validate_cwd_candidate(&with_slash).unwrap(),
+            base.to_string_lossy()
+        );
+        assert_eq!(
+            validate_cwd_candidate(&hidden_dir.to_string_lossy()).unwrap(),
+            hidden_dir.to_string_lossy()
+        );
+        assert_eq!(validate_cwd_candidate("/").unwrap(), "/");
+        assert_eq!(validate_cwd_candidate("///").unwrap(), "/");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_validate_cwd_candidate_rejects_invalid_and_missing_paths() {
+        let base = std::env::temp_dir().join(format!(
+            "waddle_cwd_invalid_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let file_path = base.join("not_a_dir.txt");
+        std::fs::write(&file_path, "hello").unwrap();
+
+        assert!(validate_cwd_candidate("").is_err());
+        assert!(validate_cwd_candidate("relative/path").is_err());
+        assert!(validate_cwd_candidate("/tmp/../etc").is_err());
+        assert!(validate_cwd_candidate("/tmp/a\x07b").is_err());
+        assert!(validate_cwd_candidate(&format!("/{}", "a".repeat(5000))).is_err());
+        assert!(validate_cwd_candidate(&base.join("does_not_exist").to_string_lossy()).is_err());
+        assert!(validate_cwd_candidate(&file_path.to_string_lossy()).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn test_pty_manager_update_cwd_unknown_session_errors() {
+        let mgr = PtyManager::new();
+        let dir =
+            std::env::temp_dir().join(format!("waddle_cwd_sess_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let err = mgr
+            .update_cwd("missing-session", &dir.to_string_lossy())
+            .await
+            .unwrap_err();
+        assert!(err.contains("Session not found"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_pty_manager_shell_integration_nonce_and_fallback_unknown_session_errors() {
+        let mgr = PtyManager::new();
+
+        let nonce_err = mgr
+            .get_shell_integration_nonce("missing-session")
+            .await
+            .unwrap_err();
+        assert!(nonce_err.contains("Session not found"));
+
+        let fb_err = mgr
+            .mark_shell_integration_fallback("missing-session", "no osc".to_string())
+            .await
+            .unwrap_err();
+        assert!(fb_err.contains("Session not found"));
     }
 }

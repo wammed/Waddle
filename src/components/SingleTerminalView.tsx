@@ -20,11 +20,12 @@ import {
   Trash2,
 } from 'lucide-react';
 import { THEMES } from '../theme';
-import { AppConfig, TerminalPaneInfo, GitStatus } from '../types';
+import { AppConfig, TerminalPaneInfo } from '../types';
 import { TauriApi } from '../services/tauriApi';
 import { useI18n } from '../i18n';
 import { KittyGraphicsManager } from '../services/kittyGraphics';
 import { maskSecrets } from '../services/secretMasker';
+import { attachOscHandlers, OscExecutionTracker } from '../services/oscParser';
 import { sessionHistory } from '../services/sessionHistory';
 import { TerminalOverlayScrollbar } from './TerminalOverlayScrollbar';
 import { writeClipboardText, readClipboardText } from '../services/clipboardService';
@@ -38,6 +39,7 @@ interface SingleTerminalViewProps {
   isZoomed?: boolean;
   isResizing?: boolean;
   config: AppConfig;
+  localHostname?: string | null;
   slotClassName?: string;
   onFocus: () => void;
   onClose: () => void;
@@ -55,6 +57,7 @@ export const SingleTerminalView: React.FC<SingleTerminalViewProps> = ({
   isZoomed = false,
   isResizing = false,
   config,
+  localHostname = null,
   slotClassName = '',
   onFocus,
   onClose,
@@ -133,6 +136,22 @@ export const SingleTerminalView: React.FC<SingleTerminalViewProps> = ({
   isActivePaneRef.current = isActivePane;
   const isResizingRef = useRef(isResizing);
   isResizingRef.current = isResizing;
+  const paneCwdRef = useRef<string>(pane.cwd);
+  useEffect(() => {
+    paneCwdRef.current = pane.cwd;
+  }, [pane.cwd]);
+  const oscTrackerRef = useRef<OscExecutionTracker | null>(null);
+  const localHostnameRef = useRef<string | null>(localHostname ?? null);
+  useEffect(() => {
+    localHostnameRef.current = localHostname ?? null;
+    oscTrackerRef.current?.setLocalHostname(localHostname ?? null);
+  }, [localHostname]);
+  const oscCwdObservedRef = useRef<boolean>(false);
+  const cwdRequestSeqRef = useRef<number>(0);
+  const gitEnabledRef = useRef<boolean>(config.git?.enabled !== false);
+  gitEnabledRef.current = config.git?.enabled !== false;
+  const shellIntegrationRef = useRef(pane.shellIntegration);
+  shellIntegrationRef.current = pane.shellIntegration;
 
   const focusTerminal = useCallback(() => {
     if (termRef.current) {
@@ -310,6 +329,77 @@ export const SingleTerminalView: React.FC<SingleTerminalViewProps> = ({
         console.warn('Failed to initialize KittyGraphicsManager:', err);
       }
     }
+
+    const refreshGitForCwd = async (targetCwd: string, reqSeq: number) => {
+      if (!gitEnabledRef.current) return;
+      try {
+        const gitStatus = await TauriApi.getGitStatus(targetCwd);
+        if (reqSeq !== cwdRequestSeqRef.current) return;
+        onUpdatePaneRef.current({ gitStatus });
+      } catch {
+        // ignore
+      }
+    };
+
+    const applyVerifiedCwd = async (verifiedCwd: string, reqSeq: number) => {
+      if (reqSeq !== cwdRequestSeqRef.current) return;
+      paneCwdRef.current = verifiedCwd;
+      const parts = verifiedCwd.split('/').filter(Boolean);
+      const folderName = parts[parts.length - 1] || '/';
+      if (gitEnabledRef.current) {
+        onUpdatePaneRef.current({
+          cwd: verifiedCwd,
+          title: folderName,
+        });
+        await refreshGitForCwd(verifiedCwd, reqSeq);
+      } else {
+        onUpdatePaneRef.current({
+          cwd: verifiedCwd,
+          title: folderName,
+          gitStatus: {
+            is_repo: false,
+            modified_count: 0,
+            untracked_count: 0,
+            staged_count: 0,
+            conflicted_count: 0,
+            ahead: 0,
+            behind: 0,
+            files: [],
+          },
+        });
+      }
+    };
+
+    // Initialize common OSC 133 / 633;E / 7 parser & execution tracker (Step 1.2 + Step 1.6 + Step 1.7)
+    const oscTracker = new OscExecutionTracker({
+      localHostname: localHostnameRef.current,
+      callbacks: {
+        onCwdChange: (event) => {
+          const reqSeq = ++cwdRequestSeqRef.current;
+          void TauriApi.updateSessionCwd(pane.sessionId, event.cwd).then((validated) => {
+            if (!validated || reqSeq !== cwdRequestSeqRef.current) return;
+            oscCwdObservedRef.current = true;
+            void applyVerifiedCwd(validated, reqSeq);
+          });
+        },
+        onFallbackChanged: (oscSupported) => {
+          if (oscSupported) return;
+          const current = shellIntegrationRef.current;
+          if (!current || current.state !== 'active') return;
+          const reason = 'No OSC 133 markers observed; fell back to legacy tracking';
+          const nextStatus = {
+            ...current,
+            state: 'fallback' as const,
+            reason,
+          };
+          shellIntegrationRef.current = nextStatus;
+          onUpdatePaneRef.current({ shellIntegration: nextStatus });
+          void TauriApi.markShellIntegrationFallback(pane.sessionId, reason);
+        },
+      },
+    });
+    oscTrackerRef.current = oscTracker;
+    const oscDisposable = attachOscHandlers(term, oscTracker, { consumeOnly: true });
 
     // Instant focus on terminal immediately upon opening
     term.focus();
@@ -494,32 +584,17 @@ export const SingleTerminalView: React.FC<SingleTerminalViewProps> = ({
       }
     }, 60);
 
-    // CWD and Git status fetcher
+    // CWD and Git status fetcher (uses /proc/<pid>/cwd fallback when OSC 7 has not arrived)
     const fetchCwdAndGit = async () => {
       if (document.hidden || !isTabActiveRef.current) return;
       try {
+        if (oscCwdObservedRef.current && paneCwdRef.current) {
+          await refreshGitForCwd(paneCwdRef.current, cwdRequestSeqRef.current);
+          return;
+        }
         const cwd = await TauriApi.getSessionCwd(pane.sessionId);
         if (cwd) {
-          let gitStatus: GitStatus = {
-            is_repo: false,
-            modified_count: 0,
-            untracked_count: 0,
-            staged_count: 0,
-            conflicted_count: 0,
-            ahead: 0,
-            behind: 0,
-            files: [],
-          };
-          if (config.git?.enabled !== false) {
-            gitStatus = await TauriApi.getGitStatus(cwd);
-          }
-          const parts = cwd.split('/').filter(Boolean);
-          const folderName = parts[parts.length - 1] || '/';
-          onUpdatePaneRef.current({
-            cwd,
-            title: folderName,
-            gitStatus,
-          });
+          await applyVerifiedCwd(cwd, ++cwdRequestSeqRef.current);
         }
       } catch (err) {
         // ignore
@@ -549,11 +624,12 @@ export const SingleTerminalView: React.FC<SingleTerminalViewProps> = ({
           const executedCmd = inputLine.trim();
           lastCommandRef.current = executedCmd;
           commandOutputStartIndexRef.current = outputBufferRef.current.length;
+          oscTracker.noteManualCommandInput(executedCmd);
           onUpdatePaneRef.current({ lastCommand: executedCmd });
           try {
             sessionHistory.addRecord({
               command: executedCmd,
-              cwd: pane.cwd || '~',
+              cwd: paneCwdRef.current || '~',
               paneId: pane.id,
             });
           } catch {
@@ -594,6 +670,7 @@ export const SingleTerminalView: React.FC<SingleTerminalViewProps> = ({
     });
 
     // Listen to PTY output
+    let disposed = false;
     let unlistenOutput: (() => void) | undefined;
     let unlistenExit: (() => void) | undefined;
     let ptyOutputDebounce: ReturnType<typeof setTimeout> | null = null;
@@ -615,6 +692,8 @@ export const SingleTerminalView: React.FC<SingleTerminalViewProps> = ({
         if (config.terminal.mask_secrets !== false && textToWrite.length <= 16000) {
           textToWrite = maskSecrets(textToWrite).maskedText;
         }
+        // Drive OSC 133/633;E/7 execution tracker at exact chunk boundaries without mutating xterm stream
+        oscTracker.feedPtyOutput(textToWrite);
 
         // Flow control: use xterm.js drain callback to resume PTY reading when backpressure clears
         term.write(textToWrite, () => {
@@ -650,10 +729,22 @@ export const SingleTerminalView: React.FC<SingleTerminalViewProps> = ({
           fetchCwdAndGit();
         }, 300);
       }
-    }).then((unlisten) => {
+    }).then(async (unlisten) => {
+      if (disposed) {
+        unlisten();
+        return;
+      }
       unlistenOutput = unlisten;
-      // Start streaming now that frontend listener is ready
-      TauriApi.startPty(pane.sessionId);
+      if (shellIntegrationRef.current?.state === 'active') {
+        const nonce = await TauriApi.getShellIntegrationNonce(pane.sessionId);
+        if (!disposed && nonce) {
+          oscTracker.setExpectedNonce(nonce);
+        }
+      }
+      if (!disposed) {
+        // Start streaming now that frontend listener and expectedNonce are ready
+        TauriApi.startPty(pane.sessionId);
+      }
     });
 
     TauriApi.onPtyExit(pane.sessionId, () => {
@@ -687,6 +778,7 @@ export const SingleTerminalView: React.FC<SingleTerminalViewProps> = ({
     resizeObserver.observe(containerRef.current);
 
     return () => {
+      disposed = true;
       if (resizeRafId !== null) {
         cancelAnimationFrame(resizeRafId);
       }
@@ -706,6 +798,10 @@ export const SingleTerminalView: React.FC<SingleTerminalViewProps> = ({
         kittyManager.dispose();
         kittyManagerRef.current = null;
       }
+      cwdRequestSeqRef.current += 1;
+      oscTrackerRef.current = null;
+      oscCwdObservedRef.current = false;
+      oscDisposable.dispose();
       try {
         term.dispose();
       } catch (e) {

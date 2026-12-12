@@ -119,6 +119,15 @@ export const TauriApi = {
     return await invoke<string>('get_session_cwd', { sessionId });
   },
 
+  async updateSessionCwd(sessionId: string, cwd: string): Promise<string | null> {
+    if (!isTauri()) return cwd;
+    try {
+      return await invoke<string>('update_session_cwd', { sessionId, cwd });
+    } catch {
+      return null;
+    }
+  },
+
   async getShellIntegrationStatus(sessionId?: string): Promise<ShellIntegrationStatus> {
     if (!isTauri()) {
       return {
@@ -129,6 +138,30 @@ export const TauriApi = {
       };
     }
     return await invoke<ShellIntegrationStatus>('get_shell_integration_status', { sessionId });
+  },
+
+  async getShellIntegrationNonce(sessionId: string): Promise<string | null> {
+    if (!isTauri()) return null;
+    try {
+      return await invoke<string | null>('get_shell_integration_nonce', { sessionId });
+    } catch {
+      return null;
+    }
+  },
+
+  async markShellIntegrationFallback(
+    sessionId: string,
+    reason: string
+  ): Promise<ShellIntegrationStatus | null> {
+    if (!isTauri()) return null;
+    try {
+      return await invoke<ShellIntegrationStatus>('mark_shell_integration_fallback', {
+        sessionId,
+        reason,
+      });
+    } catch {
+      return null;
+    }
   },
 
   async getGitStatus(path: string): Promise<GitStatus> {

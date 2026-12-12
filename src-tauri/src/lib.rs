@@ -85,6 +85,29 @@ async fn get_shell_integration_status(
 }
 
 #[tauri::command]
+async fn get_shell_integration_nonce(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<Option<String>, String> {
+    state
+        .pty_manager
+        .get_shell_integration_nonce(&session_id)
+        .await
+}
+
+#[tauri::command]
+async fn mark_shell_integration_fallback(
+    state: State<'_, AppState>,
+    session_id: String,
+    reason: String,
+) -> Result<ShellIntegrationStatus, String> {
+    state
+        .pty_manager
+        .mark_shell_integration_fallback(&session_id, reason)
+        .await
+}
+
+#[tauri::command]
 async fn start_pty(state: State<'_, AppState>, session_id: String) -> Result<(), String> {
     state.pty_manager.start_pty(&session_id).await
 }
@@ -164,6 +187,15 @@ async fn close_pty(state: State<'_, AppState>, session_id: String) -> Result<(),
 #[tauri::command]
 async fn get_session_cwd(state: State<'_, AppState>, session_id: String) -> Result<String, String> {
     state.pty_manager.get_cwd(&session_id).await
+}
+
+#[tauri::command]
+async fn update_session_cwd(
+    state: State<'_, AppState>,
+    session_id: String,
+    cwd: String,
+) -> Result<String, String> {
+    state.pty_manager.update_cwd(&session_id, &cwd).await
 }
 
 // --- AI Commands (Ollama) ---
@@ -317,7 +349,10 @@ pub fn run() {
             resize_pty,
             close_pty,
             get_session_cwd,
+            update_session_cwd,
             get_shell_integration_status,
+            get_shell_integration_nonce,
+            mark_shell_integration_fallback,
             get_git_status,
             git_stage_file,
             git_unstage_file,

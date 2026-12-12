@@ -455,6 +455,7 @@ export function App() {
                   tab={tab}
                   config={config}
                   isActive={tab.id === activeTabId}
+                  localHostname={systemInfo?.hostname ?? null}
                   onSelectPane={handleSelectPane}
                   onClosePane={handleClosePane}
                   onToggleZoomPane={handleToggleZoomPane}
