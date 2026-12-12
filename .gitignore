@@ -13,3 +13,4 @@ playwright-report/
 docs/TEST*
 docs/Waddle*
 docs.phase0/
+docs/DECISIONS.md
