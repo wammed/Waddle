@@ -7,6 +7,7 @@ pub mod fs_ops;
 pub mod git_ops;
 pub mod kitty;
 pub mod pty;
+pub mod shell_integration;
 pub mod system;
 
 use ai::{
@@ -14,7 +15,8 @@ use ai::{
 };
 use command_policy::{CommandPolicy, CommandPolicyEvaluation, PolicyAction};
 use config::ConfigManager;
-use pty::{PtyManager, PtySessionInfo};
+use pty::{PtyCreateOptions, PtyManager, PtySessionInfo};
+use shell_integration::{ShellIntegrationManager, ShellIntegrationStatus};
 use tauri::{AppHandle, State};
 
 pub use clipboard_ops::*;
@@ -31,6 +33,7 @@ pub struct AppState {
     pub pty_manager: PtyManager,
     pub config_manager: ConfigManager,
     pub ai_client: AiClient,
+    pub shell_integration_manager: ShellIntegrationManager,
 }
 
 // --- PTY Commands ---
@@ -44,10 +47,41 @@ async fn create_pty(
     cwd: Option<String>,
     shell: Option<String>,
 ) -> Result<PtySessionInfo, String> {
+    let mode = state.config_manager.load().terminal.shell_integration;
     state
         .pty_manager
-        .create_pty(app, rows, cols, cwd, shell)
+        .create_pty(
+            app,
+            PtyCreateOptions {
+                rows,
+                cols,
+                cwd,
+                shell,
+            },
+            &state.shell_integration_manager,
+            mode,
+        )
         .await
+}
+
+#[tauri::command]
+async fn get_shell_integration_status(
+    state: State<'_, AppState>,
+    session_id: Option<String>,
+) -> Result<ShellIntegrationStatus, String> {
+    if let Some(sid) = session_id {
+        if let Ok(status) = state.pty_manager.get_shell_integration_status(&sid).await {
+            return Ok(status);
+        }
+    }
+    let terminal_cfg = state.config_manager.load().terminal;
+    let default_shell = terminal_cfg
+        .shell
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string()));
+    Ok(state
+        .shell_integration_manager
+        .effective_status(&default_shell, terminal_cfg.shell_integration))
 }
 
 #[tauri::command]
@@ -258,6 +292,7 @@ pub fn run() {
     let pty_manager = PtyManager::new();
     let config_manager = ConfigManager::new();
     let ai_client = AiClient::new();
+    let shell_integration_manager = ShellIntegrationManager::new();
 
     // Clean up stale autosaves (> 7 days) on startup
     let _ = clean_stale_autosaves(AUTOSAVE_STALE_SECS);
@@ -266,6 +301,7 @@ pub fn run() {
         pty_manager,
         config_manager,
         ai_client,
+        shell_integration_manager,
     };
 
     tauri::Builder::default()
@@ -281,6 +317,7 @@ pub fn run() {
             resize_pty,
             close_pty,
             get_session_cwd,
+            get_shell_integration_status,
             get_git_status,
             git_stage_file,
             git_unstage_file,

@@ -163,4 +163,37 @@ describe('SettingsModal - About / Licenses Section', () => {
 
     expect(html).toContain('Waddle 設定 &amp; ライセンス');
   });
+
+  it('renders Shell Integration toggle checked by default (D-A1 auto) and unchecked when off', () => {
+    const htmlDefault = renderToStaticMarkup(
+      <SettingsModal
+        isOpen={true}
+        onClose={() => {}}
+        config={mockConfigEn}
+        onSaveConfig={() => {}}
+      />
+    );
+    expect(htmlDefault).toContain('data-testid="settings-shell-integration-toggle"');
+    expect(htmlDefault).toContain('Shell Integration (auto / off)');
+    expect(htmlDefault).toMatch(
+      /data-testid="settings-shell-integration-toggle"[^>]*checked=""/
+    );
+
+    const offConfig: AppConfig = {
+      ...mockConfigJa,
+      terminal: { ...mockConfigJa.terminal, shell_integration: 'off' },
+    };
+    const htmlOff = renderToStaticMarkup(
+      <SettingsModal
+        isOpen={true}
+        onClose={() => {}}
+        config={offConfig}
+        onSaveConfig={() => {}}
+      />
+    );
+    expect(htmlOff).toContain('Shell Integration (コマンド計測・CWD 同期)');
+    expect(htmlOff).not.toMatch(
+      /data-testid="settings-shell-integration-toggle"[^>]*checked=""/
+    );
+  });
 });

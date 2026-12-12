@@ -1,3 +1,6 @@
+use crate::shell_integration::{
+    ShellIntegrationManager, ShellIntegrationMode, ShellIntegrationState, ShellIntegrationStatus,
+};
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -16,6 +19,15 @@ pub struct PtySessionInfo {
     pub pid: u32,
     pub shell: String,
     pub cwd: String,
+    pub shell_integration: ShellIntegrationStatus,
+}
+
+#[derive(Debug, Clone)]
+pub struct PtyCreateOptions {
+    pub rows: u16,
+    pub cols: u16,
+    pub cwd: Option<String>,
+    pub shell: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
@@ -52,6 +64,8 @@ struct Session {
     alive: Arc<AtomicBool>,
     last_known_cwd: String,
     shell: String,
+    shell_integration_status: ShellIntegrationStatus,
+    shell_integration_nonce: Option<String>,
     start_tx: Arc<parking_lot::Mutex<Option<std::sync::mpsc::Sender<()>>>>,
     interrupt_requested: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
@@ -407,13 +421,17 @@ impl PtyManager {
     pub async fn create_pty(
         &self,
         app: AppHandle,
-        rows: u16,
-        cols: u16,
-        cwd: Option<String>,
-        shell: Option<String>,
+        opts: PtyCreateOptions,
+        shell_integration_manager: &ShellIntegrationManager,
+        shell_integration_mode: ShellIntegrationMode,
     ) -> Result<PtySessionInfo, String> {
-        self.create_pty_internal(Some(app), rows, cols, cwd, shell)
-            .await
+        self.create_pty_internal(
+            Some(app),
+            opts,
+            shell_integration_manager,
+            shell_integration_mode,
+        )
+        .await
     }
 
     pub async fn create_pty_headless(
@@ -423,17 +441,34 @@ impl PtyManager {
         cwd: Option<String>,
         shell: Option<String>,
     ) -> Result<PtySessionInfo, String> {
-        self.create_pty_internal(None, rows, cols, cwd, shell).await
+        let mgr = ShellIntegrationManager::new();
+        self.create_pty_internal(
+            None,
+            PtyCreateOptions {
+                rows,
+                cols,
+                cwd,
+                shell,
+            },
+            &mgr,
+            ShellIntegrationMode::Auto,
+        )
+        .await
     }
 
     pub async fn create_pty_internal(
         &self,
         app: Option<AppHandle>,
-        rows: u16,
-        cols: u16,
-        cwd: Option<String>,
-        shell: Option<String>,
+        opts: PtyCreateOptions,
+        shell_integration_manager: &ShellIntegrationManager,
+        shell_integration_mode: ShellIntegrationMode,
     ) -> Result<PtySessionInfo, String> {
+        let PtyCreateOptions {
+            rows,
+            cols,
+            cwd,
+            shell,
+        } = opts;
         let pty_system = native_pty_system();
         let pixel_width = cols.saturating_mul(9);
         let pixel_height = rows.saturating_mul(18);
@@ -456,17 +491,57 @@ impl PtyManager {
             _ => dirs::home_dir().unwrap_or_else(|| PathBuf::from("/")),
         };
 
-        let mut cmd = CommandBuilder::new(&shell_cmd);
-        cmd.cwd(&target_cwd);
-        cmd.env("TERM", "xterm-kitty");
-        cmd.env("COLORTERM", "truecolor");
-        cmd.env("WADDLE_TERMINAL", "1");
-        cmd.env("KITTY_WINDOW_ID", "1");
+        let mut launch_plan =
+            shell_integration_manager.prepare_launch(&shell_cmd, shell_integration_mode);
 
-        let child = pair
-            .slave
-            .spawn_command(cmd)
-            .map_err(|e| format!("Failed to spawn shell: {}", e))?;
+        let build_cmd = |plan: Option<&crate::shell_integration::ShellLaunchPlan>| {
+            let mut cmd = CommandBuilder::new(&shell_cmd);
+            cmd.cwd(&target_cwd);
+            cmd.env("TERM", "xterm-kitty");
+            cmd.env("COLORTERM", "truecolor");
+            cmd.env("WADDLE_TERMINAL", "1");
+            cmd.env("KITTY_WINDOW_ID", "1");
+            if let Some(p) = plan {
+                for arg in &p.args {
+                    cmd.arg(arg);
+                }
+                for (k, v) in &p.env_set {
+                    cmd.env(k, v);
+                }
+                for k in &p.env_remove {
+                    cmd.env_remove(k);
+                }
+            }
+            cmd
+        };
+
+        let child = if launch_plan.status.state == ShellIntegrationState::Active {
+            match pair.slave.spawn_command(build_cmd(Some(&launch_plan))) {
+                Ok(c) => c,
+                Err(first_err) => {
+                    eprintln!(
+                        "[ShellIntegration] Integrated spawn failed ({}), retrying plain shell",
+                        first_err
+                    );
+                    launch_plan.args.clear();
+                    launch_plan.env_set.clear();
+                    launch_plan.env_remove.clear();
+                    launch_plan.nonce = None;
+                    launch_plan.status.state = ShellIntegrationState::Fallback;
+                    launch_plan.status.reason = Some(format!(
+                        "Integrated launch failed, fell back to plain shell: {}",
+                        first_err
+                    ));
+                    pair.slave
+                        .spawn_command(build_cmd(None))
+                        .map_err(|e| format!("Failed to spawn shell: {}", e))?
+                }
+            }
+        } else {
+            pair.slave
+                .spawn_command(build_cmd(None))
+                .map_err(|e| format!("Failed to spawn shell: {}", e))?
+        };
 
         let pid = child.process_id().unwrap_or(0);
         let id = Uuid::new_v4().to_string();
@@ -643,6 +718,8 @@ impl PtyManager {
             alive,
             last_known_cwd: target_cwd.to_string_lossy().to_string(),
             shell: shell_cmd.clone(),
+            shell_integration_status: launch_plan.status.clone(),
+            shell_integration_nonce: launch_plan.nonce,
             start_tx,
             interrupt_requested,
             paused,
@@ -653,10 +730,35 @@ impl PtyManager {
             pid,
             shell: shell_cmd,
             cwd: session.last_known_cwd.clone(),
+            shell_integration: launch_plan.status,
         };
 
         self.sessions.lock().await.insert(id, session);
         Ok(session_info)
+    }
+
+    pub async fn get_shell_integration_status(
+        &self,
+        session_id: &str,
+    ) -> Result<ShellIntegrationStatus, String> {
+        let sessions = self.sessions.lock().await;
+        if let Some(session) = sessions.get(session_id) {
+            Ok(session.shell_integration_status.clone())
+        } else {
+            Err("Session not found".to_string())
+        }
+    }
+
+    pub async fn get_shell_integration_nonce(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<String>, String> {
+        let sessions = self.sessions.lock().await;
+        if let Some(session) = sessions.get(session_id) {
+            Ok(session.shell_integration_nonce.clone())
+        } else {
+            Err("Session not found".to_string())
+        }
     }
 
     pub async fn start_pty(&self, session_id: &str) -> Result<(), String> {

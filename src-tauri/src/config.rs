@@ -52,6 +52,8 @@ pub struct TerminalConfig {
     pub mask_secrets: bool,
     #[serde(default = "default_true")]
     pub watchdog_auto_analyze: bool,
+    #[serde(default)]
+    pub shell_integration: crate::shell_integration::ShellIntegrationMode,
 }
 
 fn default_background_image() -> Option<String> {
@@ -78,6 +80,7 @@ impl Default for TerminalConfig {
             background_blur: 0,
             mask_secrets: true,
             watchdog_auto_analyze: true,
+            shell_integration: crate::shell_integration::ShellIntegrationMode::Auto,
         }
     }
 }
@@ -566,5 +569,32 @@ mod tests {
         assert!(validate_wallpaper_file_path(real_png_path.to_str().unwrap()).is_ok());
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_terminal_config_shell_integration_default_and_serde() {
+        use crate::shell_integration::ShellIntegrationMode;
+
+        let default_cfg = TerminalConfig::default();
+        assert_eq!(default_cfg.shell_integration, ShellIntegrationMode::Auto);
+
+        let json_missing_field = r#"{
+            "font_family": "monospace",
+            "font_size": 14,
+            "theme": "waddle_dark",
+            "cursor_style": "block",
+            "cursor_blink": true,
+            "opacity": 0.95,
+            "scrollback": 10000
+        }"#;
+        let parsed: TerminalConfig = serde_json::from_str(json_missing_field).unwrap();
+        assert_eq!(parsed.shell_integration, ShellIntegrationMode::Auto);
+
+        let mut off_cfg = TerminalConfig::default();
+        off_cfg.shell_integration = ShellIntegrationMode::Off;
+        let serialized = serde_json::to_string(&off_cfg).unwrap();
+        assert!(serialized.contains("\"shell_integration\":\"off\""));
+        let round_trip: TerminalConfig = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(round_trip.shell_integration, ShellIntegrationMode::Off);
     }
 }

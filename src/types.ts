@@ -7,6 +7,20 @@ export interface AiConfig {
   enable_project_rules?: boolean;
 }
 
+export type ShellIntegrationMode = 'auto' | 'off';
+
+export type ShellKind = 'bash' | 'zsh' | 'fish' | 'unsupported';
+
+export type ShellIntegrationState = 'active' | 'disabled' | 'unsupported' | 'fallback';
+
+export interface ShellIntegrationStatus {
+  mode: ShellIntegrationMode;
+  shell_kind: ShellKind;
+  state: ShellIntegrationState;
+  script_dir?: string | null;
+  reason?: string | null;
+}
+
 export interface TerminalConfig {
   font_family: string;
   font_size: number;
@@ -21,6 +35,7 @@ export interface TerminalConfig {
   background_blur?: number;
   mask_secrets?: boolean;
   watchdog_auto_analyze?: boolean;
+  shell_integration?: ShellIntegrationMode;
 }
 
 export interface SessionCommandRecord {
@@ -122,6 +137,7 @@ export interface PtySessionInfo {
   pid: number;
   shell: string;
   cwd: string;
+  shell_integration?: ShellIntegrationStatus;
 }
 
 export interface GitFileEntry {
@@ -213,6 +229,7 @@ export interface TerminalPaneInfo {
   cwd: string;
   title: string;
   gitStatus: GitStatus;
+  shellIntegration?: ShellIntegrationStatus;
   lastCommand?: string;
   lastExitCode?: number;
   lastOutput?: string;

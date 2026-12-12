@@ -10,6 +10,7 @@ import {
   GitStatus,
   OllamaStatus,
   PtySessionInfo,
+  ShellIntegrationStatus,
   SystemInfo,
   TerminalContext,
   ProjectRulesInfo,
@@ -42,6 +43,12 @@ export const TauriApi = {
         pid: 1234,
         shell: '/bin/bash',
         cwd: '/home/user/workspace',
+        shell_integration: {
+          mode: 'auto',
+          shell_kind: 'bash',
+          state: 'fallback',
+          reason: 'Browser fallback mock mode',
+        },
       };
     }
     return await invoke<PtySessionInfo>('create_pty', {
@@ -110,6 +117,18 @@ export const TauriApi = {
   async getSessionCwd(sessionId: string): Promise<string> {
     if (!isTauri()) return '/home/user/workspace';
     return await invoke<string>('get_session_cwd', { sessionId });
+  },
+
+  async getShellIntegrationStatus(sessionId?: string): Promise<ShellIntegrationStatus> {
+    if (!isTauri()) {
+      return {
+        mode: 'auto',
+        shell_kind: 'bash',
+        state: 'fallback',
+        reason: 'Browser fallback mock mode',
+      };
+    }
+    return await invoke<ShellIntegrationStatus>('get_shell_integration_status', { sessionId });
   },
 
   async getGitStatus(path: string): Promise<GitStatus> {

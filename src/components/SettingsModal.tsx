@@ -1362,6 +1362,64 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </span>
               </label>
             </div>
+
+            {/* Shell Integration Mode Toggle (D-A1: default auto, D-C2: no user rc modification) */}
+            <div style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              padding: '12px 14px',
+              background: 'rgba(255, 255, 255, 0.02)',
+              border: '1px solid rgba(255, 255, 255, 0.06)',
+              borderRadius: '8px',
+              marginTop: '10px',
+            }}>
+              <div style={{ paddingRight: '16px' }}>
+                <div style={{ fontSize: '13px', fontWeight: 600, color: '#f8fafc', marginBottom: '4px' }}>
+                  {selectedLang === 'ja' ? 'Shell Integration (コマンド計測・CWD 同期)' : 'Shell Integration (auto / off)'}
+                </div>
+                <div style={{ fontSize: '12px', color: '#94a3b8', lineHeight: 1.5 }}>
+                  {selectedLang === 'ja'
+                    ? 'Bash / Zsh / Fish 起動時に専用統合スクリプトを注入し、.bashrc / .zshrc / config.fish は直接書き換えません（既定: auto、新規タブから適用）'
+                    : 'Injects Waddle scripts at shell startup without modifying .bashrc, .zshrc, or config.fish (default: auto, applies to new tabs/panes)'}
+                </div>
+              </div>
+              <label className="toggle-switch" style={{ position: 'relative', display: 'inline-block', width: '44px', height: '24px', flexShrink: 0 }}>
+                <input
+                  id="settings-shell-integration-toggle"
+                  data-testid="settings-shell-integration-toggle"
+                  type="checkbox"
+                  checked={(formData.terminal.shell_integration ?? 'auto') === 'auto'}
+                  onChange={(e) => {
+                    const nextMode = e.target.checked ? 'auto' : 'off';
+                    setFormData((prev) => ({
+                      ...prev,
+                      terminal: { ...prev.terminal, shell_integration: nextMode },
+                    }));
+                  }}
+                  style={{ opacity: 0, width: 0, height: 0 }}
+                />
+                <span style={{
+                  position: 'absolute',
+                  cursor: 'pointer',
+                  top: 0, left: 0, right: 0, bottom: 0,
+                  backgroundColor: (formData.terminal.shell_integration ?? 'auto') === 'auto' ? 'var(--accent)' : 'rgba(255, 255, 255, 0.2)',
+                  borderRadius: '24px',
+                  transition: '0.2s',
+                }}>
+                  <span style={{
+                    position: 'absolute',
+                    height: '18px',
+                    width: '18px',
+                    left: (formData.terminal.shell_integration ?? 'auto') === 'auto' ? '23px' : '3px',
+                    bottom: '3px',
+                    backgroundColor: '#fff',
+                    borderRadius: '50%',
+                    transition: '0.2s',
+                  }} />
+                </span>
+              </label>
+            </div>
           </div>
 
           {/* Git & GitHub Integration Section */}

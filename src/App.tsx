@@ -45,6 +45,7 @@ const DEFAULT_CONFIG: AppConfig = {
     background_image: 'preset_cyberpunk',
     background_opacity: 0.85,
     background_blur: 0,
+    shell_integration: 'auto',
   },
   git: {
     enabled: true,
@@ -504,6 +505,7 @@ export function App() {
         }
         config={config}
         systemInfo={systemInfo}
+        shellIntegration={activePane?.shellIntegration}
         onOpenAiCommand={() => setIsAiCommandOpen(true)}
         onOpenSettings={() => setIsSettingsOpen(true)}
         onToggleGitPopover={() => setIsGitPopoverOpen((prev) => !prev)}
