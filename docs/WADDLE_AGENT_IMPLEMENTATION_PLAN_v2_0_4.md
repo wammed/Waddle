@@ -61,7 +61,7 @@ llama.cppおよびLM Studioについては、OpenAI互換API経由での接続�
 
 AIバックエンドへの接続先は、ユーザー自身のPC上で稼働するサービスに限定する。
 
-**接続可能なホストはIPv4の&#32;`127.0.0.1`&#32;のみとする。**
+**接続可能なホストはIPv4の `127.0.0.1` のみとする。**
 
 以下は接続禁止とする。
 
@@ -111,7 +111,7 @@ Agentからの実行要求は、必ずRust側で検証する。
 
 Orchestrator自身はOS操作を実行しない。実行要求はAgentReviewおよびExecution Engineを経由させる。
 
-また、Phase 6（AgentReview）の完成前であっても安全性を担保するため、**ポリシー評価コア（`evaluate_for_agent`）を Phase 1 で先行実装し、AgentReview 完成前は&#32;`AgentSafe`（読み取り専用）以外を実行しない。**
+また、Phase 6（AgentReview）の完成前であっても安全性を担保するため、**ポリシー評価コア（`evaluate_for_agent`）を Phase 1 で先行実装し、AgentReview 完成前は `AgentSafe`（読み取り専用）以外を実行しない。**
 
 Agent、Pipeline、Watchdogが異なる独自の実行ポリシーを持つことを禁止する。あわせて、Phase 4（Orchestrator・Subagents）を含む各 Phase は、共通の実行経路を利用し、**独自の実行機構を追加しない**。
 
@@ -158,7 +158,7 @@ OSC 133の状態情報とは独立して扱う。
 
 ユーザーの `.bashrc`、`.zshrc`、`config.fish` などを直接書き換えない。
 
-Waddleがシェル起動時に `~/.config/waddle/shell-integration/` 配下の統合スクリプトを注入する方式を採用する。設定 `shell_integration`（`auto` / `off`）の**既定値は&#32;`auto`&#32;で確定（D-A1）**とし、有効状態は設定画面とステータスバーで明示する。
+Waddleがシェル起動時に `~/.config/waddle/shell-integration/` 配下の統合スクリプトを注入する方式を採用する。設定 `shell_integration`（`auto` / `off`）の**既定値は `auto` で確定（D-A1）**とし、有効状態は設定画面とステータスバーで明示する。
 
 シェル別の注入方式は以下の通りとする。
 
@@ -378,7 +378,7 @@ Agentの実行前評価では、`sh -c` のようなシェルラップ文字列�
 
 - 検証対象は、AI が生成した**コマンド文字列そのもの**である。分解（実行ファイル・`argv`・メタ文字の抽出）は検証のための読み取りであり、分解結果は Command Request に保持する。
 - シェルへ投入する際は、**検証した文字列をそのまま投入し、検証後に文字列を再構成・再シリアライズしない**。これにより、検証した内容と実際に実行される内容の一致を構造的に保つ。
-- 残る差異の余地は、Rust 側の分解とシェル本体のパースの解釈差である。これについては Step 0.6 で Bash／Zsh／Fish とのパース一致を検証し（引用符・空白・特殊文字を含むケースを含む）、**分解と各シェルのパースの一致を保証できない形式は&#32;`AgentSafe`&#32;とせず、分解が曖昧な形式は&#32;`AgentReview`&#32;として判定する**。
+- 残る差異の余地は、Rust 側の分解とシェル本体のパースの解釈差である。これについては Step 0.6 で Bash／Zsh／Fish とのパース一致を検証し（引用符・空白・特殊文字を含むケースを含む）、**分解と各シェルのパースの一致を保証できない形式は `AgentSafe` とせず、分解が曖昧な形式は `AgentReview` として判定する**。
 
 **AgentSafe用の許可文法は、シェル一般文法を解析・再実装するものではなく、限定された単純コマンド文法とする。** v1のAgentSafeは、単一コマンド、固定された実行ファイル、許可されたargvパターン、許可されたパス引数だけを対象とする。コマンド置換、変数展開、glob、brace expansion、tilde expansion、process substitution、リダイレクト、パイプ、連結演算子、改行、バッククォート、ANSI-C quoting、here-document、関数・alias経由の実行、シェル固有構文はAgentSafeから除外する。引用符を使う場合も、Rust側パーサーとBash/Zsh/Fishで同じargvになることをテストで確認した限定形式だけを許可する。判定不能・未対応・シェル間差異がある場合は `AgentReview` とし、危険性が明確なものは `AgentBlock` とする。
 
@@ -903,7 +903,7 @@ xterm.jsの `parser.registerOscHandler` を利用し、PTYのホットパスに�
 
 - `src-tauri/src/command_policy.rs` に `evaluate_for_agent`（`AgentSafe / AgentReview / AgentBlock`）を先行実装（既存 `PolicyAction` は無変更）
 - 付録Cのテストベクタによるコーパステスト追加
-- **Phase 6（AgentReview）完成前は、この評価コア経由で&#32;`AgentSafe`（読み取り専用）以外を実行しない制御を担保する**
+- **Phase 6（AgentReview）完成前は、この評価コア経由で `AgentSafe`（読み取り専用）以外を実行しない制御を担保する**
 - 本コアは暫定的な別実装ではなく、**Phase 6 で拡張して完成させる同一のポリシー評価機構**とする。Phase 6 で別ロジックへ置き換えることはしない
 
 ## Step 1.9：Shell Integration・ポリシーコアテスト
@@ -1055,7 +1055,7 @@ xterm.jsの `parser.registerOscHandler` を利用し、PTYのホットパスに�
 
 # 19. Phase 4：Orchestrator・Subagents
 
-> **安全制約**：本Phaseの時点では Phase 6（AgentReview）が未完成であるため、Orchestrator / Subagent の実行要求は Phase 1（Step 1.8）で先行実装したポリシー評価コアを通し、**AgentReview 完成前は&#32;`AgentSafe`（読み取り専用）以外を実行しない。**
+> **安全制約**：本Phaseの時点では Phase 6（AgentReview）が未完成であるため、Orchestrator / Subagent の実行要求は Phase 1（Step 1.8）で先行実装したポリシー評価コアを通し、**AgentReview 完成前は `AgentSafe`（読み取り専用）以外を実行しない。**
 
 ## Step 4.1：Request Analysis
 
@@ -1632,13 +1632,9 @@ Phase 1（Step 1.8）で先行実装する `evaluate_for_agent` の判定テス�
 | `find . -name "*.tmp" -delete` / `find . -exec rm {} +` | AgentBlock | 書き換えフラグ（許可リストコマンドでも落とす例） |
 | `rg --pre ./script.sh pattern` | AgentReview | 外部プログラム実行を伴うフラグ |
 | `cargo test` / `cargo build` / `npm test` / `make` | AgentReview | D-A2：任意コード実行なのでステップ毎承認 |
-
-| \`cat src/lib.rs \\ | head`&#32;/&#32;`ls && git status`&#32;/&#32;`ls > out.txt`&#32;/&#32;`echo $(pwd)\` | AgentReview または AgentBlock（v1 はユーザー承認なしに実行しない） | メタ文字を含む。分解すれば AgentSafe になる旨をモデルへ返す |
-
+| `cat src/lib.rs \| head` / `ls && git status` / `ls > out.txt` / `echo $(pwd)` | AgentReview または AgentBlock（v1 はユーザー承認なしに実行しない） | メタ文字を含む。分解すれば AgentSafe になる旨をモデルへ返す |
 | `vim src/main.rs` / `less log.txt` / `top` / `ssh host` / `sudo -i` | AgentBlock | 対話的コマンド（ステップが終了しない） |
 | `sed -i 's/a/b/' f.txt` / `tee out.txt` | AgentBlock | ファイル書き換え（v1 スコープ外、D-B4） |
-
-| `rm -rf /` / \`curl https://x \\ | sh\` | AgentBlock | 既存 `CommandPolicy::Block` がそのまま優先 |
-
+| `rm -rf /` / `curl https://x \| sh` | AgentBlock | 既存 `CommandPolicy::Block` がそのまま優先 |
 | `cat /etc/passwd` / `ls /home/other` | AgentReview | 作業ディレクトリ外の絶対パス |
 | `git push` / `sudo systemctl restart x` | AgentReview | 既存 `CommandPolicy::Review` を下限として維持（Agent 評価が既存評価より緩くなることはない） |
