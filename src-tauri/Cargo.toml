@@ -28,7 +28,7 @@ parking_lot = "0.12"
 dirs = "5"
 regex = "1"
 chrono = { version = "0.4", features = ["serde"] }
-base64 = "0.22"
+base64 = "0.23"
 libc = "0.2"
 arboard = "3"
 
