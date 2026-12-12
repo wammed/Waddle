@@ -6,6 +6,7 @@ pub mod editor_ops;
 pub mod execution_types;
 pub mod fs_ops;
 pub mod git_ops;
+pub mod history_store;
 pub mod kitty;
 pub mod pty;
 pub mod shell_integration;
@@ -16,6 +17,10 @@ use ai::{
 };
 use command_policy::{CommandPolicy, CommandPolicyEvaluation, PolicyAction};
 use config::ConfigManager;
+use execution_types::ExecutionRecord;
+use history_store::{
+    AgentAuditEntry, HistoryQuery, HistoryQueryResult, HistoryStats, HistoryStore,
+};
 use pty::{PtyCreateOptions, PtyManager, PtySessionInfo};
 use shell_integration::{ShellIntegrationManager, ShellIntegrationStatus};
 use tauri::{AppHandle, State};
@@ -35,6 +40,7 @@ pub struct AppState {
     pub config_manager: ConfigManager,
     pub ai_client: AiClient,
     pub shell_integration_manager: ShellIntegrationManager,
+    pub history_store: HistoryStore,
 }
 
 // --- PTY Commands ---
@@ -299,6 +305,71 @@ fn get_project_rules(
     Ok(ai::load_project_rules_info(&cwd, Some(&effective_lang)))
 }
 
+// --- Command History Commands ---
+
+#[tauri::command]
+fn history_upsert_record(
+    state: State<'_, AppState>,
+    record: ExecutionRecord,
+) -> Result<(), String> {
+    state.history_store.upsert_record(&record)
+}
+
+#[tauri::command]
+fn history_get_record(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<Option<ExecutionRecord>, String> {
+    state.history_store.get_record(&id)
+}
+
+#[tauri::command]
+fn history_query_records(
+    state: State<'_, AppState>,
+    query: HistoryQuery,
+) -> Result<HistoryQueryResult, String> {
+    state.history_store.query_records(&query)
+}
+
+#[tauri::command]
+fn history_delete_record(state: State<'_, AppState>, id: String) -> Result<bool, String> {
+    state.history_store.delete_record(&id)
+}
+
+#[tauri::command]
+fn history_delete_session_records(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<usize, String> {
+    state.history_store.delete_session_records(&session_id)
+}
+
+#[tauri::command]
+fn history_clear_records(state: State<'_, AppState>) -> Result<usize, String> {
+    state.history_store.clear_all_records()
+}
+
+#[tauri::command]
+fn history_get_stats(state: State<'_, AppState>) -> Result<HistoryStats, String> {
+    state.history_store.get_stats()
+}
+
+#[tauri::command]
+fn history_query_audit_log(
+    state: State<'_, AppState>,
+    run_id: Option<String>,
+    limit: Option<usize>,
+) -> Result<Vec<AgentAuditEntry>, String> {
+    state
+        .history_store
+        .query_audit_entries(run_id.as_deref(), limit)
+}
+
+#[tauri::command]
+fn history_clear_audit_log(state: State<'_, AppState>) -> Result<usize, String> {
+    state.history_store.clear_audit_log()
+}
+
 // --- Kitty Graphics Commands ---
 
 #[tauri::command]
@@ -326,6 +397,7 @@ pub fn run() {
     let config_manager = ConfigManager::new();
     let ai_client = AiClient::new();
     let shell_integration_manager = ShellIntegrationManager::new();
+    let history_store = HistoryStore::open_default();
 
     // Clean up stale autosaves (> 7 days) on startup
     let _ = clean_stale_autosaves(AUTOSAVE_STALE_SECS);
@@ -335,6 +407,7 @@ pub fn run() {
         config_manager,
         ai_client,
         shell_integration_manager,
+        history_store,
     };
 
     tauri::Builder::default()
@@ -392,6 +465,15 @@ pub fn run() {
             get_system_info,
             kitty_read_file,
             log_kitty_debug,
+            history_upsert_record,
+            history_get_record,
+            history_query_records,
+            history_delete_record,
+            history_delete_session_records,
+            history_clear_records,
+            history_get_stats,
+            history_query_audit_log,
+            history_clear_audit_log,
             editor_open_file,
             editor_save_file,
             editor_save_autosave,

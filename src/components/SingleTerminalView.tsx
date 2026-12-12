@@ -20,7 +20,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { THEMES } from '../theme';
-import { AppConfig, TerminalPaneInfo } from '../types';
+import { AppConfig, ExecutionRecord, TerminalPaneInfo } from '../types';
 import { TauriApi } from '../services/tauriApi';
 import { useI18n } from '../i18n';
 import { KittyGraphicsManager } from '../services/kittyGraphics';
@@ -373,6 +373,16 @@ export const SingleTerminalView: React.FC<SingleTerminalViewProps> = ({
       }
     };
 
+    // Serialize SQLite history writes per pane so fast OSC C->D transitions land in order
+    let historyWriteChain = Promise.resolve();
+    const persistExecutionRecord = (record: ExecutionRecord) => {
+      historyWriteChain = historyWriteChain
+        .then(() => TauriApi.historyUpsertRecord(record))
+        .catch(() => {
+          // Non-fatal: DB unavailable outside Tauri or transient write error
+        });
+    };
+
     // Initialize common OSC 133 / 633;E / 7 parser & canonical ExecutionTracker (Step 1.2 + Step 1.6 + Step 1.7 + Step 2.2)
     const executionTracker = new ExecutionTracker({
       paneId: pane.id,
@@ -408,11 +418,16 @@ export const SingleTerminalView: React.FC<SingleTerminalViewProps> = ({
             lastCommandRef.current = record.masked_command;
             onUpdatePaneRef.current({ lastCommand: record.masked_command });
           }
+          persistExecutionRecord(record);
+        },
+        onExecutionUpdate: (record) => {
+          persistExecutionRecord(record);
         },
         onExecutionComplete: (record) => {
           if (record.osc133) {
             onUpdatePaneRef.current({ lastExitCode: record.exit_code ?? undefined });
           }
+          persistExecutionRecord(record);
         },
       },
     });

@@ -383,3 +383,39 @@ export interface TerminalEvent {
   detail?: string | null;
 }
 
+// Phase 2 (Step 2.3): SQLite command history & agent audit log IPC contract types
+export interface HistoryQuery {
+  session_id?: string | null;
+  pane_id?: string | null;
+  source?: ExecutionSource | null;
+  status?: CommandState | null;
+  search?: string | null;
+  limit?: number | null;
+  offset?: number | null;
+}
+
+export interface HistoryQueryResult {
+  records: ExecutionRecord[];
+  total_count: number;
+  has_more: boolean;
+}
+
+export interface HistoryStats {
+  total_records: number;
+  audit_records: number;
+  db_size_bytes: number;
+  recovered_from_corruption: boolean;
+}
+
+export interface AgentAuditEntry {
+  id: string;
+  run_id: string;
+  step_index: number;
+  command_masked: string;
+  policy_action: string;
+  policy_reason: string;
+  approval_status: string;
+  exit_code?: number | null;
+  created_at: number;
+}
+

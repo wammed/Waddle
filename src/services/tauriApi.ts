@@ -17,6 +17,11 @@ import {
   EditorOpenResult,
   EditorSaveResult,
   AutosaveEntry,
+  ExecutionRecord,
+  HistoryQuery,
+  HistoryQueryResult,
+  HistoryStats,
+  AgentAuditEntry,
 } from '../types';
 
 export const isTauri = () => {
@@ -627,6 +632,64 @@ export const TauriApi = {
     } catch {
       // ignore
     }
+  },
+
+  // Command History SQLite Store Operations (Phase 2 Step 2.3)
+  async historyUpsertRecord(record: ExecutionRecord): Promise<void> {
+    if (!isTauri()) return;
+    await invoke('history_upsert_record', { record });
+  },
+
+  async historyGetRecord(id: string): Promise<ExecutionRecord | null> {
+    if (!isTauri()) return null;
+    return await invoke<ExecutionRecord | null>('history_get_record', { id });
+  },
+
+  async historyQueryRecords(query: HistoryQuery = {}): Promise<HistoryQueryResult> {
+    if (!isTauri()) {
+      return { records: [], total_count: 0, has_more: false };
+    }
+    return await invoke<HistoryQueryResult>('history_query_records', { query });
+  },
+
+  async historyDeleteRecord(id: string): Promise<boolean> {
+    if (!isTauri()) return false;
+    return await invoke<boolean>('history_delete_record', { id });
+  },
+
+  async historyDeleteSessionRecords(sessionId: string): Promise<number> {
+    if (!isTauri()) return 0;
+    return await invoke<number>('history_delete_session_records', { sessionId });
+  },
+
+  async historyClearRecords(): Promise<number> {
+    if (!isTauri()) return 0;
+    return await invoke<number>('history_clear_records');
+  },
+
+  async historyGetStats(): Promise<HistoryStats> {
+    if (!isTauri()) {
+      return {
+        total_records: 0,
+        audit_records: 0,
+        db_size_bytes: 0,
+        recovered_from_corruption: false,
+      };
+    }
+    return await invoke<HistoryStats>('history_get_stats');
+  },
+
+  async historyQueryAuditLog(runId?: string, limit?: number): Promise<AgentAuditEntry[]> {
+    if (!isTauri()) return [];
+    return await invoke<AgentAuditEntry[]>('history_query_audit_log', {
+      runId: runId ?? null,
+      limit: limit ?? null,
+    });
+  },
+
+  async historyClearAuditLog(): Promise<number> {
+    if (!isTauri()) return 0;
+    return await invoke<number>('history_clear_audit_log');
   },
 };
 
