@@ -60,10 +60,7 @@ pub fn is_forbidden_metadata_ip(ip: &std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(ipv4) => {
             let octets = ipv4.octets();
-            if octets[0] == 169 && octets[1] == 254 {
-                return true;
-            }
-            false
+            octets[0] == 169 && octets[1] == 254
         }
         std::net::IpAddr::V6(ipv6) => {
             if let Some(ipv4) = ipv6.to_ipv4_mapped() {

@@ -590,8 +590,10 @@ mod tests {
         let parsed: TerminalConfig = serde_json::from_str(json_missing_field).unwrap();
         assert_eq!(parsed.shell_integration, ShellIntegrationMode::Auto);
 
-        let mut off_cfg = TerminalConfig::default();
-        off_cfg.shell_integration = ShellIntegrationMode::Off;
+        let off_cfg = TerminalConfig {
+            shell_integration: ShellIntegrationMode::Off,
+            ..Default::default()
+        };
         let serialized = serde_json::to_string(&off_cfg).unwrap();
         assert!(serialized.contains("\"shell_integration\":\"off\""));
         let round_trip: TerminalConfig = serde_json::from_str(&serialized).unwrap();

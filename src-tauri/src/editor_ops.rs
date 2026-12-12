@@ -311,11 +311,7 @@ pub fn is_shell_config(canonical_path: &Path, home_dir: &Path) -> bool {
     }
 
     // 3. Dotfile naming convention (.bash_* or .zsh_*)
-    if file_name.starts_with(".bash_") || file_name.starts_with(".zsh_") {
-        return true;
-    }
-
-    false
+    file_name.starts_with(".bash_") || file_name.starts_with(".zsh_")
 }
 
 /// Validate if the current process is running as root (prohibited inside editor).
