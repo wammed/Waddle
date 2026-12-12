@@ -76,6 +76,20 @@ export interface OscTrackerCallbacks {
     maskedCommand: string;
     commandOrigin: CommandOrigin;
     trust: CommandTrustLevel;
+    inconsistent: boolean;
+    inconsistencyReason?: string;
+    startedAt: number;
+    cwd?: string;
+  }) => void;
+  onCommandUpdate?: (info: {
+    id: string;
+    generation: number;
+    command: string;
+    maskedCommand: string;
+    commandOrigin: CommandOrigin;
+    trust: CommandTrustLevel;
+    inconsistent: boolean;
+    inconsistencyReason?: string;
   }) => void;
   onCommandComplete?: (record: TrackedCommandRecord) => void;
   onInconsistency?: (event: OscInconsistencyEvent) => void;
@@ -527,6 +541,16 @@ export class OscExecutionTracker {
             this.activeCommand.inconsistencyReason = 'expected_command_mismatch';
             this.activeCommand.trust = 'unknown';
           }
+          this.callbacks.onCommandUpdate?.({
+            id: this.activeCommand.id,
+            generation: this.activeCommand.generation,
+            command: this.activeCommand.command,
+            maskedCommand: this.activeCommand.maskedCommand,
+            commandOrigin: this.activeCommand.commandOrigin,
+            trust: this.activeCommand.trust,
+            inconsistent: this.activeCommand.inconsistent,
+            inconsistencyReason: this.activeCommand.inconsistencyReason,
+          });
           return;
         }
 
@@ -648,6 +672,10 @@ export class OscExecutionTracker {
             maskedCommand,
             commandOrigin,
             trust,
+            inconsistent,
+            inconsistencyReason,
+            startedAt: this.activeCommand.startedAt,
+            cwd: this.activeCommand.cwd,
           });
           break;
         }
@@ -673,6 +701,19 @@ export class OscExecutionTracker {
     } catch {
       // Never throw out of OSC handler
     }
+  }
+
+  /**
+   * Aborts an in-flight command when an external lifecycle event (e.g., PTY exit)
+   * terminates execution before OSC 133;D arrives.
+   */
+  public abortActiveCommand(reason: string): TrackedCommandRecord | null {
+    if (!this.activeCommand) {
+      return null;
+    }
+    this.finalizeActiveCommand(undefined, true, reason);
+    this.setPhase('IDLE');
+    return this.lastCompletedRecord;
   }
 
   private finalizeActiveCommand(

@@ -3,6 +3,7 @@ pub mod clipboard_ops;
 pub mod command_policy;
 pub mod config;
 pub mod editor_ops;
+pub mod execution_types;
 pub mod fs_ops;
 pub mod git_ops;
 pub mod kitty;

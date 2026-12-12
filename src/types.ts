@@ -290,3 +290,96 @@ export interface DirectoryListing {
   total_count: number;
   has_more: boolean;
 }
+
+// Phase 2 (Step 2.1): Common execution, history, and terminal event contract types
+export type ExecutionSource = 'user' | 'pipeline' | 'agent';
+
+export type ExecutionCommandOrigin =
+  | 'osc633'
+  | 'osc133_cmdline_url'
+  | 'input_tracking'
+  | 'agent';
+
+export type CommandState =
+  | 'pending'
+  | 'running'
+  | 'completed'
+  | 'failed'
+  | 'interrupted'
+  | 'unknown';
+
+export type TrustLevel = 'confirmed' | 'inferred' | 'unknown';
+
+export type MeasurementProvenance = 'osc' | 'manual' | 'os_exit';
+
+export type TerminalEventKind =
+  | 'prompt_start'
+  | 'command_input'
+  | 'command_start'
+  | 'command_end'
+  | 'cwd_changed'
+  | 'osc_inconsistency'
+  | 'shell_fallback'
+  | 'process_exit';
+
+export interface CommandRequest {
+  request_id: string;
+  source: ExecutionSource;
+  session_id: string;
+  pane_id: string;
+  run_id?: string | null;
+  step_index?: number | null;
+  raw_command: string;
+  cwd: string;
+  approval_ticket_id?: string | null;
+}
+
+export interface CommandResult {
+  request_id: string;
+  status: CommandState;
+  exit_code?: number | null;
+  trust: TrustLevel;
+  provenance: MeasurementProvenance;
+  output_masked: string;
+  output_truncated: boolean;
+  duration_ms?: number | null;
+}
+
+export interface ExecutionRecord {
+  id: string;
+  pane_id: string;
+  terminal_id: string;
+  session_id: string;
+  source: ExecutionSource;
+  agent_run_id?: string | null;
+  command?: string | null;
+  masked_command?: string | null;
+  command_origin: ExecutionCommandOrigin;
+  status: CommandState;
+  trust: TrustLevel;
+  related_events: string[];
+  cwd: string;
+  started_at?: number | null;
+  finished_at?: number | null;
+  exit_code?: number | null;
+  output: string;
+  truncated: boolean;
+  osc133: boolean;
+  inconsistent: boolean;
+  inconsistency_reason?: string | null;
+}
+
+export interface TerminalEvent {
+  id: string;
+  kind: TerminalEventKind;
+  terminal_id: string;
+  session_id: string;
+  pane_id: string;
+  command_id?: string | null;
+  timestamp_ms: number;
+  exit_code?: number | null;
+  cwd?: string | null;
+  trust: TrustLevel;
+  detail?: string | null;
+}
+

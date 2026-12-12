@@ -26,6 +26,7 @@ import { useI18n } from '../i18n';
 import { KittyGraphicsManager } from '../services/kittyGraphics';
 import { maskSecrets } from '../services/secretMasker';
 import { attachOscHandlers, OscExecutionTracker } from '../services/oscParser';
+import { ExecutionTracker } from '../services/executionTracker';
 import { sessionHistory } from '../services/sessionHistory';
 import { TerminalOverlayScrollbar } from './TerminalOverlayScrollbar';
 import { writeClipboardText, readClipboardText } from '../services/clipboardService';
@@ -140,11 +141,12 @@ export const SingleTerminalView: React.FC<SingleTerminalViewProps> = ({
   useEffect(() => {
     paneCwdRef.current = pane.cwd;
   }, [pane.cwd]);
+  const executionTrackerRef = useRef<ExecutionTracker | null>(null);
   const oscTrackerRef = useRef<OscExecutionTracker | null>(null);
   const localHostnameRef = useRef<string | null>(localHostname ?? null);
   useEffect(() => {
     localHostnameRef.current = localHostname ?? null;
-    oscTrackerRef.current?.setLocalHostname(localHostname ?? null);
+    executionTrackerRef.current?.setLocalHostname(localHostname ?? null);
   }, [localHostname]);
   const oscCwdObservedRef = useRef<boolean>(false);
   const cwdRequestSeqRef = useRef<number>(0);
@@ -344,6 +346,7 @@ export const SingleTerminalView: React.FC<SingleTerminalViewProps> = ({
     const applyVerifiedCwd = async (verifiedCwd: string, reqSeq: number) => {
       if (reqSeq !== cwdRequestSeqRef.current) return;
       paneCwdRef.current = verifiedCwd;
+      executionTrackerRef.current?.setFallbackCwd(verifiedCwd);
       const parts = verifiedCwd.split('/').filter(Boolean);
       const folderName = parts[parts.length - 1] || '/';
       if (gitEnabledRef.current) {
@@ -370,9 +373,13 @@ export const SingleTerminalView: React.FC<SingleTerminalViewProps> = ({
       }
     };
 
-    // Initialize common OSC 133 / 633;E / 7 parser & execution tracker (Step 1.2 + Step 1.6 + Step 1.7)
-    const oscTracker = new OscExecutionTracker({
+    // Initialize common OSC 133 / 633;E / 7 parser & canonical ExecutionTracker (Step 1.2 + Step 1.6 + Step 1.7 + Step 2.2)
+    const executionTracker = new ExecutionTracker({
+      paneId: pane.id,
+      terminalId: pane.id,
+      sessionId: pane.sessionId,
       localHostname: localHostnameRef.current,
+      initialCwd: paneCwdRef.current,
       callbacks: {
         onCwdChange: (event) => {
           const reqSeq = ++cwdRequestSeqRef.current;
@@ -396,8 +403,21 @@ export const SingleTerminalView: React.FC<SingleTerminalViewProps> = ({
           onUpdatePaneRef.current({ shellIntegration: nextStatus });
           void TauriApi.markShellIntegrationFallback(pane.sessionId, reason);
         },
+        onExecutionStart: (record) => {
+          if (record.masked_command) {
+            lastCommandRef.current = record.masked_command;
+            onUpdatePaneRef.current({ lastCommand: record.masked_command });
+          }
+        },
+        onExecutionComplete: (record) => {
+          if (record.osc133) {
+            onUpdatePaneRef.current({ lastExitCode: record.exit_code ?? undefined });
+          }
+        },
       },
     });
+    executionTrackerRef.current = executionTracker;
+    const oscTracker = executionTracker.getOscTracker();
     oscTrackerRef.current = oscTracker;
     const oscDisposable = attachOscHandlers(term, oscTracker, { consumeOnly: true });
 
@@ -624,7 +644,7 @@ export const SingleTerminalView: React.FC<SingleTerminalViewProps> = ({
           const executedCmd = inputLine.trim();
           lastCommandRef.current = executedCmd;
           commandOutputStartIndexRef.current = outputBufferRef.current.length;
-          oscTracker.noteManualCommandInput(executedCmd);
+          executionTracker.noteManualCommandInput(executedCmd);
           onUpdatePaneRef.current({ lastCommand: executedCmd });
           try {
             sessionHistory.addRecord({
@@ -641,8 +661,9 @@ export const SingleTerminalView: React.FC<SingleTerminalViewProps> = ({
       } else if (data === '\u007f' || data === '\b') {
         inputLine = inputLine.slice(0, -1);
       } else if (data.includes('\x03')) {
-        // Ctrl+C pressed: clear pending debounces and reset inputLine immediately
+        // Ctrl+C pressed: clear pending debounces, mark active command interrupted, and reset inputLine immediately
         interruptedAt = Date.now();
+        executionTracker.markInterrupted();
         if (ptyOutputDebounce) {
           clearTimeout(ptyOutputDebounce);
           ptyOutputDebounce = null;
@@ -693,7 +714,7 @@ export const SingleTerminalView: React.FC<SingleTerminalViewProps> = ({
           textToWrite = maskSecrets(textToWrite).maskedText;
         }
         // Drive OSC 133/633;E/7 execution tracker at exact chunk boundaries without mutating xterm stream
-        oscTracker.feedPtyOutput(textToWrite);
+        executionTracker.feedPtyOutput(textToWrite);
 
         // Flow control: use xterm.js drain callback to resume PTY reading when backpressure clears
         term.write(textToWrite, () => {
@@ -738,7 +759,7 @@ export const SingleTerminalView: React.FC<SingleTerminalViewProps> = ({
       if (shellIntegrationRef.current?.state === 'active') {
         const nonce = await TauriApi.getShellIntegrationNonce(pane.sessionId);
         if (!disposed && nonce) {
-          oscTracker.setExpectedNonce(nonce);
+          executionTracker.setExpectedNonce(nonce);
         }
       }
       if (!disposed) {
@@ -748,6 +769,7 @@ export const SingleTerminalView: React.FC<SingleTerminalViewProps> = ({
     });
 
     TauriApi.onPtyExit(pane.sessionId, () => {
+      executionTracker.handleProcessExit();
       if (totalPanes > 1) {
         onClose();
       } else {
@@ -799,6 +821,7 @@ export const SingleTerminalView: React.FC<SingleTerminalViewProps> = ({
         kittyManagerRef.current = null;
       }
       cwdRequestSeqRef.current += 1;
+      executionTrackerRef.current = null;
       oscTrackerRef.current = null;
       oscCwdObservedRef.current = false;
       oscDisposable.dispose();
