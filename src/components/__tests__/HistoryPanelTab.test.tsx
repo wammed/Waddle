@@ -11,6 +11,7 @@ import {
 } from '../CollapsibleStepRow';
 import {
   HistoryPanelTab,
+  HistoryStatusNoticeBanner,
   formatDbSize,
   getIntraSessionRelated,
   evaluateBeforeInsert,
@@ -270,5 +271,52 @@ describe('HistoryPanelTab SSR rendering', () => {
       key.toLowerCase().includes('audit')
     );
     expect(auditMethods).toEqual(['historyQueryAuditLog']);
+  });
+
+  it('renders top status notice banner with distinct Safe, Review, Block policy styling and icons', () => {
+    const reviewHtml = renderToStaticMarkup(
+      <HistoryStatusNoticeBanner
+        notice={{
+          tone: 'review',
+          title: 'Review Required',
+          message: 'Inserted into terminal input for manual review before running.',
+        }}
+        onDismiss={vi.fn()}
+      />
+    );
+    expect(reviewHtml).toContain('policy-tier-banner history-status-notice review');
+    expect(reviewHtml).toContain('data-policy-action="review"');
+    expect(reviewHtml).toContain('<strong class="history-status-notice-title">Review Required</strong>');
+    expect(reviewHtml).toContain('lucide-shield-alert');
+    expect(reviewHtml).toContain('Inserted into terminal input for manual review before running.');
+
+    const safeHtml = renderToStaticMarkup(
+      <HistoryStatusNoticeBanner
+        notice={{
+          tone: 'safe',
+          title: 'Safe',
+          message: 'Inserted into active terminal input. Press Enter to execute.',
+        }}
+        onDismiss={vi.fn()}
+      />
+    );
+    expect(safeHtml).toContain('policy-tier-banner history-status-notice safe');
+    expect(safeHtml).toContain('data-policy-action="safe"');
+    expect(safeHtml).toContain('<strong class="history-status-notice-title">Safe</strong>');
+    expect(safeHtml).toContain('lucide-shield-check');
+
+    const blockHtml = renderToStaticMarkup(
+      <HistoryStatusNoticeBanner
+        notice={{
+          tone: 'block',
+          title: 'Blocked',
+          message: 'Catastrophic delete blocked',
+        }}
+        onDismiss={vi.fn()}
+      />
+    );
+    expect(blockHtml).toContain('policy-tier-banner history-status-notice block');
+    expect(blockHtml).toContain('data-policy-action="block"');
+    expect(blockHtml).toContain('lucide-shield-ban');
   });
 });

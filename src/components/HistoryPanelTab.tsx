@@ -4,6 +4,9 @@ import {
   RefreshCw,
   Trash2,
   ShieldCheck,
+  ShieldAlert,
+  ShieldBan,
+  Info,
   Database,
   ChevronLeft,
   ChevronRight,
@@ -34,6 +37,56 @@ type ConfirmAction =
   | { type: 'before'; ageMs: number; label: string }
   | { type: 'clearAll' }
   | null;
+
+export type StatusNoticeTone = 'safe' | 'review' | 'block' | 'neutral';
+
+export interface HistoryStatusNotice {
+  tone: StatusNoticeTone;
+  title?: string;
+  message: string;
+}
+
+export const HistoryStatusNoticeBanner: React.FC<{
+  notice: HistoryStatusNotice;
+  onDismiss: () => void;
+}> = ({ notice, onDismiss }) => {
+  const Icon =
+    notice.tone === 'review'
+      ? ShieldAlert
+      : notice.tone === 'block'
+        ? ShieldBan
+        : notice.tone === 'safe'
+          ? ShieldCheck
+          : Info;
+
+  return (
+    <div
+      className={`policy-tier-banner history-status-notice ${notice.tone}`}
+      data-policy-action={notice.tone}
+      role="status"
+    >
+      <div className="history-status-notice-body">
+        <Icon size={15} className="history-status-notice-icon" />
+        <span className="history-status-notice-text">
+          {notice.title && (
+            <>
+              <strong className="history-status-notice-title">{notice.title}</strong>{' '}
+            </>
+          )}
+          {notice.message}
+        </span>
+      </div>
+      <button
+        type="button"
+        className="history-status-notice-close"
+        onClick={onDismiss}
+        aria-label="Dismiss notification"
+      >
+        ×
+      </button>
+    </div>
+  );
+};
 
 export function formatDbSize(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
@@ -132,7 +185,7 @@ export const HistoryPanelTab: React.FC<HistoryPanelTabProps> = ({
 
   const [deleteAgePreset, setDeleteAgePreset] = useState<'24h' | '7d' | '30d'>('7d');
   const [confirmAction, setConfirmAction] = useState<ConfirmAction>(null);
-  const [statusNotice, setStatusNotice] = useState<string | null>(null);
+  const [statusNotice, setStatusNotice] = useState<HistoryStatusNotice | null>(null);
 
   const searchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -258,18 +311,37 @@ export const HistoryPanelTab: React.FC<HistoryPanelTabProps> = ({
       setPolicyById((prev) => ({ ...prev, [record.id]: evaluation }));
 
       if (!allowed) {
-        setStatusNotice(`${h.policyBlock}: ${evaluation.reason}`);
+        setStatusNotice({
+          tone: 'block',
+          title: h.policyBlock,
+          message: evaluation.reason,
+        });
         return;
       }
 
       onInsertCommand(sanitizedCommand);
       setStatusNotice(
         evaluation.action === 'Review'
-          ? `${h.insertedReviewNotice} (${evaluation.reason})`
-          : h.insertedNotice
+          ? {
+              tone: 'review',
+              title: h.policyReview,
+              message: `${h.insertedReviewNotice} (${evaluation.reason})`,
+            }
+          : {
+              tone: 'safe',
+              title: h.policySafe,
+              message: h.insertedNotice,
+            }
       );
     },
-    [onInsertCommand, h.policyBlock, h.insertedReviewNotice, h.insertedNotice]
+    [
+      onInsertCommand,
+      h.policyBlock,
+      h.policyReview,
+      h.policySafe,
+      h.insertedReviewNotice,
+      h.insertedNotice,
+    ]
   );
 
   const handleCopy = useCallback((command: string) => {
@@ -303,10 +375,10 @@ export const HistoryPanelTab: React.FC<HistoryPanelTabProps> = ({
 
     if (action.type === 'before') {
       const deleted = await TauriApi.historyDeleteBefore(Date.now() - action.ageMs);
-      setStatusNotice(h.deletedCountNotice(deleted));
+      setStatusNotice({ tone: 'neutral', message: h.deletedCountNotice(deleted) });
     } else {
       const deleted = await TauriApi.historyClearRecords();
-      setStatusNotice(h.deletedCountNotice(deleted));
+      setStatusNotice({ tone: 'neutral', message: h.deletedCountNotice(deleted) });
     }
     setPage(0);
     await loadCommandHistory();
@@ -390,16 +462,10 @@ export const HistoryPanelTab: React.FC<HistoryPanelTabProps> = ({
       )}
 
       {statusNotice && (
-        <div className="history-status-notice" role="status">
-          <span>{statusNotice}</span>
-          <button
-            type="button"
-            className="history-inline-link"
-            onClick={() => setStatusNotice(null)}
-          >
-            ×
-          </button>
-        </div>
+        <HistoryStatusNoticeBanner
+          notice={statusNotice}
+          onDismiss={() => setStatusNotice(null)}
+        />
       )}
 
       {subView === 'commands' ? (
