@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { describe, it, expect } from 'vitest';
 import { maskSecrets, hasSecrets, findSecretRanges } from '../secretMasker';
 
@@ -309,6 +311,34 @@ MIIEowIBAAKCAQEA0Y...
       const r = maskSecrets(`TOKEN=${tok}`);
       expect(r.count).toBe(1);
       expect(r.maskedText).toBe('TOKEN=[REDACTED_DEV_TOKEN]');
+    }
+  });
+
+  it('matches all shared canonical vectors in tests/fixtures/secret_masker_vectors.json', () => {
+    interface SharedVector {
+      id: string;
+      rule: string;
+      input: string;
+      expected_masked: string;
+      expected_count: number;
+    }
+
+    const fixturePath = path.resolve(
+      __dirname,
+      '../../../tests/fixtures/secret_masker_vectors.json'
+    );
+    const vectors: SharedVector[] = JSON.parse(fs.readFileSync(fixturePath, 'utf8'));
+    expect(vectors.length).toBeGreaterThanOrEqual(20);
+
+    for (const vec of vectors) {
+      const res = maskSecrets(vec.input);
+      expect(res.maskedText, `maskedText mismatch on ${vec.id} (${vec.rule})`).toBe(
+        vec.expected_masked
+      );
+      expect(res.count, `count mismatch on ${vec.id} (${vec.rule})`).toBe(vec.expected_count);
+      expect(hasSecrets(vec.input), `hasSecrets mismatch on ${vec.id} (${vec.rule})`).toBe(
+        vec.expected_count > 0
+      );
     }
   });
 });

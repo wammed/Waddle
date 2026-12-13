@@ -57,7 +57,7 @@ fn rules() -> &'static CompiledRules {
         )
         .expect("valid private_key_block regex"),
         unclosed_private_key_block: Regex::new(
-            r"(?s)-----BEGIN (?:[A-Z0-9_-]+\s+)?PRIVATE KEY-----.*",
+            r"(?s)-----BEGIN (?:[A-Z0-9_-]+\s+)?PRIVATE KEY-----[^\x07\x1b]*",
         )
         .expect("valid unclosed_private_key_block regex"),
         bearer_token: Regex::new(r"(?i)\b(Bearer\s+)([A-Za-z0-9_.+/=-]{16,})\b")
@@ -88,7 +88,7 @@ fn rules() -> &'static CompiledRules {
         google_api_key: Regex::new(r"\b(AIza[0-9A-Za-z_-]{30,40})\b")
             .expect("valid google_api_key regex"),
         jwt: Regex::new(
-            r"\b(eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_.+/=-]{10,})\b",
+            r"\b(eyJ[A-Za-z0-9_=-]{10,}\.eyJ[A-Za-z0-9_=-]{10,}\.[A-Za-z0-9_.+/=-]{10,})\b",
         )
         .expect("valid jwt regex"),
         url_credentials: Regex::new(
@@ -660,5 +660,43 @@ mod tests {
         let jp_res = sanitize_output_for_history(&japanese);
         assert!(!jp_res.truncated);
         assert_eq!(jp_res.text, japanese);
+    }
+
+    #[derive(serde::Deserialize)]
+    struct SharedMaskerVector {
+        id: String,
+        rule: String,
+        input: String,
+        expected_masked: String,
+        expected_count: usize,
+    }
+
+    #[test]
+    fn test_shared_secret_masker_vectors_parity() {
+        let raw = include_str!("../../tests/fixtures/secret_masker_vectors.json");
+        let vectors: Vec<SharedMaskerVector> =
+            serde_json::from_str(raw).expect("parse secret_masker_vectors.json");
+        assert!(vectors.len() >= 20, "expected full rule coverage vectors");
+
+        for vec in &vectors {
+            let res = mask_all(&vec.input);
+            assert_eq!(
+                res.masked_text, vec.expected_masked,
+                "masked_text mismatch for vector {} (rule={})",
+                vec.id, vec.rule
+            );
+            assert_eq!(
+                res.redaction_count, vec.expected_count,
+                "redaction_count mismatch for vector {} (rule={})",
+                vec.id, vec.rule
+            );
+            assert_eq!(
+                has_secrets(&vec.input),
+                vec.expected_count > 0,
+                "has_secrets mismatch for vector {} (rule={})",
+                vec.id,
+                vec.rule
+            );
+        }
     }
 }

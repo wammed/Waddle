@@ -16,6 +16,7 @@ paths = [
     '''src-tauri/tests/command_policy_corpus\.rs''',
     '''src-tauri/tests/security_regression\.rs''',
     '''src/data/testPlanData\.ts''',
+    '''^tests/fixtures/secret_masker_vectors\.json$''',
 ]
 stopwords = [
     '''waddle_test_plan_results_v1''',

@@ -124,7 +124,7 @@ const RULES: SecretRule[] = [
   // 9. JSON Web Tokens (bare JWT)
   {
     name: 'JWT',
-    regex: /\b(eyJ[A-Za-z0-9-_=]{10,}\.eyJ[A-Za-z0-9-_=]{10,}\.[A-Za-z0-9-_.+/=]{10,})\b/g,
+    regex: /\b(eyJ[A-Za-z0-9_=-]{10,}\.eyJ[A-Za-z0-9_=-]{10,}\.[A-Za-z0-9_.+/=-]{10,})\b/g,
     replace: () => '[REDACTED_JWT]',
   },
   // 9b. URL embedded credentials (https://user:pass@..., postgres://..., redis://:pass@...)
