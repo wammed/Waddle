@@ -1,4 +1,5 @@
 pub mod ai;
+pub mod ai_backend;
 pub mod clipboard_ops;
 pub mod command_policy;
 pub mod config;
