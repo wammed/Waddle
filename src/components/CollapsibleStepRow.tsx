@@ -146,6 +146,7 @@ export const CollapsibleStepRow: React.FC<CollapsibleStepRowProps> = ({
   const durationLabel = formatExecutionDuration(record.started_at, record.finished_at);
   const startedLabel = formatExecutionTimestamp(record.started_at);
   const isBlocked = policyEval?.action === 'Block';
+  const isReview = policyEval?.action === 'Review';
   const containsRedacted = displayCommand.includes('[REDACTED_');
 
   const storedOutput = record.output || '';
@@ -166,7 +167,7 @@ export const CollapsibleStepRow: React.FC<CollapsibleStepRowProps> = ({
   const renderPolicyBadge = () => {
     if (isEvaluatingPolicy) {
       return (
-        <div className="history-policy-banner neutral">
+        <div className="policy-tier-banner history-policy-banner neutral">
           <span>{labels.policyEvaluating}</span>
         </div>
       );
@@ -175,7 +176,11 @@ export const CollapsibleStepRow: React.FC<CollapsibleStepRowProps> = ({
 
     if (policyEval.action === 'Block') {
       return (
-        <div className="history-policy-banner block" role="status">
+        <div
+          className="policy-tier-banner history-policy-banner block"
+          data-policy-action="Block"
+          role="status"
+        >
           <ShieldBan size={13} />
           <span>
             <strong>{labels.policyBlock}</strong> — {policyEval.reason}
@@ -185,7 +190,11 @@ export const CollapsibleStepRow: React.FC<CollapsibleStepRowProps> = ({
     }
     if (policyEval.action === 'Review') {
       return (
-        <div className="history-policy-banner review" role="status">
+        <div
+          className="policy-tier-banner history-policy-banner review"
+          data-policy-action="Review"
+          role="status"
+        >
           <ShieldAlert size={13} />
           <span>
             <strong>{labels.policyReview}</strong> — {policyEval.reason}
@@ -194,7 +203,11 @@ export const CollapsibleStepRow: React.FC<CollapsibleStepRowProps> = ({
       );
     }
     return (
-      <div className="history-policy-banner safe" role="status">
+      <div
+        className="policy-tier-banner history-policy-banner safe"
+        data-policy-action="Safe"
+        role="status"
+      >
         <ShieldCheck size={13} />
         <span>
           <strong>{labels.policySafe}</strong> — {policyEval.reason}
@@ -339,7 +352,9 @@ export const CollapsibleStepRow: React.FC<CollapsibleStepRowProps> = ({
           <div className="history-step-actions">
             <button
               type="button"
-              className={`history-action-btn primary ${isBlocked ? 'blocked' : ''}`}
+              className={`history-action-btn primary ${
+                isBlocked ? 'blocked' : isReview ? 'review' : ''
+              }`}
               disabled={!displayCommand || isBlocked || isEvaluatingPolicy}
               onClick={() => {
                 if (!displayCommand || isBlocked) return;

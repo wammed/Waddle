@@ -428,4 +428,20 @@ describe('oscParser (Step 0.4 §8 test matrix T-01..T-24)', () => {
     expect(onFallbackChanged).toHaveBeenCalledWith(false);
     expect(tracker.isOscSupported()).toBe(false);
   });
+
+  it('recovers oscSupported to true and notifies onFallbackChanged(true) when OSC 133 cycle completes', () => {
+    const onFallbackChanged = vi.fn();
+    const tracker = new OscExecutionTracker({ callbacks: { onFallbackChanged } });
+
+    tracker.noteManualCommandInput('echo 1');
+    tracker.noteManualCommandInput('echo 2');
+    tracker.noteManualCommandInput('echo 3');
+    expect(tracker.isOscSupported()).toBe(false);
+
+    tracker.feedPtyOutput(
+      '\x1b]133;A\x07\x1b]133;B\x07\x1b]633;E;pwd\x07\x1b]133;C\x07/tmp\r\n\x1b]133;D;0\x07'
+    );
+    expect(tracker.isOscSupported()).toBe(true);
+    expect(onFallbackChanged).toHaveBeenLastCalledWith(true);
+  });
 });

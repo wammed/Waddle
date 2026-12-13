@@ -46,6 +46,7 @@ export interface ExecutionTrackerOptions {
   initialCwd?: string;
   maxRecords?: number;
   maxEvents?: number;
+  historyRecordingEnabled?: boolean;
   now?: () => number;
   callbacks?: ExecutionTrackerCallbacks;
 }
@@ -88,8 +89,10 @@ export class ExecutionTracker {
   private pendingRelatedEvents: string[] = [];
   private pendingOverride: ExecutionContextOverride | null = null;
   private interruptedCommandId: string | null = null;
+  private historyRecordingEnabled: boolean;
   private activeRecord: ExecutionRecord | null = null;
   private lastCompletedRecord: ExecutionRecord | null = null;
+  private recentFallbackRecord: ExecutionRecord | null = null;
   private records: ExecutionRecord[] = [];
   private events: TerminalEvent[] = [];
 
@@ -100,12 +103,14 @@ export class ExecutionTracker {
     this.fallbackCwd = options.initialCwd ?? '';
     this.maxRecords = options.maxRecords ?? DEFAULT_MAX_EXECUTION_RECORDS;
     this.maxEvents = options.maxEvents ?? DEFAULT_MAX_TERMINAL_EVENTS;
+    this.historyRecordingEnabled = options.historyRecordingEnabled ?? true;
     this.now = options.now ?? (() => Date.now());
     this.callbacks = options.callbacks ?? {};
 
     this.oscTracker = new OscExecutionTracker({
       expectedNonce: options.expectedNonce ?? null,
       localHostname: options.localHostname ?? null,
+      now: this.now,
       callbacks: {
         onPhaseChange: (phase) => this.handlePhaseChange(phase),
         onCwdChange: (event) => this.handleCwdChange(event),
@@ -128,6 +133,18 @@ export class ExecutionTracker {
 
   public isOscSupported(): boolean {
     return this.oscTracker.isOscSupported();
+  }
+
+  public setHistoryRecordingEnabled(enabled: boolean): void {
+    this.historyRecordingEnabled = enabled;
+    if (!enabled) {
+      this.activeRecord = null;
+      this.recentFallbackRecord = null;
+    }
+  }
+
+  public isHistoryRecordingEnabled(): boolean {
+    return this.historyRecordingEnabled;
   }
 
   public getCwd(): string {
@@ -190,6 +207,10 @@ export class ExecutionTracker {
 
     this.oscTracker.noteManualCommandInput(trimmed);
 
+    if (!this.historyRecordingEnabled) {
+      return;
+    }
+
     if (!this.oscTracker.isOscSupported()) {
       const override = this.consumeOverride();
       this.oscTracker.setExpectedExecutedCommand(null);
@@ -231,6 +252,7 @@ export class ExecutionTracker {
       };
 
       this.pushRecord(record);
+      this.recentFallbackRecord = record;
       this.lastCompletedRecord = record;
       this.callbacks.onExecutionComplete?.(cloneRecord(record));
     }
@@ -336,6 +358,26 @@ export class ExecutionTracker {
     this.callbacks.onCwdChange?.(event);
   }
 
+  private supersedeMatchingFallback(oscRecord: ExecutionRecord): void {
+    const fallback = this.recentFallbackRecord;
+    if (!fallback || !oscRecord.osc133) return;
+    const oscCmd = (oscRecord.masked_command || oscRecord.command || '').trim();
+    const fbCmd = (fallback.masked_command || fallback.command || '').trim();
+    if (!oscCmd || oscCmd !== fbCmd) return;
+    const oscTs = oscRecord.started_at ?? this.now();
+    const fbTs = fallback.started_at ?? 0;
+    if (fbTs >= oscTs - 15_000 && fbTs <= oscTs + 5_000) {
+      const idx = this.records.findIndex((r) => r.id === fallback.id);
+      if (idx !== -1) {
+        this.records.splice(idx, 1);
+      }
+      if (this.lastCompletedRecord?.id === fallback.id) {
+        this.lastCompletedRecord = null;
+      }
+      this.recentFallbackRecord = null;
+    }
+  }
+
   private handleCommandStart(info: {
     id: string;
     generation: number;
@@ -348,6 +390,10 @@ export class ExecutionTracker {
     startedAt: number;
     cwd?: string;
   }): void {
+    if (!this.historyRecordingEnabled) {
+      this.consumeOverride();
+      return;
+    }
     const override = this.consumeOverride();
     const cwd = info.cwd ?? this.getCwd();
     const effectiveTrust: TrustLevel = info.inconsistent ? 'unknown' : info.trust;
@@ -389,6 +435,7 @@ export class ExecutionTracker {
     };
 
     this.activeRecord = record;
+    this.supersedeMatchingFallback(record);
     this.callbacks.onExecutionStart?.(cloneRecord(record));
   }
 
@@ -402,6 +449,9 @@ export class ExecutionTracker {
     inconsistent: boolean;
     inconsistencyReason?: string;
   }): void {
+    if (!this.historyRecordingEnabled) {
+      return;
+    }
     if (!this.activeRecord || this.activeRecord.id !== info.id) {
       return;
     }
@@ -414,11 +464,17 @@ export class ExecutionTracker {
       this.activeRecord.inconsistency_reason = info.inconsistencyReason;
     }
     this.activeRecord.trust = this.activeRecord.inconsistent ? 'unknown' : info.trust;
+    this.supersedeMatchingFallback(this.activeRecord);
 
     this.callbacks.onExecutionUpdate?.(cloneRecord(this.activeRecord));
   }
 
   private handleCommandComplete(tracked: TrackedCommandRecord): void {
+    if (!this.historyRecordingEnabled) {
+      this.activeRecord = null;
+      this.interruptedCommandId = null;
+      return;
+    }
     const base = this.activeRecord;
     this.activeRecord = null;
 
@@ -495,6 +551,7 @@ export class ExecutionTracker {
     });
     appendUniqueEventId(record.related_events, endEvent.id);
 
+    this.supersedeMatchingFallback(record);
     this.pushRecord(record);
     this.lastCompletedRecord = record;
     this.callbacks.onExecutionComplete?.(cloneRecord(record));

@@ -20,14 +20,13 @@ import {
   Trash2,
 } from 'lucide-react';
 import { THEMES } from '../theme';
-import { AppConfig, ExecutionRecord, TerminalPaneInfo } from '../types';
+import { AppConfig, ExecutionRecord, ShellIntegrationStatus, TerminalPaneInfo } from '../types';
 import { TauriApi } from '../services/tauriApi';
 import { useI18n } from '../i18n';
 import { KittyGraphicsManager } from '../services/kittyGraphics';
 import { maskSecrets } from '../services/secretMasker';
 import { attachOscHandlers, OscExecutionTracker } from '../services/oscParser';
 import { ExecutionTracker } from '../services/executionTracker';
-import { sessionHistory } from '../services/sessionHistory';
 import { TerminalOverlayScrollbar } from './TerminalOverlayScrollbar';
 import { writeClipboardText, readClipboardText } from '../services/clipboardService';
 
@@ -154,6 +153,13 @@ export const SingleTerminalView: React.FC<SingleTerminalViewProps> = ({
   gitEnabledRef.current = config.git?.enabled !== false;
   const shellIntegrationRef = useRef(pane.shellIntegration);
   shellIntegrationRef.current = pane.shellIntegration;
+  const isShellIntegrationOff = (status?: ShellIntegrationStatus): boolean =>
+    status?.mode === 'off' || status?.state === 'disabled';
+  useEffect(() => {
+    executionTrackerRef.current?.setHistoryRecordingEnabled(
+      !isShellIntegrationOff(pane.shellIntegration)
+    );
+  }, [pane.shellIntegration]);
 
   const focusTerminal = useCallback(() => {
     if (termRef.current) {
@@ -376,6 +382,9 @@ export const SingleTerminalView: React.FC<SingleTerminalViewProps> = ({
     // Serialize SQLite history writes per pane so fast OSC C->D transitions land in order
     let historyWriteChain = Promise.resolve();
     const persistExecutionRecord = (record: ExecutionRecord) => {
+      if (isShellIntegrationOff(shellIntegrationRef.current)) {
+        return;
+      }
       historyWriteChain = historyWriteChain
         .then(() => TauriApi.historyUpsertRecord(record))
         .then(() => {
@@ -395,6 +404,7 @@ export const SingleTerminalView: React.FC<SingleTerminalViewProps> = ({
       sessionId: pane.sessionId,
       localHostname: localHostnameRef.current,
       initialCwd: paneCwdRef.current,
+      historyRecordingEnabled: !isShellIntegrationOff(shellIntegrationRef.current),
       callbacks: {
         onCwdChange: (event) => {
           const reqSeq = ++cwdRequestSeqRef.current;
@@ -405,9 +415,21 @@ export const SingleTerminalView: React.FC<SingleTerminalViewProps> = ({
           });
         },
         onFallbackChanged: (oscSupported) => {
-          if (oscSupported) return;
           const current = shellIntegrationRef.current;
-          if (!current || current.state !== 'active') return;
+          if (!current || current.mode === 'off' || current.state === 'disabled') return;
+          if (oscSupported) {
+            if (current.state === 'fallback') {
+              const nextStatus = {
+                ...current,
+                state: 'active' as const,
+                reason: null,
+              };
+              shellIntegrationRef.current = nextStatus;
+              onUpdatePaneRef.current({ shellIntegration: nextStatus });
+            }
+            return;
+          }
+          if (current.state !== 'active') return;
           const reason = 'No OSC 133 markers observed; fell back to legacy tracking';
           const nextStatus = {
             ...current,
@@ -666,15 +688,6 @@ export const SingleTerminalView: React.FC<SingleTerminalViewProps> = ({
           commandOutputStartIndexRef.current = outputBufferRef.current.length;
           executionTracker.noteManualCommandInput(executedCmd);
           onUpdatePaneRef.current({ lastCommand: executedCmd });
-          try {
-            sessionHistory.addRecord({
-              command: executedCmd,
-              cwd: paneCwdRef.current || '~',
-              paneId: pane.id,
-            });
-          } catch {
-            // ignore
-          }
         }
         inputLine = '';
         setTimeout(fetchCwdAndGit, 400);

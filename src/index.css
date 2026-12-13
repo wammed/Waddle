@@ -31,6 +31,18 @@
   --success-bg: rgba(16, 185, 129, 0.12);
   --warning: #f59e0b;
   --warning-bg: rgba(245, 158, 11, 0.12);
+  --policy-safe-fg: #4ade80;
+  --policy-safe-bg: rgba(34, 197, 94, 0.14);
+  --policy-safe-border: rgba(34, 197, 94, 0.48);
+  --policy-safe-accent: #22c55e;
+  --policy-review-fg: #fcd34d;
+  --policy-review-bg: rgba(245, 158, 11, 0.24);
+  --policy-review-border: rgba(245, 158, 11, 0.82);
+  --policy-review-accent: #f59e0b;
+  --policy-block-fg: #fca5a5;
+  --policy-block-bg: rgba(239, 68, 68, 0.24);
+  --policy-block-border: rgba(239, 68, 68, 0.82);
+  --policy-block-accent: #ef4444;
   --border: rgba(255, 255, 255, 0.08);
   --border-active: rgba(56, 189, 248, 0.4);
   --font-mono: 'JetBrainsMono Nerd Font', 'JetBrains Mono', 'FiraCode Nerd Font', 'Fira Code', 'MesloLGS NF', 'Symbols Nerd Font Mono', monospace;
@@ -1250,33 +1262,49 @@ body, html {
   align-self: flex-start;
 }
 
+/* Shared Policy Tier Banners (History UI + Phase 6 Agent Approval UI) */
+.policy-tier-banner,
 .history-policy-banner {
   display: flex;
   align-items: flex-start;
   gap: 6px;
-  padding: 6px 8px;
-  border-radius: 4px;
+  padding: 7px 9px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  border-left-width: 3px;
   font-size: 11px;
   line-height: 1.4;
 }
 
+.policy-tier-banner.safe,
 .history-policy-banner.safe {
-  background: rgba(74, 222, 128, 0.12);
-  color: #86efac;
+  background: var(--policy-safe-bg);
+  border-color: var(--policy-safe-border);
+  border-left-color: var(--policy-safe-accent);
+  color: var(--policy-safe-fg);
 }
 
+.policy-tier-banner.review,
 .history-policy-banner.review {
-  background: rgba(251, 191, 36, 0.14);
-  color: #fde047;
+  background: var(--policy-review-bg);
+  border-color: var(--policy-review-border);
+  border-left-color: var(--policy-review-accent);
+  color: var(--policy-review-fg);
 }
 
+.policy-tier-banner.block,
 .history-policy-banner.block {
-  background: rgba(248, 113, 113, 0.16);
-  color: #fca5a5;
+  background: var(--policy-block-bg);
+  border-color: var(--policy-block-border);
+  border-left-color: var(--policy-block-accent);
+  color: var(--policy-block-fg);
 }
 
+.policy-tier-banner.neutral,
 .history-policy-banner.neutral {
   background: rgba(148, 163, 184, 0.12);
+  border-color: rgba(148, 163, 184, 0.28);
+  border-left-color: #94a3b8;
   color: var(--fg-muted);
 }
 
@@ -1314,15 +1342,21 @@ body, html {
 }
 
 .history-action-btn.primary {
-  background: rgba(56, 189, 248, 0.16);
-  border-color: rgba(56, 189, 248, 0.4);
-  color: #7dd3fc;
+  background: var(--policy-safe-bg);
+  border-color: var(--policy-safe-border);
+  color: var(--policy-safe-fg);
+}
+
+.history-action-btn.primary.review {
+  background: var(--policy-review-bg);
+  border-color: var(--policy-review-border);
+  color: var(--policy-review-fg);
 }
 
 .history-action-btn.primary.blocked {
-  background: rgba(248, 113, 113, 0.14);
-  border-color: rgba(248, 113, 113, 0.4);
-  color: #fca5a5;
+  background: var(--policy-block-bg);
+  border-color: var(--policy-block-border);
+  color: var(--policy-block-fg);
 }
 
 .history-action-btn.danger {

@@ -831,6 +831,78 @@ impl HistoryStore {
             .map_err(|e| format!("Failed to serialize related_events: {}", e))?;
         let now = now_millis();
 
+        const INFERRED_DEDUP_LOOKBACK_MS: i64 = 15_000;
+        const INFERRED_DEDUP_LOOKAHEAD_MS: i64 = 5_000;
+        if !sanitized_cmd.text.is_empty() {
+            let ref_ts = record.started_at.unwrap_or(now);
+            let min_ts = ref_ts.saturating_sub(INFERRED_DEDUP_LOOKBACK_MS);
+            let max_ts = ref_ts.saturating_add(INFERRED_DEDUP_LOOKAHEAD_MS);
+
+            let is_osc_authoritative = record.osc133
+                || (normalized_trust == TrustLevel::Confirmed
+                    && record.command_origin != CommandOrigin::InputTracking);
+            let is_inferred_fallback = !record.osc133
+                && record.command_origin == CommandOrigin::InputTracking
+                && normalized_trust == TrustLevel::Inferred;
+
+            if is_osc_authoritative {
+                // Supersede matching earlier inferred fallback record in the same pane/session
+                let _ = tx.execute(
+                    "
+                    DELETE FROM command_history
+                    WHERE id != ?1
+                      AND session_id = ?2
+                      AND pane_id = ?3
+                      AND command_masked = ?4
+                      AND command_origin = 'input_tracking'
+                      AND trust = 'inferred'
+                      AND osc133 = 0
+                      AND COALESCE(started_at, created_at) BETWEEN ?5 AND ?6
+                    ",
+                    params![
+                        record.id,
+                        record.session_id,
+                        record.pane_id,
+                        sanitized_cmd.text,
+                        min_ts,
+                        max_ts,
+                    ],
+                );
+            } else if is_inferred_fallback {
+                // Skip inserting inferred fallback if an authoritative OSC record already exists
+                let has_confirmed: Option<i64> = tx
+                    .query_row(
+                        "
+                        SELECT 1 FROM command_history
+                        WHERE id != ?1
+                          AND session_id = ?2
+                          AND pane_id = ?3
+                          AND command_masked = ?4
+                          AND (osc133 = 1 OR (trust = 'confirmed' AND command_origin != 'input_tracking'))
+                          AND COALESCE(started_at, created_at) BETWEEN ?5 AND ?6
+                        LIMIT 1
+                        ",
+                        params![
+                            record.id,
+                            record.session_id,
+                            record.pane_id,
+                            sanitized_cmd.text,
+                            min_ts,
+                            max_ts,
+                        ],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .unwrap_or(None);
+                if has_confirmed.is_some() {
+                    tx.commit().map_err(|e| {
+                        format!("Failed to commit history dedup transaction: {}", e)
+                    })?;
+                    return Ok(());
+                }
+            }
+        }
+
         tx.execute(
             "
             INSERT INTO command_history (
@@ -2082,7 +2154,12 @@ mod tests {
     #[test]
     fn test_delete_records_before_preserves_recent_and_audit_log() {
         let store = HistoryStore::open_in_memory().expect("open_in_memory");
-        for (id, ts) in [("old-1", 1_000), ("old-2", 2_000), ("new-1", 5_000)] {
+        for (id, ts) in [
+            ("old-1", 1_000),
+            ("old-2", 2_000),
+            ("boundary-eq", 3_000),
+            ("new-1", 5_000),
+        ] {
             let mut r = sample_running_record(id, "s1");
             r.status = CommandState::Completed;
             r.exit_code = Some(0);
@@ -2108,8 +2185,13 @@ mod tests {
         assert_eq!(deleted, 2);
         assert!(store.get_record("old-1").unwrap().is_none());
         assert!(store.get_record("old-2").unwrap().is_none());
+        assert!(store.get_record("boundary-eq").unwrap().is_some());
         assert!(store.get_record("new-1").unwrap().is_some());
-        assert_eq!(store.get_stats().unwrap().audit_records, 1);
+        let remaining = store.query_records(&HistoryQuery::default()).unwrap();
+        assert_eq!(remaining.total_count, 2);
+        let stats = store.get_stats().unwrap();
+        assert_eq!(stats.total_records, 2);
+        assert_eq!(stats.audit_records, 1);
     }
 
     #[test]
@@ -2395,5 +2477,88 @@ mod tests {
         assert!(parent_entries
             .iter()
             .any(|n| n.starts_with("history.db.corrupt.")));
+    }
+
+    #[test]
+    fn test_confirmed_osc_replaces_inferred_fallback_and_keeps_standalone_fallback() {
+        let store = HistoryStore::open_in_memory().expect("open_in_memory");
+        let base_ts = now_millis();
+
+        // 1. Early inferred fallback arrives first, followed 250ms later by confirmed OSC record
+        let early_fallback = ExecutionRecord {
+            id: "fallback_cmd_1".to_string(),
+            pane_id: "pane-1".to_string(),
+            terminal_id: "pane-1".to_string(),
+            session_id: "sess-dup".to_string(),
+            source: ExecutionSource::User,
+            agent_run_id: None,
+            command: Some("echo hello".to_string()),
+            masked_command: Some("echo hello".to_string()),
+            command_origin: CommandOrigin::InputTracking,
+            status: CommandState::Unknown,
+            trust: TrustLevel::Inferred,
+            related_events: vec![],
+            cwd: "/tmp".to_string(),
+            started_at: Some(base_ts),
+            finished_at: None,
+            exit_code: None,
+            output: String::new(),
+            truncated: false,
+            osc133: false,
+            inconsistent: false,
+            inconsistency_reason: None,
+        };
+        store.upsert_record(&early_fallback).unwrap();
+        assert_eq!(store.get_stats().unwrap().total_records, 1);
+
+        let delayed_confirmed = ExecutionRecord {
+            id: "osc_cmd_1".to_string(),
+            pane_id: "pane-1".to_string(),
+            terminal_id: "pane-1".to_string(),
+            session_id: "sess-dup".to_string(),
+            source: ExecutionSource::User,
+            agent_run_id: None,
+            command: Some("echo hello".to_string()),
+            masked_command: Some("echo hello".to_string()),
+            command_origin: CommandOrigin::Osc633,
+            status: CommandState::Completed,
+            trust: TrustLevel::Confirmed,
+            related_events: vec![],
+            cwd: "/tmp".to_string(),
+            started_at: Some(base_ts + 250),
+            finished_at: Some(base_ts + 300),
+            exit_code: Some(0),
+            output: "hello\n".to_string(),
+            truncated: false,
+            osc133: true,
+            inconsistent: false,
+            inconsistency_reason: None,
+        };
+        store.upsert_record(&delayed_confirmed).unwrap();
+
+        // Early fallback must be superseded by confirmed OSC record
+        assert!(store.get_record("fallback_cmd_1").unwrap().is_none());
+        let loaded = store.get_record("osc_cmd_1").unwrap().unwrap();
+        assert_eq!(loaded.trust, TrustLevel::Confirmed);
+        assert_eq!(loaded.command_origin, CommandOrigin::Osc633);
+        assert_eq!(store.get_stats().unwrap().total_records, 1);
+
+        // 2. Late inferred fallback arriving after confirmed OSC must be ignored
+        let mut late_fallback = early_fallback.clone();
+        late_fallback.id = "fallback_cmd_late".to_string();
+        late_fallback.started_at = Some(base_ts + 400);
+        store.upsert_record(&late_fallback).unwrap();
+        assert!(store.get_record("fallback_cmd_late").unwrap().is_none());
+        assert_eq!(store.get_stats().unwrap().total_records, 1);
+
+        // 3. Standalone inferred fallback without matching OSC (e.g. bash Beta) is retained
+        let mut standalone_fallback = early_fallback;
+        standalone_fallback.id = "fallback_cmd_solo".to_string();
+        standalone_fallback.command = Some("pwd".to_string());
+        standalone_fallback.masked_command = Some("pwd".to_string());
+        standalone_fallback.started_at = Some(base_ts + 5000);
+        store.upsert_record(&standalone_fallback).unwrap();
+        assert!(store.get_record("fallback_cmd_solo").unwrap().is_some());
+        assert_eq!(store.get_stats().unwrap().total_records, 2);
     }
 }

@@ -138,10 +138,10 @@ const RULES: SecretRule[] = [
       return { start, end: start + match[3].length };
     },
   },
-  // 10. Generic Key/Password/Token/Credential key-value assignments (supports prefixed env vars like OPENAI_API_KEY, SLACK_BOT_TOKEN, etc.)
+  // 10. Generic Key/Password/Token/Credential key-value assignments (supports prefixed/suffixed env vars like TEST_TOKEN, MY_API_KEY, APP_SECRET, etc.)
   {
     name: 'KeyValueSecret',
-    regex: /\b([A-Za-z0-9_]*(?:SECRET|API_?KEY|AUTH_?TOKEN|ACCESS_?TOKEN|PASSWORD|PASSWD)[A-Za-z0-9_]*\s*[:=]\s*["']?|(?:api[_-]?key|secret|password|passwd|token|auth[_-]?token|access[_-]?token|private[_-]?key|credential[s]?|base[_-]?key)\s*[:=]\s*["']?)(?![^\s"'\x00-\x1f\x7f]*\[REDACTED)(?![^\s"'\x00-\x1f\x7f]*•)([^\s"'\x00-\x1f\x7f]{8,})(["']?)/gi,
+    regex: /\b((?:[A-Za-z0-9]+[_-])*(?:secret|api[_-]?key|private[_-]?key|auth[_-]?token|access[_-]?token|refresh[_-]?token|session[_-]?token|bot[_-]?token|oauth[_-]?token|password|passwd|token|credentials?|base[_-]?key)(?:[_-][A-Za-z0-9]+)*\s*[:=]\s*["']?)(?![^\s"'\x00-\x1f\x7f]*\[REDACTED)(?![^\s"'\x00-\x1f\x7f]*•)([^\s"'\x00-\x1f\x7f]{8,})(["']?)/gi,
     replace: (_match, prefix: string, _val: string, suffix: string) =>
       `${prefix}••••••••[REDACTED]${suffix}`,
     getValueRange: (match) => {

@@ -96,7 +96,7 @@ fn rules() -> &'static CompiledRules {
         )
         .expect("valid url_credentials regex"),
         key_value_secret: Regex::new(
-            r#"(?i)\b([A-Za-z0-9_]*(?:SECRET|API_?KEY|AUTH_?TOKEN|ACCESS_?TOKEN|PASSWORD|PASSWD)[A-Za-z0-9_]*\s*[:=]\s*["']?|(?:api[_-]?key|secret|password|passwd|token|auth[_-]?token|access[_-]?token|private[_-]?key|credentials?|base[_-]?key)\s*[:=]\s*["']?)([^\s"'\x00-\x1f\x7f]{8,})(["']?)"#,
+            r#"(?i)\b((?:[A-Za-z0-9]+[_-])*(?:secret|api[_-]?key|private[_-]?key|auth[_-]?token|access[_-]?token|refresh[_-]?token|session[_-]?token|bot[_-]?token|oauth[_-]?token|password|passwd|token|credentials?|base[_-]?key)(?:[_-][A-Za-z0-9]+)*\s*[:=]\s*["']?)([^\s"'\x00-\x1f\x7f]{8,})(["']?)"#,
         )
         .expect("valid key_value_secret regex"),
     })

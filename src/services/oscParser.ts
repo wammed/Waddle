@@ -99,6 +99,7 @@ export interface OscTrackerCallbacks {
 export interface OscExecutionTrackerOptions {
   expectedNonce?: string | null;
   localHostname?: string | null;
+  now?: () => number;
   callbacks?: OscTrackerCallbacks;
 }
 
@@ -417,6 +418,7 @@ export class OscExecutionTracker {
   private expectedNonce: string | null;
   private localHostname: string | null;
   private expectedExecutedCommand: string | null = null;
+  private readonly now: () => number;
   private callbacks: OscTrackerCallbacks;
 
   private pendingCommand: PendingCommandState | null = null;
@@ -434,6 +436,7 @@ export class OscExecutionTracker {
   constructor(options: OscExecutionTrackerOptions = {}) {
     this.expectedNonce = options.expectedNonce ?? null;
     this.localHostname = options.localHostname ?? null;
+    this.now = options.now ?? (() => Date.now());
     this.callbacks = options.callbacks ?? {};
   }
 
@@ -648,7 +651,8 @@ export class OscExecutionTracker {
             trust = 'unknown';
           }
 
-          const id = `osc_cmd_${this.generation}_${Date.now()}_${this.completedRecords.length}`;
+          const startedAt = this.now();
+          const id = `osc_cmd_${this.generation}_${startedAt}_${this.completedRecords.length}`;
           this.activeCommand = {
             id,
             generation: this.generation,
@@ -660,7 +664,7 @@ export class OscExecutionTracker {
             inconsistent,
             inconsistencyReason,
             outputBuffer: '',
-            startedAt: Date.now(),
+            startedAt,
             cwd: this.currentCwd,
           };
 
@@ -688,9 +692,14 @@ export class OscExecutionTracker {
             return;
           }
 
-          if (!this.oscCycleObserved) {
+          const wasFallback = !this.oscSupported;
+          if (!this.oscCycleObserved || wasFallback) {
             this.oscCycleObserved = true;
+            this.oscSupported = true;
             this.manualCommandsWithoutOsc = 0;
+            if (wasFallback) {
+              this.callbacks.onFallbackChanged?.(true);
+            }
           }
 
           this.finalizeActiveCommand(event.exitCode, false);
@@ -758,7 +767,7 @@ export class OscExecutionTracker {
       inconsistent,
       inconsistencyReason,
       startedAt: active.startedAt,
-      finishedAt: Date.now(),
+      finishedAt: this.now(),
       cwd: active.cwd,
     };
 

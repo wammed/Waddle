@@ -207,11 +207,13 @@ describe('CollapsibleStepRow SSR rendering', () => {
     expect(html).toContain('git diff');
     expect(html).toContain('pane-focus');
     expect(html).toContain('Blocked dangerous network exfiltration');
+    expect(html).toContain('policy-tier-banner history-policy-banner block');
+    expect(html).toContain('data-policy-action="Block"');
     expect(html).toContain('Blocked by Policy');
     expect(html).toContain('disabled=""');
   });
 
-  it('shows redacted placeholder warning and Review badge when allowed for manual insertion', () => {
+  it('shows redacted placeholder warning and distinct Review styling/button when allowed for manual insertion', () => {
     const rec = makeRecord({
       masked_command: 'export API_KEY=[REDACTED_API_KEY]',
       command: 'export API_KEY=[REDACTED_API_KEY]',
@@ -229,8 +231,25 @@ describe('CollapsibleStepRow SSR rendering', () => {
     );
 
     expect(html).toContain('Review Required');
+    expect(html).toContain('policy-tier-banner history-policy-banner review');
+    expect(html).toContain('data-policy-action="Review"');
+    expect(html).toContain('history-action-btn primary review');
     expect(html).toContain('Insert to Input');
     expect(html).toContain('Replace placeholders before pressing Enter');
+
+    const safeHtml = renderToStaticMarkup(
+      <CollapsibleStepRow
+        record={rec}
+        isExpanded={true}
+        onToggleExpand={vi.fn()}
+        policyEval={{ action: 'Safe', reason: 'Read-only command' }}
+        onInsertCommand={vi.fn()}
+        labels={defaultLabels}
+      />
+    );
+    expect(safeHtml).toContain('policy-tier-banner history-policy-banner safe');
+    expect(safeHtml).toContain('data-policy-action="Safe"');
+    expect(safeHtml).not.toContain('history-action-btn primary review');
   });
 });
 

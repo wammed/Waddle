@@ -322,4 +322,42 @@ describe('ExecutionTracker (Phase 2 / Step 2.2 OSC lifecycle mapping)', () => {
     expect(records.map((r) => r.command)).toEqual(['echo 2', 'echo 3']);
     expect(tracker.getEvents()).toHaveLength(5);
   });
+
+  it('supersedes recent fallback record in-memory when matching OSC command arrives late', () => {
+    const { tracker } = createTracker();
+    for (let i = 0; i < OSC_FALLBACK_THRESHOLD - 1; i++) {
+      tracker.noteManualCommandInput(`echo warm_${i}`);
+    }
+    tracker.noteManualCommandInput('echo hello');
+    expect(tracker.getRecords()).toHaveLength(1);
+    expect(tracker.getRecords()[0].trust).toBe('inferred');
+
+    tracker.feedPtyOutput(
+      '\x1b]133;A\x07\x1b]133;B\x07\x1b]633;E;echo hello\x07\x1b]133;C\x07hello\r\n\x1b]133;D;0\x07'
+    );
+    const records = tracker.getRecords();
+    expect(records).toHaveLength(1);
+    expect(records[0].trust).toBe('confirmed');
+    expect(records[0].command_origin).toBe('osc633');
+  });
+
+  it('stops recording both OSC and fallback history when historyRecordingEnabled is false (Shell: Off)', () => {
+    const { tracker, completes, starts } = createTracker({
+      historyRecordingEnabled: false,
+    });
+
+    // Even fish built-in OSC 133;C;cmdline_url + D must not record history when disabled
+    const stripped = tracker.feedPtyOutput(
+      '\x1b]133;A\x07\x1b]133;B\x07\x1b]133;C;cmdline_url=echo%20secret\x07secret\r\n\x1b]133;D;0\x07'
+    );
+    expect(stripped.plainText).toBe('secret\r\n');
+
+    for (let i = 0; i < OSC_FALLBACK_THRESHOLD + 1; i++) {
+      tracker.noteManualCommandInput(`echo skipped_${i}`);
+    }
+
+    expect(starts).toHaveLength(0);
+    expect(completes).toHaveLength(0);
+    expect(tracker.getRecords()).toHaveLength(0);
+  });
 });
