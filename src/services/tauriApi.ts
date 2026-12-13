@@ -690,11 +690,6 @@ export const TauriApi = {
     });
   },
 
-  async historyClearAuditLog(): Promise<number> {
-    if (!isTauri()) return 0;
-    return await invoke<number>('history_clear_audit_log');
-  },
-
   async historyDeleteBefore(beforeMs: number): Promise<number> {
     if (!isTauri()) return 0;
     return await invoke<number>('history_delete_before', { beforeMs });

@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { I18nProvider } from '../../i18n';
+import { TauriApi } from '../../services/tauriApi';
 import type { ExecutionRecord } from '../../types';
 import {
   CollapsibleStepRow,
@@ -246,5 +247,9 @@ describe('HistoryPanelTab SSR rendering', () => {
     expect(html).toContain('Current Session');
     expect(html).toContain('Prune');
     expect(html).toContain('Clear All');
+    const auditMethods = Object.keys(TauriApi).filter((key) =>
+      key.toLowerCase().includes('audit')
+    );
+    expect(auditMethods).toEqual(['historyQueryAuditLog']);
   });
 });

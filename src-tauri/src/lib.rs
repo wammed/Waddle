@@ -368,11 +368,6 @@ fn history_query_audit_log(
 }
 
 #[tauri::command]
-fn history_clear_audit_log(state: State<'_, AppState>) -> Result<usize, String> {
-    state.history_store.clear_audit_log()
-}
-
-#[tauri::command]
 fn history_delete_before(state: State<'_, AppState>, before_ms: i64) -> Result<usize, String> {
     state.history_store.delete_records_before(before_ms)
 }
@@ -507,7 +502,6 @@ pub fn run() {
             history_clear_records,
             history_get_stats,
             history_query_audit_log,
-            history_clear_audit_log,
             history_delete_before,
             history_prune_now,
             history_migrate_legacy,

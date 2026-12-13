@@ -1195,24 +1195,6 @@ impl HistoryStore {
         Ok(entries)
     }
 
-    pub fn clear_audit_log(&self) -> Result<usize, String> {
-        let deleted = {
-            let conn = self.conn.lock();
-            let count = conn
-                .execute("DELETE FROM agent_audit_log", [])
-                .map_err(|e| format!("Failed to clear agent_audit_log: {}", e))?;
-            if self.db_path.is_some() {
-                conn.execute_batch("VACUUM;")
-                    .map_err(|e| format!("Failed to VACUUM after clearing audit log: {}", e))?;
-            }
-            count
-        };
-        if let Some(ref path) = self.db_path {
-            ensure_db_files_0600(path);
-        }
-        Ok(deleted)
-    }
-
     pub fn get_stats(&self) -> Result<HistoryStats, String> {
         let conn = self.conn.lock();
         let total_i64: i64 = conn
@@ -1843,10 +1825,6 @@ mod tests {
         let audits = store.query_audit_entries(Some("run-1"), None).unwrap();
         assert_eq!(audits.len(), 1);
         assert_eq!(audits[0].id, "aud-1");
-
-        // Audit log can still be cleared explicitly
-        assert_eq!(store.clear_audit_log().unwrap(), 1);
-        assert_eq!(store.get_stats().unwrap().audit_records, 0);
     }
 
     #[test]
@@ -2261,5 +2239,161 @@ mod tests {
             ctx.recent_outputs[0].output_compressed.chars().count()
                 <= AI_CONTEXT_COMPRESSED_OUTPUT_MAX_CHARS
         );
+    }
+
+    #[test]
+    fn test_save_and_restore_persists_records_and_audit_log_across_reopen() {
+        let dir = TempDirGuard::new();
+        let db_path = dir.db_path();
+
+        {
+            let store = HistoryStore::open_at(db_path.clone()).expect("open_at initial");
+            let mut rec = sample_running_record("persist-1", "sess-persist");
+            rec.command = Some("cargo check --all-targets".to_string());
+            rec.masked_command = Some("cargo check --all-targets".to_string());
+            rec.status = CommandState::Completed;
+            rec.exit_code = Some(0);
+            rec.finished_at = Some(rec.started_at.unwrap_or(0) + 1250);
+            rec.output = "Finished `dev` profile".to_string();
+            store.upsert_record(&rec).expect("upsert persisted record");
+
+            store
+                .insert_audit_entry(&AgentAuditEntry {
+                    id: "aud-persist-1".to_string(),
+                    run_id: "run-persist".to_string(),
+                    step_index: 0,
+                    command_masked: "git status -s".to_string(),
+                    policy_action: "AgentSafe".to_string(),
+                    policy_reason: "Read-only inspection".to_string(),
+                    approval_status: "auto".to_string(),
+                    exit_code: Some(0),
+                    created_at: 1_700_000_000_500,
+                })
+                .expect("insert persisted audit entry");
+        }
+
+        let reopened = HistoryStore::open_at(db_path).expect("reopen persisted");
+        let loaded = reopened
+            .get_record("persist-1")
+            .expect("get_record")
+            .expect("record must survive reopen");
+        assert_eq!(loaded.status, CommandState::Completed);
+        assert_eq!(loaded.exit_code, Some(0));
+        assert_eq!(loaded.trust, TrustLevel::Confirmed);
+        assert_eq!(
+            loaded.masked_command.as_deref(),
+            Some("cargo check --all-targets")
+        );
+        assert!(loaded.output.contains("Finished `dev` profile"));
+
+        let queried = reopened
+            .query_records(&HistoryQuery::default())
+            .expect("query_records after reopen");
+        assert_eq!(queried.total_count, 1);
+        assert_eq!(queried.records[0].id, "persist-1");
+
+        let audits = reopened
+            .query_audit_entries(Some("run-persist"), None)
+            .expect("query_audit_entries");
+        assert_eq!(audits.len(), 1);
+        assert_eq!(audits[0].id, "aud-persist-1");
+        assert_eq!(audits[0].command_masked, "git status -s");
+    }
+
+    #[test]
+    fn test_uncheckpointed_wal_crash_recovery_preserves_committed_and_reconciles_running() {
+        let src_dir = TempDirGuard::new();
+        let src_db = src_dir.db_path();
+        {
+            let store = HistoryStore::open_at(src_db.clone()).expect("open_at base");
+            let mut base = sample_running_record("wal-base", "sess-wal");
+            base.status = CommandState::Completed;
+            base.exit_code = Some(0);
+            store.upsert_record(&base).unwrap();
+        }
+
+        // Simulate abrupt crash while committed records live uncheckpointed in -wal
+        let crash_dir = TempDirGuard::new();
+        let crash_db = crash_dir.db_path();
+        fs::create_dir_all(crash_db.parent().unwrap()).unwrap();
+        {
+            let live_store = HistoryStore::open_at(src_db.clone()).expect("open live WAL store");
+            live_store
+                .conn
+                .lock()
+                .execute_batch("PRAGMA wal_autocheckpoint = 0;")
+                .unwrap();
+
+            let mut done = sample_running_record("wal-done", "sess-wal");
+            done.command = Some("ls -la".to_string());
+            done.masked_command = Some("ls -la".to_string());
+            done.status = CommandState::Completed;
+            done.exit_code = Some(0);
+            done.finished_at = Some(done.started_at.unwrap_or(0) + 15);
+            done.output = "ok".to_string();
+            live_store.upsert_record(&done).unwrap();
+
+            let inflight = sample_running_record("wal-inflight", "sess-wal");
+            live_store.upsert_record(&inflight).unwrap();
+
+            let wal_src = PathBuf::from(format!("{}-wal", src_db.display()));
+            assert!(
+                wal_src.exists() && fs::metadata(&wal_src).unwrap().len() > 0,
+                "expected non-empty uncheckpointed -wal file before crash snapshot"
+            );
+            fs::copy(&src_db, &crash_db).unwrap();
+            fs::copy(
+                &wal_src,
+                PathBuf::from(format!("{}-wal", crash_db.display())),
+            )
+            .unwrap();
+        }
+
+        let recovered =
+            HistoryStore::open_at(crash_db).expect("reopen uncheckpointed WAL snapshot");
+        assert!(recovered.check_integrity().unwrap());
+        assert!(!recovered.get_stats().unwrap().recovered_from_corruption);
+
+        let done = recovered.get_record("wal-done").unwrap().unwrap();
+        assert_eq!(done.status, CommandState::Completed);
+        assert_eq!(done.exit_code, Some(0));
+
+        let inflight = recovered.get_record("wal-inflight").unwrap().unwrap();
+        assert_eq!(inflight.status, CommandState::Unknown);
+        assert_eq!(inflight.exit_code, None);
+        assert!(inflight.inconsistent);
+    }
+
+    #[test]
+    fn test_truncated_db_quarantined_and_rebuilt_cleanly() {
+        let dir = TempDirGuard::new();
+        let db_path = dir.db_path();
+
+        {
+            let store = HistoryStore::open_at(db_path.clone()).expect("open_at populate");
+            let mut rec = sample_running_record("trunc-1", "sess-trunc");
+            rec.status = CommandState::Completed;
+            rec.exit_code = Some(0);
+            rec.output = "payload ".repeat(200);
+            store.upsert_record(&rec).unwrap();
+        }
+
+        // Truncate populated SQLite file mid-header/page (keep first 512 bytes only)
+        let bytes = fs::read(&db_path).expect("read populated db");
+        assert!(bytes.len() > 1024);
+        fs::write(&db_path, &bytes[..512]).expect("write truncated db");
+
+        let rebuilt = HistoryStore::open_at(db_path.clone()).expect("quarantine & rebuild");
+        assert!(rebuilt.check_integrity().unwrap());
+        assert!(rebuilt.get_stats().unwrap().recovered_from_corruption);
+
+        let parent_entries: Vec<String> = fs::read_dir(db_path.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(parent_entries
+            .iter()
+            .any(|n| n.starts_with("history.db.corrupt.")));
     }
 }
