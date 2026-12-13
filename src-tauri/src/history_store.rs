@@ -1,6 +1,7 @@
 use crate::execution_types::{
     CommandOrigin, CommandState, ExecutionRecord, ExecutionSource, TrustLevel,
 };
+use crate::secret_masker;
 use parking_lot::Mutex;
 use rusqlite::{params, params_from_iter, types::Value, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -513,12 +514,18 @@ impl HistoryStore {
             }
         }
 
-        let command_masked = record
+        let raw_cmd_candidate = record
             .masked_command
             .as_deref()
             .filter(|s| !s.is_empty())
             .or_else(|| record.command.as_deref().filter(|s| !s.is_empty()))
             .unwrap_or("");
+        let sanitized_cmd = secret_masker::sanitize_command_for_history(raw_cmd_candidate);
+        let sanitized_output = secret_masker::sanitize_output_for_history(&record.output);
+        let output_truncated = record.truncated || sanitized_output.truncated;
+        let redaction_count = sanitized_cmd
+            .redaction_count
+            .saturating_add(sanitized_output.redaction_count) as i64;
 
         let (normalized_status, normalized_trust, normalized_exit_code) = if record.inconsistent {
             let st = if record.status == CommandState::Interrupted {
@@ -553,7 +560,7 @@ impl HistoryStore {
                 ?7, ?8, ?9, ?10, ?11,
                 ?12, ?13, ?14, ?15, ?16,
                 ?17, ?18, ?19, ?20, ?21,
-                0, ?22, ?22
+                ?22, ?23, ?23
             )
             ON CONFLICT(id) DO UPDATE SET
                 pane_id = excluded.pane_id,
@@ -576,6 +583,7 @@ impl HistoryStore {
                 osc133 = excluded.osc133,
                 inconsistent = excluded.inconsistent,
                 inconsistency_reason = excluded.inconsistency_reason,
+                redaction_count = excluded.redaction_count,
                 updated_at = excluded.updated_at
             ",
             params![
@@ -585,7 +593,7 @@ impl HistoryStore {
                 record.session_id,
                 source_to_str(record.source),
                 record.agent_run_id,
-                command_masked,
+                sanitized_cmd.text,
                 origin_to_str(record.command_origin),
                 state_to_str(normalized_status),
                 trust_to_str(normalized_trust),
@@ -595,15 +603,16 @@ impl HistoryStore {
                 record.finished_at,
                 duration_ms,
                 normalized_exit_code,
-                record.output,
-                i64::from(record.truncated),
+                sanitized_output.text,
+                i64::from(output_truncated),
                 i64::from(record.osc133),
                 i64::from(record.inconsistent),
                 record.inconsistency_reason,
+                redaction_count,
                 now,
             ],
         )
-        .map_err(|e| format!("Failed to upsert command history record: {}", e))?;
+        .map_err(|_| "Failed to upsert command history record".to_string())?;
 
         tx.commit()
             .map_err(|e| format!("Failed to commit history upsert transaction: {}", e))?;
@@ -774,6 +783,7 @@ impl HistoryStore {
     /// Kept `pub(crate)` so untrusted UI callers cannot fabricate audit rows via IPC.
     #[allow(dead_code)]
     pub(crate) fn insert_audit_entry(&self, entry: &AgentAuditEntry) -> Result<(), String> {
+        let sanitized_cmd = secret_masker::sanitize_command_for_history(&entry.command_masked);
         let conn = self.conn.lock();
         conn.execute(
             "
@@ -787,7 +797,7 @@ impl HistoryStore {
                 entry.id,
                 entry.run_id,
                 entry.step_index,
-                entry.command_masked,
+                sanitized_cmd.text,
                 entry.policy_action,
                 entry.policy_reason,
                 entry.approval_status,
@@ -795,8 +805,21 @@ impl HistoryStore {
                 entry.created_at,
             ],
         )
-        .map_err(|e| format!("Failed to insert agent audit log entry: {}", e))?;
+        .map_err(|_| "Failed to insert agent audit log entry".to_string())?;
         Ok(())
+    }
+
+    pub fn get_redaction_count(&self, id: &str) -> Result<Option<usize>, String> {
+        let conn = self.conn.lock();
+        let count_opt: Option<i64> = conn
+            .query_row(
+                "SELECT redaction_count FROM command_history WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("Failed to read redaction_count for {}: {}", id, e))?;
+        Ok(count_opt.map(|v| usize::try_from(v).unwrap_or(0)))
     }
 
     pub fn query_audit_entries(
@@ -1298,5 +1321,68 @@ mod tests {
                 .exit_code,
             Some(0)
         );
+    }
+
+    #[test]
+    fn test_upsert_enforces_rust_secret_masker_64kb_limit_on_error_output_and_audit_log() {
+        let store = HistoryStore::open_in_memory().expect("open_in_memory");
+        let gh_token = format!("ghp_{}", "XyZ0123456789".repeat(3));
+        let db_pass = format!("{}{}", "pg", "_secret_pw_987654");
+
+        let mut rec = sample_running_record("rec-mask-limit", "sess-m");
+        rec.command = Some(format!("psql postgres://admin:{}@db.local/app", db_pass));
+        rec.masked_command = None;
+        rec.status = CommandState::Failed;
+        rec.exit_code = Some(1);
+        rec.output = format!(
+            "HEAD {}\n{}\n\x1b[31merror: auth failed token={}\x1b[0m\n",
+            gh_token,
+            "error line padding 1234567890\n".repeat(3000),
+            db_pass
+        );
+
+        store.upsert_record(&rec).expect("upsert_record");
+
+        let loaded = store.get_record("rec-mask-limit").unwrap().unwrap();
+        assert_eq!(loaded.status, CommandState::Failed);
+        assert_eq!(loaded.exit_code, Some(1));
+        assert!(loaded.truncated);
+        assert!(loaded.output.len() <= secret_masker::HISTORY_OUTPUT_MAX_BYTES);
+        assert!(!loaded.output.contains(&gh_token));
+        assert!(!loaded.output.contains(&db_pass));
+        assert!(!loaded.output.contains('\x1b'));
+        assert!(!loaded.masked_command.as_deref().unwrap().contains(&db_pass));
+        assert!(loaded
+            .masked_command
+            .as_deref()
+            .unwrap()
+            .contains("[REDACTED_URL_CREDENTIAL]"));
+
+        let redactions = store
+            .get_redaction_count("rec-mask-limit")
+            .unwrap()
+            .unwrap();
+        assert!(redactions >= 2);
+
+        // Audit entry command_masked is also sanitized on insert
+        store
+            .insert_audit_entry(&AgentAuditEntry {
+                id: "aud-secret".to_string(),
+                run_id: "run-s".to_string(),
+                step_index: 0,
+                command_masked: format!("curl https://u:{}@api.local/v1", db_pass),
+                policy_action: "AgentBlock".to_string(),
+                policy_reason: "blocked".to_string(),
+                approval_status: "blocked".to_string(),
+                exit_code: None,
+                created_at: 900,
+            })
+            .unwrap();
+        let audits = store.query_audit_entries(Some("run-s"), None).unwrap();
+        assert_eq!(audits.len(), 1);
+        assert!(!audits[0].command_masked.contains(&db_pass));
+        assert!(audits[0]
+            .command_masked
+            .contains("[REDACTED_URL_CREDENTIAL]"));
     }
 }

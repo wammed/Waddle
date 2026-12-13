@@ -24,11 +24,37 @@ const RULES: SecretRule[] = [
     regex: /-----BEGIN (?:[A-Z0-9_-]+\s+)?PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z0-9_-]+\s+)?PRIVATE KEY-----/g,
     replace: () => '[REDACTED_PRIVATE_KEY_BLOCK]',
   },
+  // 1b. Unclosed / truncated Private Key Blocks (preserves OSC BEL/ESC terminators)
+  {
+    name: 'UnclosedPrivateKeyBlock',
+    regex: /-----BEGIN (?:[A-Z0-9_-]+\s+)?PRIVATE KEY-----[^\x07\x1b]*/g,
+    replace: () => '[REDACTED_PRIVATE_KEY_BLOCK]',
+  },
   // 2. Bearer Tokens in HTTP headers or curl output
   {
     name: 'BearerToken',
     regex: /\b(Bearer\s+)([A-Za-z0-9\-_.+=/]{16,})\b/gi,
     replace: (_match, prefix: string) => `${prefix}[REDACTED_BEARER_TOKEN]`,
+    getValueRange: (match) => {
+      const start = match.index + match[1].length;
+      return { start, end: start + match[2].length };
+    },
+  },
+  // 2b. HTTP Basic Auth headers
+  {
+    name: 'HttpBasicAuth',
+    regex: /\b((?:Proxy-)?Authorization\s*:\s*Basic\s+)([A-Za-z0-9+/=]{8,})/gi,
+    replace: (_match, prefix: string) => `${prefix}[REDACTED_BASIC_AUTH]`,
+    getValueRange: (match) => {
+      const start = match.index + match[1].length;
+      return { start, end: start + match[2].length };
+    },
+  },
+  // 2c. HTTP Cookie / Set-Cookie headers
+  {
+    name: 'HttpCookieHeader',
+    regex: /^((?:Set-)?Cookie\s*:\s*)(?![^\r\n\x07\x1b]*\[REDACTED_COOKIE\])([^\r\n\x07\x1b]+)/gim,
+    replace: (_match, prefix: string) => `${prefix}[REDACTED_COOKIE]`,
     getValueRange: (match) => {
       const start = match.index + match[1].length;
       return { start, end: start + match[2].length };
@@ -77,6 +103,12 @@ const RULES: SecretRule[] = [
       return `${prefix}${'•'.repeat(12)}[REDACTED_AI_KEY]`;
     },
   },
+  // 6b. Developer platform tokens (npm, PyPI, GitLab, HuggingFace, Stripe, Supabase)
+  {
+    name: 'DeveloperToken',
+    regex: /\b((?:npm_[A-Za-z0-9]{30,}|pypi-[A-Za-z0-9_-]{30,}|glpat-[A-Za-z0-9_-]{20,}|hf_[A-Za-z0-9]{25,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{20,}|sbp_[A-Za-z0-9]{30,}))\b/g,
+    replace: () => '[REDACTED_DEV_TOKEN]',
+  },
   // 7. Slack Tokens (Bot xoxb-, User xoxp-, App xoxa-, Refresh xoxr-, Workspace xoxs-)
   {
     name: 'SlackToken',
@@ -94,6 +126,17 @@ const RULES: SecretRule[] = [
     name: 'JWT',
     regex: /\b(eyJ[A-Za-z0-9-_=]{10,}\.eyJ[A-Za-z0-9-_=]{10,}\.[A-Za-z0-9-_.+/=]{10,})\b/g,
     replace: () => '[REDACTED_JWT]',
+  },
+  // 9b. URL embedded credentials (https://user:pass@..., postgres://..., redis://:pass@...)
+  {
+    name: 'UrlCredentials',
+    regex: /\b((?:https?|postgres(?:ql)?|mysql|mariadb|rediss?|mongodb(?:\+srv)?|amqps?|s?ftp):\/\/)([^\s/@:'"]*:)(?![^\s/@'"\x00-\x1f\x7f]*\[REDACTED)(?![^\s/@'"\x00-\x1f\x7f]*•)([^\s/@'"\x00-\x1f\x7f]{4,})@/gi,
+    replace: (_match, scheme: string, userPart: string) =>
+      `${scheme}${userPart}[REDACTED_URL_CREDENTIAL]@`,
+    getValueRange: (match) => {
+      const start = match.index + match[1].length + match[2].length;
+      return { start, end: start + match[3].length };
+    },
   },
   // 10. Generic Key/Password/Token/Credential key-value assignments (supports prefixed env vars like OPENAI_API_KEY, SLACK_BOT_TOKEN, etc.)
   {

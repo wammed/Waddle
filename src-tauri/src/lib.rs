@@ -9,6 +9,7 @@ pub mod git_ops;
 pub mod history_store;
 pub mod kitty;
 pub mod pty;
+pub mod secret_masker;
 pub mod shell_integration;
 pub mod system;
 
