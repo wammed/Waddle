@@ -1,5 +1,6 @@
 .DS_Store
 .aider*
+scratch/
 node_modules/
 dist/
 src-tauri/target/
