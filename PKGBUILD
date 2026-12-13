@@ -1,4 +1,4 @@
-# Maintainer: Susie <susie@localhost>
+# Maintainer: wammed <https://github.com/wammed/Waddle>
 pkgname=waddle
 pkgver=0.1.0
 pkgrel=1
