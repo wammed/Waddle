@@ -22,6 +22,9 @@ import {
   HistoryQueryResult,
   HistoryStats,
   AgentAuditEntry,
+  PruneReport,
+  LegacySessionHistoryEntry,
+  AiHistoryContext,
 } from '../types';
 
 export const isTauri = () => {
@@ -690,6 +693,38 @@ export const TauriApi = {
   async historyClearAuditLog(): Promise<number> {
     if (!isTauri()) return 0;
     return await invoke<number>('history_clear_audit_log');
+  },
+
+  async historyDeleteBefore(beforeMs: number): Promise<number> {
+    if (!isTauri()) return 0;
+    return await invoke<number>('history_delete_before', { beforeMs });
+  },
+
+  async historyPruneNow(): Promise<PruneReport> {
+    if (!isTauri()) {
+      return { expired_deleted: 0, fifo_deleted: 0, vacuumed: false };
+    }
+    return await invoke<PruneReport>('history_prune_now');
+  },
+
+  async historyMigrateLegacy(entries: LegacySessionHistoryEntry[]): Promise<number> {
+    if (!isTauri()) return 0;
+    return await invoke<number>('history_migrate_legacy', { entries });
+  },
+
+  async historyQueryAiContext(sessionId: string, paneId?: string): Promise<AiHistoryContext> {
+    if (!isTauri()) {
+      return {
+        session_id: sessionId,
+        pane_id: paneId ?? null,
+        recent_commands: [],
+        recent_outputs: [],
+      };
+    }
+    return await invoke<AiHistoryContext>('history_query_ai_context', {
+      sessionId,
+      paneId: paneId ?? null,
+    });
   },
 };
 

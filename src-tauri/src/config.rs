@@ -2,6 +2,8 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -192,6 +194,65 @@ impl Default for EditorConfig {
     }
 }
 
+pub const HISTORY_RETENTION_DAYS_DEFAULT: u32 = 30;
+pub const HISTORY_RETENTION_DAYS_MIN: u32 = 7;
+pub const HISTORY_RETENTION_DAYS_MAX: u32 = 90;
+pub const HISTORY_MAX_SIZE_MB_DEFAULT: u32 = 50;
+pub const HISTORY_MAX_SIZE_MB_MIN: u32 = 5;
+pub const HISTORY_MAX_SIZE_MB_MAX: u32 = 50;
+pub const HISTORY_MAX_RECORDS_DEFAULT: usize = 10_000;
+pub const HISTORY_MAX_RECORDS_MIN: usize = 100;
+pub const HISTORY_MAX_RECORDS_MAX: usize = 10_000;
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct HistoryConfig {
+    #[serde(default = "default_history_retention_days")]
+    pub retention_days: u32,
+    #[serde(default = "default_history_max_size_mb")]
+    pub max_size_mb: u32,
+    #[serde(default = "default_history_max_records")]
+    pub max_records: usize,
+}
+
+fn default_history_retention_days() -> u32 {
+    HISTORY_RETENTION_DAYS_DEFAULT
+}
+
+fn default_history_max_size_mb() -> u32 {
+    HISTORY_MAX_SIZE_MB_DEFAULT
+}
+
+fn default_history_max_records() -> usize {
+    HISTORY_MAX_RECORDS_DEFAULT
+}
+
+impl Default for HistoryConfig {
+    fn default() -> Self {
+        Self {
+            retention_days: HISTORY_RETENTION_DAYS_DEFAULT,
+            max_size_mb: HISTORY_MAX_SIZE_MB_DEFAULT,
+            max_records: HISTORY_MAX_RECORDS_DEFAULT,
+        }
+    }
+}
+
+impl HistoryConfig {
+    /// Clamps history retention and capacity limits to safe bounds (`D-P0-07`: unlimited disabled).
+    pub fn normalized(&self) -> Self {
+        Self {
+            retention_days: self
+                .retention_days
+                .clamp(HISTORY_RETENTION_DAYS_MIN, HISTORY_RETENTION_DAYS_MAX),
+            max_size_mb: self
+                .max_size_mb
+                .clamp(HISTORY_MAX_SIZE_MB_MIN, HISTORY_MAX_SIZE_MB_MAX),
+            max_records: self
+                .max_records
+                .clamp(HISTORY_MAX_RECORDS_MIN, HISTORY_MAX_RECORDS_MAX),
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
 pub struct AppConfig {
     #[serde(default)]
@@ -204,6 +265,8 @@ pub struct AppConfig {
     pub kitty_graphics: KittyGraphicsConfig,
     #[serde(default)]
     pub editor: EditorConfig,
+    #[serde(default)]
+    pub history: HistoryConfig,
 }
 
 pub struct ConfigManager {
@@ -274,6 +337,10 @@ impl ConfigManager {
             .unwrap_or_else(|| PathBuf::from("."))
             .join("waddle");
         let _ = fs::create_dir_all(&config_dir);
+        #[cfg(unix)]
+        {
+            let _ = fs::set_permissions(&config_dir, fs::Permissions::from_mode(0o700));
+        }
         crate::ai::ensure_global_rules(&config_dir);
         Self {
             config_path: config_dir.join("config.json"),
@@ -285,11 +352,20 @@ impl ConfigManager {
         let safe_name = validate_image_data_and_filename(file_name, data)?;
         let wallpapers_dir = self.config_dir.join("wallpapers");
         let _ = fs::create_dir_all(&wallpapers_dir);
+        #[cfg(unix)]
+        {
+            let _ = fs::set_permissions(&self.config_dir, fs::Permissions::from_mode(0o700));
+            let _ = fs::set_permissions(&wallpapers_dir, fs::Permissions::from_mode(0o700));
+        }
 
         let file_path = wallpapers_dir.join(safe_name);
 
         fs::write(&file_path, data)
             .map_err(|e| format!("Failed to save wallpaper image: {}", e))?;
+        #[cfg(unix)]
+        {
+            let _ = fs::set_permissions(&file_path, fs::Permissions::from_mode(0o600));
+        }
 
         Ok(file_path.to_string_lossy().to_string())
     }
@@ -325,10 +401,26 @@ impl ConfigManager {
     }
 
     pub fn load(&self) -> AppConfig {
+        #[cfg(unix)]
+        {
+            if self.config_dir.exists() {
+                let _ = fs::set_permissions(&self.config_dir, fs::Permissions::from_mode(0o700));
+            }
+        }
         if self.config_path.exists() {
+            #[cfg(unix)]
+            {
+                let _ = fs::set_permissions(&self.config_path, fs::Permissions::from_mode(0o600));
+            }
             if let Ok(content) = fs::read_to_string(&self.config_path) {
                 if let Ok(mut cfg) = serde_json::from_str::<AppConfig>(&content) {
-                    if self.migrate_base64_wallpaper(&mut cfg) {
+                    let mut needs_save = self.migrate_base64_wallpaper(&mut cfg);
+                    let normalized_history = cfg.history.normalized();
+                    if cfg.history != normalized_history {
+                        cfg.history = normalized_history;
+                        needs_save = true;
+                    }
+                    if needs_save {
                         let _ = self.save_internal(&cfg);
                     }
                     return cfg;
@@ -341,15 +433,27 @@ impl ConfigManager {
     }
 
     fn save_internal(&self, config: &AppConfig) -> Result<(), String> {
+        if !self.config_dir.exists() {
+            let _ = fs::create_dir_all(&self.config_dir);
+        }
+        #[cfg(unix)]
+        {
+            let _ = fs::set_permissions(&self.config_dir, fs::Permissions::from_mode(0o700));
+        }
         let json = serde_json::to_string_pretty(config)
             .map_err(|e| format!("Failed to serialize config: {}", e))?;
         fs::write(&self.config_path, json)
             .map_err(|e| format!("Failed to write config file: {}", e))?;
+        #[cfg(unix)]
+        {
+            let _ = fs::set_permissions(&self.config_path, fs::Permissions::from_mode(0o600));
+        }
         Ok(())
     }
 
     pub fn save(&self, config: &AppConfig) -> Result<(), String> {
         let mut cfg = config.clone();
+        cfg.history = cfg.history.normalized();
         if let Some(ref bg) = cfg.terminal.background_image {
             validate_wallpaper_file_path(bg)?;
         }
@@ -598,5 +702,52 @@ mod tests {
         assert!(serialized.contains("\"shell_integration\":\"off\""));
         let round_trip: TerminalConfig = serde_json::from_str(&serialized).unwrap();
         assert_eq!(round_trip.shell_integration, ShellIntegrationMode::Off);
+    }
+
+    #[test]
+    fn test_history_config_clamping_and_permissions() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("waddle_hist_cfg_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&temp_dir).unwrap();
+        let manager = ConfigManager {
+            config_path: temp_dir.join("config.json"),
+            config_dir: temp_dir.clone(),
+        };
+
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.history.retention_days, 30);
+        assert_eq!(cfg.history.max_size_mb, 50);
+        assert_eq!(cfg.history.max_records, 10_000);
+
+        // Out-of-range inputs (e.g., 0 or "unlimited" large numbers) must be clamped
+        cfg.history.retention_days = 0;
+        cfg.history.max_size_mb = 999;
+        cfg.history.max_records = 50_000;
+        manager.save(&cfg).unwrap();
+
+        let loaded = manager.load();
+        assert_eq!(loaded.history.retention_days, HISTORY_RETENTION_DAYS_MIN);
+        assert_eq!(loaded.history.max_size_mb, HISTORY_MAX_SIZE_MB_MAX);
+        assert_eq!(loaded.history.max_records, HISTORY_MAX_RECORDS_MAX);
+
+        cfg.history.retention_days = 365;
+        assert_eq!(
+            cfg.history.normalized().retention_days,
+            HISTORY_RETENTION_DAYS_MAX
+        );
+
+        #[cfg(unix)]
+        {
+            let dir_mode = fs::metadata(&temp_dir).unwrap().permissions().mode() & 0o777;
+            let file_mode = fs::metadata(&manager.config_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(file_mode, 0o600);
+        }
+
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }

@@ -8,6 +8,9 @@ const storageMock = (() => {
     setItem: vi.fn((key: string, val: string) => {
       store[key] = val;
     }),
+    removeItem: vi.fn((key: string) => {
+      delete store[key];
+    }),
     clear: () => {
       store = {};
     },
@@ -26,6 +29,7 @@ const storageMock = (() => {
     }
     storageMock.setItem(k, v);
   },
+  removeItem: (k: string) => storageMock.removeItem(k),
 };
 
 (globalThis as any).window = {
@@ -162,5 +166,42 @@ describe('sessionHistory', () => {
     expect(instance.getRecords().length).toBe(2);
     expect(instance.getRecords()[0].command).toBe('git status');
     expect(instance.getRecords()[1].command).toBe('');
+  });
+
+  it('migrates legacy localStorage records to SQLite via TauriApi and deletes the key on success only', async () => {
+    storageMock.setItem(
+      'waddle_session_history_records',
+      JSON.stringify([
+        { id: 'leg-1', command: 'echo hello', cwd: '/tmp', timestamp: 123456, paneId: 'p1' },
+        { id: 'leg-empty', command: '   ', cwd: '/tmp', timestamp: 123457 },
+      ])
+    );
+
+    const { TauriApi } = await import('../tauriApi');
+    const { migrateLegacySessionHistoryToSqlite } = await import('../sessionHistory');
+
+    (globalThis.window as any).__TAURI_INTERNALS__ = {};
+    const spy = vi.spyOn(TauriApi, 'historyMigrateLegacy').mockResolvedValueOnce(1);
+
+    try {
+      const migrated = await migrateLegacySessionHistoryToSqlite();
+      expect(migrated).toBe(1);
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(spy.mock.calls[0][0]).toHaveLength(1);
+      expect(spy.mock.calls[0][0][0].id).toBe('leg-1');
+      expect(storageMock.getItem('waddle_session_history_records')).toBeNull();
+
+      // If migration IPC fails, localStorage key must NOT be discarded
+      storageMock.setItem(
+        'waddle_session_history_records',
+        JSON.stringify([{ id: 'leg-2', command: 'ls', cwd: '/tmp', timestamp: 222 }])
+      );
+      spy.mockRejectedValueOnce(new Error('db busy'));
+      await expect(migrateLegacySessionHistoryToSqlite()).rejects.toThrow('db busy');
+      expect(storageMock.getItem('waddle_session_history_records')).not.toBeNull();
+    } finally {
+      spy.mockRestore();
+      delete (globalThis.window as any).__TAURI_INTERNALS__;
+    }
   });
 });

@@ -1,3 +1,4 @@
+use crate::config::{HistoryConfig, HISTORY_RETENTION_DAYS_MAX, HISTORY_RETENTION_DAYS_MIN};
 use crate::execution_types::{
     CommandOrigin, CommandState, ExecutionRecord, ExecutionSource, TrustLevel,
 };
@@ -9,11 +10,99 @@ use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const DEFAULT_QUERY_LIMIT: usize = 50;
 const MAX_QUERY_LIMIT: usize = 500;
 const DEFAULT_AUDIT_LIMIT: usize = 200;
+const PERIODIC_PRUNE_WRITE_CADENCE: usize = 25;
+const MS_PER_DAY: i64 = 86_400_000;
+
+pub const AI_CONTEXT_METADATA_LIMIT: usize = 5;
+pub const AI_CONTEXT_OUTPUT_LIMIT: usize = 2;
+pub const AI_CONTEXT_COMPRESSED_OUTPUT_MAX_CHARS: usize = 2048;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryRetentionPolicy {
+    pub retention_days: u32,
+    pub max_size_bytes: u64,
+    pub max_records: usize,
+}
+
+impl Default for HistoryRetentionPolicy {
+    fn default() -> Self {
+        Self::from(&HistoryConfig::default())
+    }
+}
+
+impl From<&HistoryConfig> for HistoryRetentionPolicy {
+    fn from(cfg: &HistoryConfig) -> Self {
+        let norm = cfg.normalized();
+        Self {
+            retention_days: norm.retention_days,
+            max_size_bytes: u64::from(norm.max_size_mb).saturating_mul(1024 * 1024),
+            max_records: norm.max_records,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PruneReport {
+    pub expired_deleted: usize,
+    pub fifo_deleted: usize,
+    pub vacuumed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LegacySessionHistoryEntry {
+    pub id: String,
+    pub command: String,
+    pub cwd: String,
+    pub timestamp: i64,
+    #[serde(default, alias = "durationMs")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, alias = "exitCode")]
+    pub exit_code: Option<i32>,
+    #[serde(default, alias = "outputSnippet")]
+    pub output_snippet: Option<String>,
+    #[serde(default, alias = "paneId")]
+    pub pane_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiHistoryMetadataItem {
+    pub id: String,
+    pub session_id: String,
+    pub pane_id: String,
+    pub command_masked: String,
+    pub cwd: String,
+    pub status: CommandState,
+    pub exit_code: Option<i32>,
+    pub trust: TrustLevel,
+    pub started_at: Option<i64>,
+    pub finished_at: Option<i64>,
+    pub duration_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiHistoryOutputItem {
+    pub command_id: String,
+    pub command_masked: String,
+    pub status: CommandState,
+    pub exit_code: Option<i32>,
+    pub trust: TrustLevel,
+    pub output_compressed: String,
+    pub output_truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiHistoryContext {
+    pub session_id: String,
+    pub pane_id: Option<String>,
+    pub recent_commands: Vec<AiHistoryMetadataItem>,
+    pub recent_outputs: Vec<AiHistoryOutputItem>,
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HistoryQuery {
@@ -236,11 +325,11 @@ fn quarantine_corrupt_db(db_path: &Path) {
 fn configure_connection(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(
         "
+        PRAGMA auto_vacuum = INCREMENTAL;
         PRAGMA journal_mode = WAL;
         PRAGMA synchronous = NORMAL;
         PRAGMA foreign_keys = ON;
         PRAGMA busy_timeout = 5000;
-        PRAGMA auto_vacuum = INCREMENTAL;
         ",
     )
     .map_err(|e| format!("Failed to configure SQLite PRAGMAs: {}", e))
@@ -329,6 +418,11 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
         CREATE INDEX IF NOT EXISTS idx_agent_audit_log_created
             ON agent_audit_log (created_at DESC);
 
+        CREATE TABLE IF NOT EXISTS history_meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+
         PRAGMA user_version = 1;
         ",
     )
@@ -410,11 +504,182 @@ fn row_to_execution_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<Executio
     })
 }
 
+fn compress_output_head_tail(masked: &str, max_chars: usize) -> (String, bool) {
+    let char_count = masked.chars().count();
+    if char_count <= max_chars {
+        return (masked.to_string(), false);
+    }
+    if max_chars < 64 {
+        let head: String = masked.chars().take(max_chars).collect();
+        return (head, true);
+    }
+
+    let head_len = (max_chars * 40) / 100;
+    let tail_len = (max_chars * 48) / 100;
+    let omitted = char_count.saturating_sub(head_len + tail_len);
+    let marker = format!("\n... [TRUNCATED {} CHARS] ...\n", omitted);
+    let marker_len = marker.chars().count();
+    let adjusted_tail = tail_len.min(max_chars.saturating_sub(head_len + marker_len));
+
+    let head: String = masked.chars().take(head_len).collect();
+    let skip_to_tail = char_count.saturating_sub(adjusted_tail);
+    let tail: String = masked.chars().skip(skip_to_tail).collect();
+    (format!("{}{}{}", head, marker, tail), true)
+}
+
+fn measure_disk_or_logical_bytes(conn: &Connection, db_path: Option<&Path>) -> u64 {
+    if let Some(path) = db_path {
+        let main_len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        let wal_len = fs::metadata(format!("{}-wal", path.display()))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        return main_len.saturating_add(wal_len);
+    }
+    let page_count: u64 = conn
+        .query_row("PRAGMA page_count;", [], |r| r.get::<_, i64>(0))
+        .ok()
+        .and_then(|v| u64::try_from(v).ok())
+        .unwrap_or(0);
+    let page_size: u64 = conn
+        .query_row("PRAGMA page_size;", [], |r| r.get::<_, i64>(0))
+        .ok()
+        .and_then(|v| u64::try_from(v).ok())
+        .unwrap_or(4096);
+    let freelist_count: u64 = conn
+        .query_row("PRAGMA freelist_count;", [], |r| r.get::<_, i64>(0))
+        .ok()
+        .and_then(|v| u64::try_from(v).ok())
+        .unwrap_or(0);
+    page_count
+        .saturating_sub(freelist_count)
+        .saturating_mul(page_size)
+}
+
+fn delete_oldest_terminal_rows(conn: &Connection, count: usize) -> Result<usize, String> {
+    if count == 0 {
+        return Ok(0);
+    }
+    conn.execute(
+        "
+        DELETE FROM command_history
+        WHERE id IN (
+            SELECT id FROM command_history
+            WHERE status NOT IN ('pending', 'running')
+            ORDER BY COALESCE(started_at, created_at) ASC, created_at ASC, id ASC
+            LIMIT ?1
+        )
+        ",
+        params![count as i64],
+    )
+    .map_err(|e| format!("Failed to FIFO delete oldest history rows: {}", e))
+}
+
+fn prune_inner(
+    conn: &mut Connection,
+    db_path: Option<&Path>,
+    policy: &HistoryRetentionPolicy,
+    now_ms: i64,
+    enforce_expiry: bool,
+) -> Result<PruneReport, String> {
+    let mut report = PruneReport::default();
+
+    if enforce_expiry {
+        let clamped_days = policy
+            .retention_days
+            .clamp(HISTORY_RETENTION_DAYS_MIN, HISTORY_RETENTION_DAYS_MAX);
+        let cutoff_ms = now_ms.saturating_sub(i64::from(clamped_days).saturating_mul(MS_PER_DAY));
+        report.expired_deleted = conn
+            .execute(
+                "
+                DELETE FROM command_history
+                WHERE COALESCE(started_at, created_at) < ?1
+                  AND status NOT IN ('pending', 'running')
+                ",
+                params![cutoff_ms],
+            )
+            .map_err(|e| format!("Failed to delete expired history rows: {}", e))?;
+    }
+
+    let total_rows: usize = conn
+        .query_row("SELECT COUNT(*) FROM command_history", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .map(|v| usize::try_from(v).unwrap_or(0))
+        .map_err(|e| format!("Failed to count command_history rows: {}", e))?;
+
+    if total_rows > policy.max_records {
+        let excess = total_rows - policy.max_records;
+        report.fifo_deleted += delete_oldest_terminal_rows(conn, excess)?;
+    }
+
+    if report.expired_deleted > 0 || report.fifo_deleted > 0 {
+        let _ = conn.execute_batch("PRAGMA incremental_vacuum;");
+        if db_path.is_some() {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        }
+        report.vacuumed = true;
+    }
+
+    if policy.max_size_bytes > 0 {
+        let mut current_bytes = measure_disk_or_logical_bytes(conn, db_path);
+        if current_bytes > policy.max_size_bytes && !report.vacuumed {
+            let _ = conn.execute_batch("PRAGMA incremental_vacuum;");
+            if db_path.is_some() {
+                let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            }
+            report.vacuumed = true;
+            current_bytes = measure_disk_or_logical_bytes(conn, db_path);
+        }
+
+        let mut size_iterations = 0usize;
+        while current_bytes > policy.max_size_bytes && size_iterations < 64 {
+            size_iterations += 1;
+            let deletable: usize = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM command_history WHERE status NOT IN ('pending', 'running')",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map(|v| usize::try_from(v).unwrap_or(0))
+                .unwrap_or(0);
+            if deletable <= 1 {
+                if db_path.is_some() {
+                    let _ = conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);");
+                    report.vacuumed = true;
+                }
+                break;
+            }
+            let max_evictable = deletable - 1;
+            let batch = (deletable / 4).max(1).min(max_evictable);
+            let removed = delete_oldest_terminal_rows(conn, batch)?;
+            if removed == 0 {
+                break;
+            }
+            report.fifo_deleted += removed;
+            let _ = conn.execute_batch("PRAGMA incremental_vacuum;");
+            if db_path.is_some() {
+                let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            }
+            report.vacuumed = true;
+            current_bytes = measure_disk_or_logical_bytes(conn, db_path);
+        }
+
+        if current_bytes > policy.max_size_bytes && db_path.is_some() && report.fifo_deleted > 0 {
+            let _ = conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);");
+            report.vacuumed = true;
+        }
+    }
+
+    Ok(report)
+}
+
 /// Persistent SQLite WAL-backed store for command history and agent audit logs (`D-P0-07`).
 pub struct HistoryStore {
     conn: Mutex<Connection>,
     db_path: Option<PathBuf>,
     recovered_from_corruption: bool,
+    retention_policy: Mutex<HistoryRetentionPolicy>,
+    writes_since_prune: AtomicUsize,
 }
 
 impl HistoryStore {
@@ -462,6 +727,8 @@ impl HistoryStore {
             conn: Mutex::new(conn),
             db_path: Some(path),
             recovered_from_corruption,
+            retention_policy: Mutex::new(HistoryRetentionPolicy::default()),
+            writes_since_prune: AtomicUsize::new(0),
         })
     }
 
@@ -475,7 +742,24 @@ impl HistoryStore {
             conn: Mutex::new(conn),
             db_path: None,
             recovered_from_corruption: false,
+            retention_policy: Mutex::new(HistoryRetentionPolicy::default()),
+            writes_since_prune: AtomicUsize::new(0),
         })
+    }
+
+    pub fn set_retention_policy(&self, policy: HistoryRetentionPolicy) {
+        let clamped = HistoryRetentionPolicy {
+            retention_days: policy
+                .retention_days
+                .clamp(HISTORY_RETENTION_DAYS_MIN, HISTORY_RETENTION_DAYS_MAX),
+            max_size_bytes: policy.max_size_bytes.max(64 * 1024),
+            max_records: policy.max_records.max(1),
+        };
+        *self.retention_policy.lock() = clamped;
+    }
+
+    pub fn retention_policy(&self) -> HistoryRetentionPolicy {
+        *self.retention_policy.lock()
     }
 
     pub fn journal_mode(&self) -> Result<String, String> {
@@ -616,6 +900,29 @@ impl HistoryStore {
 
         tx.commit()
             .map_err(|e| format!("Failed to commit history upsert transaction: {}", e))?;
+
+        let write_n = self.writes_since_prune.fetch_add(1, Ordering::Relaxed) + 1;
+        let policy = *self.retention_policy.lock();
+        let needs_expiry = write_n.is_multiple_of(PERIODIC_PRUNE_WRITE_CADENCE);
+        let total_rows: usize = conn
+            .query_row("SELECT COUNT(*) FROM command_history", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .map(|v| usize::try_from(v).unwrap_or(0))
+            .unwrap_or(0);
+        let needs_size = policy.max_size_bytes > 0
+            && measure_disk_or_logical_bytes(&conn, self.db_path.as_deref())
+                > policy.max_size_bytes;
+
+        if needs_expiry || total_rows > policy.max_records || needs_size {
+            let _ = prune_inner(
+                &mut conn,
+                self.db_path.as_deref(),
+                &policy,
+                now_millis(),
+                needs_expiry,
+            );
+        }
 
         drop(conn);
         if let Some(ref path) = self.db_path {
@@ -932,6 +1239,294 @@ impl HistoryStore {
             audit_records: usize::try_from(audit_i64).unwrap_or(0),
             db_size_bytes,
             recovered_from_corruption: self.recovered_from_corruption,
+        })
+    }
+
+    pub fn prune_expired_and_oversized(&self) -> Result<PruneReport, String> {
+        self.prune_with_now(now_millis())
+    }
+
+    pub fn prune_with_now(&self, now_ms: i64) -> Result<PruneReport, String> {
+        let policy = *self.retention_policy.lock();
+        let report = {
+            let mut conn = self.conn.lock();
+            prune_inner(&mut conn, self.db_path.as_deref(), &policy, now_ms, true)?
+        };
+        if let Some(ref path) = self.db_path {
+            ensure_db_files_0600(path);
+        }
+        Ok(report)
+    }
+
+    pub fn delete_records_before(&self, before_ms: i64) -> Result<usize, String> {
+        let deleted = {
+            let conn = self.conn.lock();
+            let count = conn
+                .execute(
+                    "DELETE FROM command_history WHERE COALESCE(started_at, created_at) < ?1",
+                    params![before_ms],
+                )
+                .map_err(|e| {
+                    format!(
+                        "Failed to delete history records before {}: {}",
+                        before_ms, e
+                    )
+                })?;
+            if count > 0 {
+                let _ = conn.execute_batch("PRAGMA incremental_vacuum;");
+                if self.db_path.is_some() {
+                    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+                }
+            }
+            count
+        };
+        if let Some(ref path) = self.db_path {
+            ensure_db_files_0600(path);
+        }
+        Ok(deleted)
+    }
+
+    pub fn is_legacy_migrated(&self) -> Result<bool, String> {
+        let conn = self.conn.lock();
+        let val: Option<String> = conn
+            .query_row(
+                "SELECT value FROM history_meta WHERE key = 'legacy_local_storage_migrated_at'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("Failed to query history_meta: {}", e))?;
+        Ok(val.is_some())
+    }
+
+    /// Migrates legacy `localStorage` session history records (`waddle_session_history_records`)
+    /// into SQLite after re-applying Rust `SecretMasker`, tagging `provenance='manual'` (`InputTracking`)
+    /// and `trust='inferred'`. Never fabricates missing exit codes and deduplicates deterministically.
+    pub fn migrate_legacy_records(
+        &self,
+        entries: Vec<LegacySessionHistoryEntry>,
+    ) -> Result<usize, String> {
+        let now = now_millis();
+        let mut migrated = 0usize;
+
+        let policy = *self.retention_policy.lock();
+        {
+            let mut conn = self.conn.lock();
+            let tx = conn
+                .transaction()
+                .map_err(|e| format!("Failed to start legacy migration transaction: {}", e))?;
+
+            for entry in entries {
+                let cmd_trimmed = entry.command.trim();
+                let id_trimmed = entry.id.trim();
+                if cmd_trimmed.is_empty() || id_trimmed.is_empty() {
+                    continue;
+                }
+
+                let row_id = format!("legacy:{}", id_trimmed);
+                let sanitized_cmd = secret_masker::sanitize_command_for_history(cmd_trimmed);
+                let raw_out = entry.output_snippet.as_deref().unwrap_or("");
+                let sanitized_out = secret_masker::sanitize_output_for_history(raw_out);
+                let redaction_count = sanitized_cmd
+                    .redaction_count
+                    .saturating_add(sanitized_out.redaction_count)
+                    as i64;
+
+                let status = match entry.exit_code {
+                    Some(code) => CommandState::from_exit_code(Some(code), false),
+                    None => CommandState::Unknown,
+                };
+                let duration_i64 = entry.duration_ms.and_then(|d| i64::try_from(d).ok());
+                let finished_at = duration_i64.map(|d| entry.timestamp.saturating_add(d));
+                let session_id = entry
+                    .pane_id
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|p| format!("legacy-pane-{}", p.trim()))
+                    .unwrap_or_else(|| "legacy-session".to_string());
+                let pane_id = entry
+                    .pane_id
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("legacy-pane")
+                    .to_string();
+
+                let inserted = tx
+                    .execute(
+                        "
+                        INSERT OR IGNORE INTO command_history (
+                            id, pane_id, terminal_id, session_id, source, agent_run_id,
+                            command_masked, command_origin, status, trust, related_events_json,
+                            cwd, started_at, finished_at, duration_ms, exit_code,
+                            output_masked, output_truncated, osc133, inconsistent, inconsistency_reason,
+                            redaction_count, created_at, updated_at
+                        ) VALUES (
+                            ?1, ?2, ?2, ?3, 'user', NULL,
+                            ?4, 'input_tracking', ?5, 'inferred', '[]',
+                            ?6, ?7, ?8, ?9, ?10,
+                            ?11, ?12, 0, 0, NULL,
+                            ?13, ?14, ?14
+                        )
+                        ",
+                        params![
+                            row_id,
+                            pane_id,
+                            session_id,
+                            sanitized_cmd.text,
+                            state_to_str(status),
+                            entry.cwd,
+                            entry.timestamp,
+                            finished_at,
+                            duration_i64,
+                            entry.exit_code,
+                            sanitized_out.text,
+                            i64::from(sanitized_out.truncated),
+                            redaction_count,
+                            now,
+                        ],
+                    )
+                    .map_err(|_| "Failed to migrate legacy history entry".to_string())?;
+                migrated += inserted;
+            }
+
+            tx.execute(
+                "
+                INSERT INTO history_meta (key, value)
+                VALUES ('legacy_local_storage_migrated_at', ?1)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                ",
+                params![now.to_string()],
+            )
+            .map_err(|e| format!("Failed to update legacy migration metadata: {}", e))?;
+
+            tx.commit()
+                .map_err(|e| format!("Failed to commit legacy history migration: {}", e))?;
+
+            let _ = prune_inner(&mut conn, self.db_path.as_deref(), &policy, now, true);
+        }
+
+        if let Some(ref path) = self.db_path {
+            ensure_db_files_0600(path);
+        }
+        Ok(migrated)
+    }
+
+    /// Queries the fixed AI context window scoped strictly to the active `session_id`
+    /// (and optional `pane_id`): latest **5** command metadata entries + latest **2**
+    /// (fixed ceiling per Step 2.5 confirmation) Head+Tail compressed outputs (`D-P0-07`).
+    pub fn query_ai_context(
+        &self,
+        session_id: &str,
+        pane_id: Option<&str>,
+    ) -> Result<AiHistoryContext, String> {
+        let trimmed_session = session_id.trim();
+        let normalized_pane = pane_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        if trimmed_session.is_empty() {
+            return Ok(AiHistoryContext {
+                session_id: String::new(),
+                pane_id: normalized_pane,
+                recent_commands: Vec::new(),
+                recent_outputs: Vec::new(),
+            });
+        }
+
+        let conn = self.conn.lock();
+        let (sql, query_params): (&str, Vec<Value>) = match normalized_pane {
+            Some(ref pid) => (
+                "
+                SELECT
+                    id, session_id, pane_id, command_masked, cwd,
+                    status, exit_code, trust, started_at, finished_at, duration_ms,
+                    output_masked
+                FROM command_history
+                WHERE session_id = ?1 AND pane_id = ?2
+                ORDER BY COALESCE(started_at, created_at) DESC, created_at DESC, id DESC
+                LIMIT ?3
+                ",
+                vec![
+                    Value::Text(trimmed_session.to_string()),
+                    Value::Text(pid.clone()),
+                    Value::Integer(AI_CONTEXT_METADATA_LIMIT as i64),
+                ],
+            ),
+            None => (
+                "
+                SELECT
+                    id, session_id, pane_id, command_masked, cwd,
+                    status, exit_code, trust, started_at, finished_at, duration_ms,
+                    output_masked
+                FROM command_history
+                WHERE session_id = ?1
+                ORDER BY COALESCE(started_at, created_at) DESC, created_at DESC, id DESC
+                LIMIT ?2
+                ",
+                vec![
+                    Value::Text(trimmed_session.to_string()),
+                    Value::Integer(AI_CONTEXT_METADATA_LIMIT as i64),
+                ],
+            ),
+        };
+
+        let mut stmt = conn
+            .prepare(sql)
+            .map_err(|e| format!("Failed to prepare AI history context query: {}", e))?;
+        let rows = stmt
+            .query_map(params_from_iter(query_params.iter()), |row| {
+                let status_str: String = row.get(5)?;
+                let trust_str: String = row.get(7)?;
+                let output_masked: String = row.get(11)?;
+                let item = AiHistoryMetadataItem {
+                    id: row.get(0)?,
+                    session_id: row.get(1)?,
+                    pane_id: row.get(2)?,
+                    command_masked: row.get(3)?,
+                    cwd: row.get(4)?,
+                    status: str_to_state(&status_str)?,
+                    exit_code: row.get(6)?,
+                    trust: str_to_trust(&trust_str)?,
+                    started_at: row.get(8)?,
+                    finished_at: row.get(9)?,
+                    duration_ms: row.get(10)?,
+                };
+                Ok((item, output_masked))
+            })
+            .map_err(|e| format!("Failed to execute AI history context query: {}", e))?;
+
+        let mut recent_commands = Vec::with_capacity(AI_CONTEXT_METADATA_LIMIT);
+        let mut recent_outputs = Vec::with_capacity(AI_CONTEXT_OUTPUT_LIMIT);
+
+        for row in rows {
+            let (meta, raw_masked_output) =
+                row.map_err(|e| format!("Failed to decode AI history row: {}", e))?;
+
+            if recent_outputs.len() < AI_CONTEXT_OUTPUT_LIMIT && !raw_masked_output.is_empty() {
+                let (compressed, truncated) = compress_output_head_tail(
+                    &raw_masked_output,
+                    AI_CONTEXT_COMPRESSED_OUTPUT_MAX_CHARS,
+                );
+                recent_outputs.push(AiHistoryOutputItem {
+                    command_id: meta.id.clone(),
+                    command_masked: meta.command_masked.clone(),
+                    status: meta.status,
+                    exit_code: meta.exit_code,
+                    trust: meta.trust,
+                    output_compressed: compressed,
+                    output_truncated: truncated,
+                });
+            }
+
+            recent_commands.push(meta);
+        }
+
+        Ok(AiHistoryContext {
+            session_id: trimmed_session.to_string(),
+            pane_id: normalized_pane,
+            recent_commands,
+            recent_outputs,
         })
     }
 }
@@ -1384,5 +1979,287 @@ mod tests {
         assert!(audits[0]
             .command_masked
             .contains("[REDACTED_URL_CREDENTIAL]"));
+    }
+
+    #[test]
+    fn test_retention_policy_clamps_bounds() {
+        let store = HistoryStore::open_in_memory().expect("open_in_memory");
+        store.set_retention_policy(HistoryRetentionPolicy {
+            retention_days: 0,
+            max_size_bytes: 1024,
+            max_records: 0,
+        });
+        let p_low = store.retention_policy();
+        assert_eq!(p_low.retention_days, HISTORY_RETENTION_DAYS_MIN);
+        assert!(p_low.max_size_bytes >= 64 * 1024);
+        assert!(p_low.max_records >= 1);
+
+        store.set_retention_policy(HistoryRetentionPolicy {
+            retention_days: 9999,
+            max_size_bytes: 50 * 1024 * 1024,
+            max_records: 10_000,
+        });
+        let p_high = store.retention_policy();
+        assert_eq!(p_high.retention_days, HISTORY_RETENTION_DAYS_MAX);
+    }
+
+    #[test]
+    fn test_prune_expired_records_respects_retention_days_and_active_running() {
+        let store = HistoryStore::open_in_memory().expect("open_in_memory");
+        store.set_retention_policy(HistoryRetentionPolicy {
+            retention_days: 30,
+            max_size_bytes: 50 * 1024 * 1024,
+            max_records: 10_000,
+        });
+
+        let now_ms = 100 * MS_PER_DAY;
+        let old_expired_ts = now_ms - (31 * MS_PER_DAY);
+        let fresh_ts = now_ms - (5 * MS_PER_DAY);
+
+        let mut old_completed = sample_running_record("old-done", "s1");
+        old_completed.status = CommandState::Completed;
+        old_completed.exit_code = Some(0);
+        old_completed.started_at = Some(old_expired_ts);
+        old_completed.finished_at = Some(old_expired_ts + 50);
+        store.upsert_record(&old_completed).unwrap();
+
+        let mut old_running = sample_running_record("old-active", "s1");
+        old_running.started_at = Some(old_expired_ts);
+        store.upsert_record(&old_running).unwrap();
+
+        let mut recent_done = sample_running_record("recent-done", "s1");
+        recent_done.status = CommandState::Completed;
+        recent_done.exit_code = Some(0);
+        recent_done.started_at = Some(fresh_ts);
+        recent_done.finished_at = Some(fresh_ts + 20);
+        store.upsert_record(&recent_done).unwrap();
+
+        let report = store.prune_with_now(now_ms).unwrap();
+        assert_eq!(report.expired_deleted, 1);
+        assert!(report.vacuumed);
+        assert!(store.get_record("old-done").unwrap().is_none());
+        assert!(store.get_record("old-active").unwrap().is_some());
+        assert!(store.get_record("recent-done").unwrap().is_some());
+    }
+
+    #[test]
+    fn test_fifo_eviction_by_max_records_and_max_size_bytes() {
+        let dir = TempDirGuard::new();
+        let store = HistoryStore::open_at(dir.db_path()).expect("open_at");
+        store.set_retention_policy(HistoryRetentionPolicy {
+            retention_days: 30,
+            max_size_bytes: 50 * 1024 * 1024,
+            max_records: 3,
+        });
+
+        let now = now_millis();
+        for i in 0..5 {
+            let mut r = sample_running_record(&format!("fifo-{}", i), "s1");
+            r.status = CommandState::Completed;
+            r.exit_code = Some(0);
+            r.started_at = Some(now + (i as i64) * 1000);
+            r.finished_at = Some(now + (i as i64) * 1000 + 10);
+            store.upsert_record(&r).unwrap();
+        }
+
+        // Only latest 3 survive
+        assert_eq!(store.get_stats().unwrap().total_records, 3);
+        assert!(store.get_record("fifo-0").unwrap().is_none());
+        assert!(store.get_record("fifo-1").unwrap().is_none());
+        assert!(store.get_record("fifo-2").unwrap().is_some());
+        assert!(store.get_record("fifo-4").unwrap().is_some());
+
+        // Now enforce tight DB byte cap (256 KB) and insert ~400 KB -> FIFO shrinks DB within budget
+        store.set_retention_policy(HistoryRetentionPolicy {
+            retention_days: 30,
+            max_size_bytes: 256 * 1024,
+            max_records: 10_000,
+        });
+        for i in 0..16 {
+            let mut r = sample_running_record(&format!("big-{}", i), "s-big");
+            r.status = CommandState::Completed;
+            r.exit_code = Some(0);
+            r.started_at = Some(now + 10_000 + (i as i64) * 1000);
+            r.finished_at = Some(now + 10_000 + (i as i64) * 1000 + 10);
+            r.output = format!("chunk-{} {}\n", i, "x".repeat(25_000));
+            store.upsert_record(&r).unwrap();
+        }
+
+        let _report = store.prune_expired_and_oversized().unwrap();
+        let stats = store.get_stats().unwrap();
+        assert!(
+            stats.total_records >= 1 && stats.total_records < 16,
+            "expected FIFO byte cap eviction to retain subset of 16 records, got {}",
+            stats.total_records
+        );
+        assert!(
+            stats.db_size_bytes <= 256 * 1024,
+            "db_size_bytes {} exceeded 256KB limit",
+            stats.db_size_bytes
+        );
+        assert!(store.get_record("big-15").unwrap().is_some());
+        assert!(store.get_record("big-0").unwrap().is_none());
+    }
+
+    #[test]
+    fn test_delete_records_before_preserves_recent_and_audit_log() {
+        let store = HistoryStore::open_in_memory().expect("open_in_memory");
+        for (id, ts) in [("old-1", 1_000), ("old-2", 2_000), ("new-1", 5_000)] {
+            let mut r = sample_running_record(id, "s1");
+            r.status = CommandState::Completed;
+            r.exit_code = Some(0);
+            r.started_at = Some(ts);
+            r.finished_at = Some(ts + 5);
+            store.upsert_record(&r).unwrap();
+        }
+        store
+            .insert_audit_entry(&AgentAuditEntry {
+                id: "aud-keep".to_string(),
+                run_id: "r1".to_string(),
+                step_index: 0,
+                command_masked: "/usr/bin/ls".to_string(),
+                policy_action: "AgentSafe".to_string(),
+                policy_reason: "safe".to_string(),
+                approval_status: "auto".to_string(),
+                exit_code: Some(0),
+                created_at: 500,
+            })
+            .unwrap();
+
+        let deleted = store.delete_records_before(3_000).unwrap();
+        assert_eq!(deleted, 2);
+        assert!(store.get_record("old-1").unwrap().is_none());
+        assert!(store.get_record("old-2").unwrap().is_none());
+        assert!(store.get_record("new-1").unwrap().is_some());
+        assert_eq!(store.get_stats().unwrap().audit_records, 1);
+    }
+
+    #[test]
+    fn test_migrate_legacy_records_remasks_deduplicates_and_preserves_inferred_unknown_exit() {
+        let store = HistoryStore::open_in_memory().expect("open_in_memory");
+        assert!(!store.is_legacy_migrated().unwrap());
+
+        let now = now_millis();
+        let legacy_pass = format!("legacy_{}", "secret_pw_998877");
+        let entries = vec![
+            LegacySessionHistoryEntry {
+                id: "leg-1".to_string(),
+                command: format!("psql {}://u:{}@db.local/app", "postgres", legacy_pass),
+                cwd: "/home/user/proj".to_string(),
+                timestamp: now - 10_000,
+                duration_ms: None,
+                exit_code: None,
+                output_snippet: Some(format!("token={}", legacy_pass)),
+                pane_id: Some("p1".to_string()),
+            },
+            LegacySessionHistoryEntry {
+                id: "leg-2".to_string(),
+                command: "cargo test".to_string(),
+                cwd: "/home/user/proj".to_string(),
+                timestamp: now - 5_000,
+                duration_ms: Some(120),
+                exit_code: Some(0),
+                output_snippet: Some("ok".to_string()),
+                pane_id: None,
+            },
+        ];
+
+        let count1 = store.migrate_legacy_records(entries.clone()).unwrap();
+        assert_eq!(count1, 2);
+        assert!(store.is_legacy_migrated().unwrap());
+
+        let rec1 = store.get_record("legacy:leg-1").unwrap().unwrap();
+        assert_eq!(rec1.command_origin, CommandOrigin::InputTracking);
+        assert_eq!(rec1.trust, TrustLevel::Inferred);
+        assert_eq!(rec1.status, CommandState::Unknown);
+        assert_eq!(rec1.exit_code, None);
+        assert!(!rec1.osc133);
+        assert!(!rec1
+            .masked_command
+            .as_deref()
+            .unwrap()
+            .contains(&legacy_pass));
+        assert!(rec1
+            .masked_command
+            .as_deref()
+            .unwrap()
+            .contains("[REDACTED_URL_CREDENTIAL]"));
+        assert!(!rec1.output.contains(&legacy_pass));
+
+        let rec2 = store.get_record("legacy:leg-2").unwrap().unwrap();
+        assert_eq!(rec2.status, CommandState::Completed);
+        assert_eq!(rec2.exit_code, Some(0));
+        assert_eq!(rec2.trust, TrustLevel::Inferred);
+
+        // Re-running with same IDs deduplicates cleanly
+        let count2 = store.migrate_legacy_records(entries).unwrap();
+        assert_eq!(count2, 0);
+        assert_eq!(store.get_stats().unwrap().total_records, 2);
+    }
+
+    #[test]
+    fn test_query_ai_context_strict_session_scope_5_metadata_and_2_compressed_outputs() {
+        let store = HistoryStore::open_in_memory().expect("open_in_memory");
+        let now = now_millis();
+
+        // Populate 7 commands in session A / pane-1
+        for i in 0..7 {
+            let mut r = sample_running_record(&format!("a-{}", i), "sess-A");
+            r.pane_id = "pane-1".to_string();
+            r.command = Some(format!("cmd_{}", i));
+            r.masked_command = Some(format!("cmd_{}", i));
+            r.status = CommandState::Completed;
+            r.exit_code = Some(0);
+            r.started_at = Some(now + (i as i64) * 100);
+            r.finished_at = Some(now + (i as i64) * 100 + 10);
+            r.output = format!("HEAD_{}\n{}\nTAIL_{}", i, "line\n".repeat(700), i);
+            store.upsert_record(&r).unwrap();
+        }
+
+        // Different pane within session A must be excluded when filtering by pane_id
+        let mut other_pane = sample_running_record("a-pane2", "sess-A");
+        other_pane.pane_id = "pane-2".to_string();
+        other_pane.status = CommandState::Completed;
+        other_pane.exit_code = Some(0);
+        other_pane.started_at = Some(now + 50_000);
+        other_pane.output = "pane 2 output".to_string();
+        store.upsert_record(&other_pane).unwrap();
+
+        // Populate another session B (must never leak into session A AI context)
+        let mut other = sample_running_record("b-0", "sess-B");
+        other.command = Some("secret_cross_session_cmd".to_string());
+        other.masked_command = Some("secret_cross_session_cmd".to_string());
+        other.status = CommandState::Completed;
+        other.exit_code = Some(0);
+        other.started_at = Some(now + 99_000);
+        other.output = "other session secret output".to_string();
+        store.upsert_record(&other).unwrap();
+
+        let ctx = store.query_ai_context("sess-A", Some("pane-1")).unwrap();
+        assert_eq!(ctx.session_id, "sess-A");
+        assert_eq!(ctx.recent_commands.len(), 5);
+        assert_eq!(
+            ctx.recent_commands
+                .iter()
+                .map(|c| c.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a-6", "a-5", "a-4", "a-3", "a-2"]
+        );
+        assert!(ctx
+            .recent_commands
+            .iter()
+            .all(|c| c.session_id == "sess-A" && !c.command_masked.contains("cross_session")));
+
+        // Fixed 2 compressed outputs
+        assert_eq!(ctx.recent_outputs.len(), 2);
+        assert_eq!(ctx.recent_outputs[0].command_id, "a-6");
+        assert_eq!(ctx.recent_outputs[1].command_id, "a-5");
+        assert!(ctx.recent_outputs[0].output_truncated);
+        assert!(ctx.recent_outputs[0].output_compressed.contains("HEAD_6"));
+        assert!(ctx.recent_outputs[0].output_compressed.contains("TAIL_6"));
+        assert!(
+            ctx.recent_outputs[0].output_compressed.chars().count()
+                <= AI_CONTEXT_COMPRESSED_OUTPUT_MAX_CHARS
+        );
     }
 }

@@ -152,7 +152,13 @@ pub fn get_config(state: State<'_, AppState>) -> AppConfig {
 
 #[tauri::command]
 pub fn save_config(state: State<'_, AppState>, config: AppConfig) -> Result<(), String> {
-    state.config_manager.save(&config)
+    state.config_manager.save(&config)?;
+    let normalized = config.history.normalized();
+    state
+        .history_store
+        .set_retention_policy((&normalized).into());
+    let _ = state.history_store.prune_expired_and_oversized();
+    Ok(())
 }
 
 #[tauri::command]

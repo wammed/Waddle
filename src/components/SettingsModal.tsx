@@ -458,6 +458,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         editor: {
           autosave: formData.editor?.autosave ?? true,
         },
+        history: {
+          retention_days: Math.max(7, Math.min(90, Math.round(formData.history?.retention_days ?? 30))),
+          max_size_mb: Math.max(5, Math.min(50, Math.round(formData.history?.max_size_mb ?? 50))),
+          max_records: Math.max(100, Math.min(10000, Math.round(formData.history?.max_records ?? 10000))),
+        },
       };
       await TauriApi.saveConfig(sanitizedConfig);
       onSaveConfig(sanitizedConfig);
@@ -1878,6 +1883,60 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   }} />
                 </span>
               </label>
+            </div>
+          </div>
+
+          {/* Command History Retention Section */}
+          <div className="settings-section">
+            <div className="section-title">
+              <HardDrive size={14} style={{ display: 'inline', marginRight: 6, color: '#38bdf8' }} />
+              {t.settings.historySectionTitle}
+            </div>
+
+            <div className="form-group">
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <label className="form-label" style={{ color: '#94a3b8' }}>
+                  {t.settings.historyRetentionLabel}
+                </label>
+                <span style={{ color: 'var(--accent-blue)', fontWeight: 600 }}>
+                  {formData.history?.retention_days ?? 30}d
+                </span>
+              </div>
+              <input
+                type="number"
+                className="form-input"
+                style={inputStyle}
+                min={7}
+                max={90}
+                value={formData.history?.retention_days ?? 30}
+                onChange={(e) => {
+                  const val = Number.parseInt(e.target.value, 10);
+                  setFormData((prev) => ({
+                    ...prev,
+                    history: {
+                      retention_days: Number.isFinite(val) ? val : 30,
+                      max_size_mb: prev.history?.max_size_mb ?? 50,
+                      max_records: prev.history?.max_records ?? 10000,
+                    },
+                  }));
+                }}
+                onBlur={() => {
+                  const clamped = Math.max(7, Math.min(90, Math.round(formData.history?.retention_days ?? 30)));
+                  setFormData((prev) => ({
+                    ...prev,
+                    history: {
+                      retention_days: clamped,
+                      max_size_mb: prev.history?.max_size_mb ?? 50,
+                      max_records: prev.history?.max_records ?? 10000,
+                    },
+                  }));
+                }}
+              />
+              <div style={{ fontSize: '12px', color: '#94a3b8', marginTop: '6px', lineHeight: 1.5 }}>
+                {t.settings.historyRetentionDesc}
+                <br />
+                {t.settings.historyLimitsInfo}
+              </div>
             </div>
           </div>
 

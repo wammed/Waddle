@@ -309,6 +309,10 @@ export interface Translations {
     editorSectionTitle: string;
     editorAutosaveLabel: string;
     editorAutosaveDesc: string;
+    historySectionTitle: string;
+    historyRetentionLabel: string;
+    historyRetentionDesc: string;
+    historyLimitsInfo: string;
     aboutSectionTitle: string;
     aboutAppName: string;
     aboutTagline: string;
@@ -668,6 +672,10 @@ export const translations: Record<Language, Translations> = {
       editorSectionTitle: 'Editor Settings',
       editorAutosaveLabel: 'Auto-backup (AutoSave)',
       editorAutosaveDesc: 'Automatically backup uncommitted changes to ~/.cache/waddle/autosave/ every 120 seconds',
+      historySectionTitle: 'Command History & Retention',
+      historyRetentionLabel: 'Retention Period (Days)',
+      historyRetentionDesc: 'Automatically prune command history older than this many days (7–90 days; unlimited disabled for security).',
+      historyLimitsInfo: 'Caps: max 50 MB / 10,000 records (oldest FIFO), max 64 KB masked output per entry.',
       aboutSectionTitle: 'About / Licenses',
       aboutAppName: 'Waddle',
       aboutTagline: 'AI-native Linux terminal environment',
@@ -1033,6 +1041,10 @@ export const translations: Record<Language, Translations> = {
       editorSectionTitle: 'Editor Settings',
       editorAutosaveLabel: 'Auto-backup (AutoSave)',
       editorAutosaveDesc: 'Automatically backup uncommitted changes to ~/.cache/waddle/autosave/ every 120 seconds',
+      historySectionTitle: 'Command History & Retention',
+      historyRetentionLabel: 'Retention Period (Days)',
+      historyRetentionDesc: 'Automatically prune command history older than this many days (7–90 days; unlimited disabled for security).',
+      historyLimitsInfo: 'Caps: max 50 MB / 10,000 records (oldest FIFO), max 64 KB masked output per entry.',
       aboutSectionTitle: 'About / Licenses',
       aboutAppName: 'Waddle',
       aboutTagline: 'AI-native Linux terminal environment',
@@ -1398,6 +1410,10 @@ export const translations: Record<Language, Translations> = {
       editorSectionTitle: 'エディタ設定',
       editorAutosaveLabel: 'エディタの自動バックアップ（AutoSave）',
       editorAutosaveDesc: '未保存の変更を 120 秒ごとに ~/.cache/waddle/autosave/ へ自動退避します',
+      historySectionTitle: 'コマンド履歴の保存期間・容量',
+      historyRetentionLabel: '履歴保存期間（日）',
+      historyRetentionDesc: '指定日数を超えた古い実行履歴を自動削除します（7〜90日設定可、無制限不可）。',
+      historyLimitsInfo: '上限: 最大 50 MB / 10,000 件（古い順 FIFO 削除）、1件出力上限 64 KB（マスク済みのみ保存）。',
       aboutSectionTitle: 'About / ライセンス',
       aboutAppName: 'Waddle',
       aboutTagline: 'AIネイティブなLinuxターミナル環境',

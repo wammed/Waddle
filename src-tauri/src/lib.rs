@@ -20,7 +20,8 @@ use command_policy::{CommandPolicy, CommandPolicyEvaluation, PolicyAction};
 use config::ConfigManager;
 use execution_types::ExecutionRecord;
 use history_store::{
-    AgentAuditEntry, HistoryQuery, HistoryQueryResult, HistoryStats, HistoryStore,
+    AgentAuditEntry, AiHistoryContext, HistoryQuery, HistoryQueryResult, HistoryStats,
+    HistoryStore, LegacySessionHistoryEntry, PruneReport,
 };
 use pty::{PtyCreateOptions, PtyManager, PtySessionInfo};
 use shell_integration::{ShellIntegrationManager, ShellIntegrationStatus};
@@ -371,6 +372,35 @@ fn history_clear_audit_log(state: State<'_, AppState>) -> Result<usize, String> 
     state.history_store.clear_audit_log()
 }
 
+#[tauri::command]
+fn history_delete_before(state: State<'_, AppState>, before_ms: i64) -> Result<usize, String> {
+    state.history_store.delete_records_before(before_ms)
+}
+
+#[tauri::command]
+fn history_prune_now(state: State<'_, AppState>) -> Result<PruneReport, String> {
+    state.history_store.prune_expired_and_oversized()
+}
+
+#[tauri::command]
+fn history_migrate_legacy(
+    state: State<'_, AppState>,
+    entries: Vec<LegacySessionHistoryEntry>,
+) -> Result<usize, String> {
+    state.history_store.migrate_legacy_records(entries)
+}
+
+#[tauri::command]
+fn history_query_ai_context(
+    state: State<'_, AppState>,
+    session_id: String,
+    pane_id: Option<String>,
+) -> Result<AiHistoryContext, String> {
+    state
+        .history_store
+        .query_ai_context(&session_id, pane_id.as_deref())
+}
+
 // --- Kitty Graphics Commands ---
 
 #[tauri::command]
@@ -399,6 +429,9 @@ pub fn run() {
     let ai_client = AiClient::new();
     let shell_integration_manager = ShellIntegrationManager::new();
     let history_store = HistoryStore::open_default();
+    let startup_cfg = config_manager.load();
+    history_store.set_retention_policy((&startup_cfg.history).into());
+    let _ = history_store.prune_expired_and_oversized();
 
     // Clean up stale autosaves (> 7 days) on startup
     let _ = clean_stale_autosaves(AUTOSAVE_STALE_SECS);
@@ -475,6 +508,10 @@ pub fn run() {
             history_get_stats,
             history_query_audit_log,
             history_clear_audit_log,
+            history_delete_before,
+            history_prune_now,
+            history_migrate_legacy,
+            history_query_ai_context,
             editor_open_file,
             editor_save_file,
             editor_save_autosave,

@@ -72,6 +72,12 @@ export interface EditorConfig {
   autosave: boolean;
 }
 
+export interface HistoryConfig {
+  retention_days: number;
+  max_size_mb: number;
+  max_records: number;
+}
+
 export interface AppConfig {
   general?: GeneralConfig;
   ai: AiConfig;
@@ -79,6 +85,7 @@ export interface AppConfig {
   git?: GitConfig;
   kitty_graphics?: KittyGraphicsConfig;
   editor?: EditorConfig;
+  history?: HistoryConfig;
 }
 
 export interface EditorOpenResult {
@@ -417,5 +424,54 @@ export interface AgentAuditEntry {
   approval_status: string;
   exit_code?: number | null;
   created_at: number;
+}
+
+// Phase 2 (Step 2.5): History retention, pruning, legacy migration, and scoped AI context
+export interface PruneReport {
+  expired_deleted: number;
+  fifo_deleted: number;
+  vacuumed: boolean;
+}
+
+export interface LegacySessionHistoryEntry {
+  id: string;
+  command: string;
+  cwd: string;
+  timestamp: number;
+  duration_ms?: number | null;
+  exit_code?: number | null;
+  output_snippet?: string | null;
+  pane_id?: string | null;
+}
+
+export interface AiHistoryMetadataItem {
+  id: string;
+  session_id: string;
+  pane_id: string;
+  command_masked: string;
+  cwd: string;
+  status: CommandState;
+  exit_code?: number | null;
+  trust: TrustLevel;
+  started_at?: number | null;
+  finished_at?: number | null;
+  duration_ms?: number | null;
+}
+
+export interface AiHistoryOutputItem {
+  command_id: string;
+  command_masked: string;
+  status: CommandState;
+  exit_code?: number | null;
+  trust: TrustLevel;
+  output_compressed: string;
+  output_truncated: boolean;
+}
+
+export interface AiHistoryContext {
+  session_id: string;
+  pane_id?: string | null;
+  recent_commands: AiHistoryMetadataItem[];
+  recent_outputs: AiHistoryOutputItem[];
 }
 

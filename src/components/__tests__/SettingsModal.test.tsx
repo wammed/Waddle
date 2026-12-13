@@ -196,4 +196,32 @@ describe('SettingsModal - About / Licenses Section', () => {
       /data-testid="settings-shell-integration-toggle"[^>]*checked=""/
     );
   });
+
+  it('renders Command History retention policy section with 30d default and 7-90d limits', () => {
+    const htmlEn = renderToStaticMarkup(
+      <SettingsModal
+        isOpen={true}
+        onClose={() => {}}
+        config={mockConfigEn}
+        onSaveConfig={() => {}}
+      />
+    );
+    expect(htmlEn).toContain('Command History &amp; Retention');
+    expect(htmlEn).toContain('30d');
+    expect(htmlEn).toContain('max 50 MB / 10,000 records');
+
+    const htmlJa = renderToStaticMarkup(
+      <SettingsModal
+        isOpen={true}
+        onClose={() => {}}
+        config={{
+          ...mockConfigJa,
+          history: { retention_days: 45, max_size_mb: 50, max_records: 10000 },
+        }}
+        onSaveConfig={() => {}}
+      />
+    );
+    expect(htmlJa).toContain('コマンド履歴の保存期間・容量');
+    expect(htmlJa).toContain('45d');
+  });
 });

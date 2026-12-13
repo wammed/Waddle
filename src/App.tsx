@@ -17,6 +17,7 @@ import { RichPreviewModal } from './components/RichPreviewModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { AppConfig, SystemInfo, TerminalContext } from './types';
 import { TauriApi } from './services/tauriApi';
+import { migrateLegacySessionHistoryToSqlite } from './services/sessionHistory';
 import { THEMES, hexToRgbString } from './theme';
 import { convertFileSrc } from '@tauri-apps/api/core';
 import waddleWallpaper from './assets/waddle-wallpaper.png';
@@ -50,6 +51,11 @@ const DEFAULT_CONFIG: AppConfig = {
   git: {
     enabled: true,
     restrict_to_github: true,
+  },
+  history: {
+    retention_days: 30,
+    max_size_mb: 50,
+    max_records: 10000,
   },
 };
 
@@ -278,6 +284,7 @@ export function App() {
         ]);
         handleUpdateConfig(loadedConfig);
         setSystemInfo(sysInfo);
+        void migrateLegacySessionHistoryToSqlite().catch(() => {});
       } catch (err) {
         console.warn('Init fetch failed:', err);
       }
