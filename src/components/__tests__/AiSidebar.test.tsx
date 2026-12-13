@@ -7,7 +7,7 @@ import { TerminalContext } from '../../types';
 const baseContext: TerminalContext = {
   os: 'linux',
   shell: 'bash',
-  cwd: '/home/susie/git/wammed/Waddle',
+  cwd: '/home/user/projects/waddle',
   recent_command: 'git status',
   recent_output: 'On branch main',
 };

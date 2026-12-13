@@ -643,8 +643,8 @@ Waddle のローカル AI（`Ctrl+K` コマンド生成、エラー診断、Copi
 
 ```mermaid
 flowchart TD
-    Cwd["作業ディレクトリ (例: Rooney/src/components)"] --> CheckProject["1. 親ディレクトリを上位へ探索 (最大12階層 / .git まで)"]
-    CheckProject -->|"発見: Rooney/.waddle/"| ProjectRules["【最優先】プロジェクト個別ルール適用\n(Rooney/.waddle/rules_ja.md / rules.md)"]
+    Cwd["作業ディレクトリ (例: my-app/src/components)"] --> CheckProject["1. 親ディレクトリを上位へ探索 (最大12階層 / .git まで)"]
+    CheckProject -->|"発見: my-app/.waddle/"| ProjectRules["【最優先】プロジェクト個別ルール適用\n(my-app/.waddle/rules_ja.md / rules.md)"]
     CheckProject -->|"未発見 (リポジトリ外 cd ~ など)"| CheckGlobal["2. グローバル共通ディレクトリ探索\n(~/.config/waddle/)"]
     CheckGlobal --> GlobalRules["【フォールバック】グローバル共通ルール適用\n(~/.config/waddle/rules_ja.md / rules.md)"]
     
@@ -655,11 +655,11 @@ flowchart TD
 #### 1. 2 段階の優先探索順位
 1. **第 1 優先：プロジェクト個別ルール (`<PROJECT_ROOT>/.waddle/`)**:
    - カレントディレクトリから親ディレクトリ方向（上位最大 12 階層または `.git` リポジトリルートまで）を自動走査。
-   - **具体例 (プロジェクト `Rooney` の場合)**:
-     - プロジェクトルート直下の `Rooney/.waddle/` 配下にルールファイルを配置します。
-       - 日本語環境: `Rooney/.waddle/rules_ja.md`
-       - 英語環境: `Rooney/.waddle/rules.md`
-     - ターミナルで `cd Rooney/src/components` など**深いサブディレクトリ階層に移動しても、上位の `Rooney/.waddle/rules_ja.md` を自動検出してプロジェクト個別ルールが継続適用**されます。
+   - **具体例 (プロジェクト `my-app` の場合)**:
+     - プロジェクトルート直下の `my-app/.waddle/` 配下にルールファイルを配置します。
+       - 日本語環境: `my-app/.waddle/rules_ja.md`
+       - 英語環境: `my-app/.waddle/rules.md`
+     - ターミナルで `cd my-app/src/components` など**深いサブディレクトリ階層に移動しても、上位の `my-app/.waddle/rules_ja.md` を自動検出してプロジェクト個別ルールが継続適用**されます。
 2. **第 2 優先：グローバル共通ルール (`~/.config/waddle/`)**:
    - リポジトリ外（ホームディレクトリ `cd ~` や `/tmp` 等）に移動した場合、またはプロジェクト内に `.waddle/` が存在しない場合、**`~/.config/waddle/` 配下のグローバル共通ルールが自動的に読み込まれます**。
      - 日本語環境: `~/.config/waddle/rules_ja.md`

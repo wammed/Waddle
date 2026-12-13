@@ -172,7 +172,6 @@ Detailed technical documentation and guides are organized under `docs/` and root
 - **[⌨️ Shortcuts Guide (docs/SHORTCUTS.md)](docs/SHORTCUTS.md)**: Complete keybinding reference and navigation guide
 - **[📐 Architecture Guide (docs/ARCHITECTURE.md)](docs/ARCHITECTURE.md)**: PTY engine, IPC boundaries, WebKitGTK optimization
 - **[🛡️ Security Policy (docs/SECURITY.md)](docs/SECURITY.md)**: Threat modeling, defense-in-depth, SSRF/DNS Pinning specs
-- **[🧪 Test Plan & QA (docs/TEST_PLAN.md)](docs/TEST_PLAN.md)**: Multi-layer testing suite, coverage dashboards, memory audit
 - **[📄 Licensing & Third-Party Notice (LICENSES.md)](LICENSES.md)**: Source distribution model, crate compliance (`cargo-deny`), font governance
 - **[🛡️ IP Compliance Due Diligence (IP_COMPLIANCE.md)](IP_COMPLIANCE.md)**: Icon provenance, similarity audit, and IP due-diligence record
 - **[🎨 Icon Design & IP Review History (ICON_DESIGN_HISTORY.md)](ICON_DESIGN_HISTORY.md)**: Cross-application AI generation logs and design iterations
@@ -191,8 +190,6 @@ npm run test:all
 npm run test:unit      # Vitest (V8 coverage) + Cargo test
 npm run test:security  # Gitleaks + Secretlint + cargo-audit + cargo-deny
 ```
-
-*See [Test Plan (docs/TEST_PLAN.md)](docs/TEST_PLAN.md) for full verification details.*
 
 ---
 

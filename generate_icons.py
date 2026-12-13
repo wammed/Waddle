@@ -123,11 +123,11 @@ def generate_icons():
     # Update Desktop Entries (~/.local/share/applications)
     local_apps_dir = os.path.join(user_home, ".local/share/applications")
     os.makedirs(local_apps_dir, exist_ok=True)
-    desktop_content = """[Desktop Entry]
+    desktop_content = f"""[Desktop Entry]
 Name=Waddle
 GenericName=AI Terminal Emulator
 Comment=AI-Integrated Next-Generation Linux Terminal Emulator
-Exec=/home/susie/.local/bin/waddle %U
+Exec={os.path.join(user_home, ".local/bin/waddle")} %U
 Icon=waddle
 Terminal=false
 Type=Application

@@ -172,7 +172,6 @@ Waddle の詳しいアーキテクチャや技術ドキュメントは `docs/` �
 - **[⌨️ ショートカットキー操作ガイド (docs/SHORTCUTS.ja.md)](docs/SHORTCUTS.ja.md)**: キーバインドの完全リファレンス
 - **[📐 アーキテクチャ解説 (docs/ARCHITECTURE.ja.md)](docs/ARCHITECTURE.ja.md)**: PTYコア、IPC境界、プロセス管理の内部機構
 - **[🛡️ セキュリティポリシー (docs/SECURITY.ja.md)](docs/SECURITY.ja.md)**: 脅威モデル、多層防御、SSRF/DNS Pinning仕様
-- **[🧪 テスト計画書 (docs/TEST_PLAN.ja.md)](docs/TEST_PLAN.ja.md)**: 統合テストパイプライン、カバレッジ、品質保証
 - **[📄 ライセンスおよびサードパーティ通知 (LICENSES.ja.md)](LICENSES.ja.md)**: ソース配布方針、依存クレート管理（`cargo-deny`）、フォント規約
 - **[🛡️ IP デューデリジェンス記録書 (IP_COMPLIANCE.ja.md)](IP_COMPLIANCE.ja.md)**: アイコン意匠プロヴェナンス、類似性検証、IPデューデリジェンス記録
 - **[🎨 アイコンデザイン・IPレビュー履歴 (ICON_DESIGN_HISTORY.ja.md)](ICON_DESIGN_HISTORY.ja.md)**: 4アプリ横断AI生成対話ログ・類似性監査履歴
@@ -191,8 +190,6 @@ npm run test:all
 npm run test:unit      # Vitest (カバレッジ計測) + Cargo test
 npm run test:security  # Gitleaks + Secretlint + cargo-audit + cargo-deny
 ```
-
-*詳細な検証項目と手順は [テスト計画書 (docs/TEST_PLAN.ja.md)](docs/TEST_PLAN.ja.md) をご覧ください。*
 
 ---
 

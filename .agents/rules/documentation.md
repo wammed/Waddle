@@ -16,6 +16,3 @@ Whenever adding new features, fixing bugs, or updating security specifications i
 4. **Security Specifications & Guardrails**:
    - `SECURITY.md` & `SECURITY.ja.md`
    - Update path traversal guards, protected directories/credentials, dangerous command regex patterns, and CSP rules.
-5. **Session Handover**:
-   - `SESSION_HANDOVER.md`
-   - Record chronological user requests, implementation details, key files, and build/test commands.

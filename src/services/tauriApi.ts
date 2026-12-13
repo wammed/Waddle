@@ -599,7 +599,7 @@ export const TauriApi = {
         kernel: '7.2.0-cachyos',
         hostname: 'waddle-host',
         default_shell: '/bin/bash',
-        user: 'susie',
+        user: 'user',
       };
     }
     return await invoke<SystemInfo>('get_system_info');

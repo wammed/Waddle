@@ -57,7 +57,7 @@ function makeRecord(overrides: Partial<ExecutionRecord> = {}): ExecutionRecord {
     status: 'completed',
     trust: 'confirmed',
     related_events: [],
-    cwd: '/home/susie/git/wammed/Waddle',
+    cwd: '/home/user/projects/waddle',
     started_at: 1_700_000_000_000,
     finished_at: 1_700_000_002_500,
     exit_code: 0,

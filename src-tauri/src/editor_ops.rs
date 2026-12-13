@@ -41,7 +41,7 @@ pub struct EditorSaveResult {
 }
 
 /// Convert a canonical path to an autosave cache filename.
-/// Example: /home/susie/.config/fish/config.fish -> %home%susie%.config%fish%config.fish
+/// Example: /home/user/.config/fish/config.fish -> %home%user%.config%fish%config.fish
 pub fn path_to_autosave_filename(canonical_path: &Path) -> String {
     let s = canonical_path.to_string_lossy();
     s.replace('/', "%")
