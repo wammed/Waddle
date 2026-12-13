@@ -486,6 +486,15 @@ mod tests {
         let stripe_tok = format!("sk_live_{}", "1234567890abcdef".repeat(2));
         let supa_tok = format!("sbp_{}", "1234567890abcdef".repeat(2));
         let jwt = mk_jwt();
+        let db_url = format!(
+            "{}://{}:{}@db.local:5432/prod",
+            "postgres", "admin", "super_db_pass_99"
+        );
+        let redis_url = format!("{}://:{}@127.0.0.1:6379/0", "redis", "redis_pass_secret");
+        let https_url = format!(
+            "{}://{}:{}@git.local/repo.git",
+            "https", "alice", "alice_secret_pw"
+        );
         let pem_begin = format!("{}BEGIN", "-----");
         let pem_end = format!("{}END", "-----");
 
@@ -502,9 +511,9 @@ mod tests {
                 "Set-Cookie: sid=anothersecretcookieval; HttpOnly\n",
                 "NPM={} PYPI={} GL={} HF={} STRIPE={} SBP={}\n",
                 "JWT={}\n",
-                "DB=postgres://admin:super_db_pass_99@db.local:5432/prod\n",
-                "REDIS=redis://:redis_pass_secret@127.0.0.1:6379/0\n",
-                "HTTPS=https://alice:alice_secret_pw@git.local/repo.git\n",
+                "DB={}\n",
+                "REDIS={}\n",
+                "HTTPS={}\n",
                 "api_key=\"custom_api_key_99887766\"\n",
                 "{} OPENSSH PRIVATE KEY-----\nabc123\n{} OPENSSH PRIVATE KEY-----\n",
                 "{} RSA PRIVATE KEY-----\ntruncated_unclosed_key_material_xyz"
@@ -525,6 +534,9 @@ mod tests {
             stripe_tok,
             supa_tok,
             jwt,
+            db_url,
+            redis_url,
+            https_url,
             pem_begin,
             pem_end,
             pem_begin,
