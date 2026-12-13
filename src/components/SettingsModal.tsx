@@ -28,7 +28,6 @@ import { TauriApi } from '../services/tauriApi';
 import { useI18n, translations } from '../i18n';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { openUrl } from '@tauri-apps/plugin-opener';
-import waddleIcon from '../assets/waddle-icon.svg';
 
 const ACKNOWLEDGED_PROJECTS = [
   {
@@ -515,7 +514,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               }}
             >
               <img
-                src={waddleIcon}
+                src="/waddle-icon.svg"
                 alt="Waddle"
                 style={{
                   width: '46px',
@@ -1972,7 +1971,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     }}
                   >
                     <img
-                      src={waddleIcon}
+                      src="/waddle-icon.svg"
                       alt="Waddle"
                       style={{
                         width: '28px',

@@ -17,7 +17,6 @@ import {
   SlidersHorizontal,
 } from 'lucide-react';
 import { PaneLayout, TerminalTab } from '../types';
-import waddleIcon from '../assets/waddle-icon.svg';
 import { useI18n } from '../i18n';
 import { LayoutSelectorPopover } from './LayoutSelectorPopover';
 import { RefreshConfirmModal } from './RefreshConfirmModal';
@@ -92,7 +91,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
       <div className="titlebar-left">
         <div className="app-brand">
           <img
-            src={waddleIcon}
+            src="/waddle-icon.svg"
             alt="Waddle"
             style={{
               width: '24px',

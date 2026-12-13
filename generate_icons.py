@@ -3,27 +3,18 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 from PIL import Image
 
 def generate_icons():
     root_dir = os.path.dirname(os.path.abspath(__file__))
-    src_svg = os.path.join(root_dir, "images/waddle-icon.svg")
+    src_svg = os.path.join(root_dir, "public/waddle-icon.svg")
 
     if not os.path.exists(src_svg):
         print(f"Error: {src_svg} not found")
         return
 
     print(f"Reading source icon: {src_svg}")
-
-    # Copy SVG to public and src/assets
-    svg_targets = [
-        os.path.join(root_dir, "public/waddle-icon.svg"),
-        os.path.join(root_dir, "src/assets/waddle-icon.svg"),
-    ]
-    for target in svg_targets:
-        os.makedirs(os.path.dirname(target), exist_ok=True)
-        shutil.copyfile(src_svg, target)
-        print(f"Updated SVG: {target}")
 
     # Extract or render high-resolution raster image
     with open(src_svg, "r", encoding="utf-8") as f:
@@ -37,8 +28,7 @@ def generate_icons():
         src_img = Image.open(BytesIO(raw_png)).convert("RGBA")
     else:
         # Fallback to rsvg-convert if not an embedded base64 png
-        temp_png = os.path.join(root_dir, "scratch/temp_rendered.png")
-        os.makedirs(os.path.dirname(temp_png), exist_ok=True)
+        temp_png = os.path.join(tempfile.gettempdir(), "waddle_temp_rendered.png")
         subprocess.run(["rsvg-convert", src_svg, "-o", temp_png], check=True)
         src_img = Image.open(temp_png).convert("RGBA")
 
@@ -60,8 +50,6 @@ def generate_icons():
     # Save primary 512x512 icons
     out_512_paths = [
         os.path.join(root_dir, "images/waddle-icon.png"),
-        os.path.join(root_dir, "public/waddle-icon.png"),
-        os.path.join(root_dir, "src/assets/waddle-icon.png"),
         os.path.join(root_dir, "src-tauri/icons/icon.png"),
     ]
     for p in out_512_paths:

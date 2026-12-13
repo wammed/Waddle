@@ -112,7 +112,7 @@ npm run install:local
 
 **スクリプトが自動で行う処理:**
 - 📦 **バイナリ配置**: `src-tauri/target/release/waddle` を `$HOME/.local/bin/waddle` へインストール（実行権限 `755`）。
-- 🎨 **アイコン配置**: 最新の高解像度アイコン（`images/waddle-icon.svg`）に基づき、`$HOME/.local/share/icons/hicolor/` 配下に scalable SVG および各解像度（16px 〜 512px）の PNG アイコンを配置。
+- 🎨 **アイコン配置**: 最新の高解像度アイコン（`public/waddle-icon.svg`）に基づき、`$HOME/.local/share/icons/hicolor/` 配下に scalable SVG および各解像度（16px 〜 512px）の PNG アイコンを配置。
 - 🚀 **デスクトップエントリ作成**: `$HOME/.local/share/applications/waddle.desktop` および `com.waddle.terminal.desktop` を生成。
 - 🔄 **システムキャッシュ更新**: `update-desktop-database`、`gtk-update-icon-cache`、`gtk4-update-icon-cache` を実行し、COSMIC デスクトップ環境のランチャーやドックへ即座に反映。
 

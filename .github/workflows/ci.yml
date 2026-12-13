@@ -69,7 +69,7 @@ jobs:
         run: cargo install cargo-deny --locked
 
       - name: Run security audit suite
-        run: ./test-security.sh
+        run: bash scripts/test-security.sh
 
   rust:
     name: Rust Backend Tests & Clippy
