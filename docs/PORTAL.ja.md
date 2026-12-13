@@ -14,7 +14,6 @@ Waddle の設計思想、内部アーキテクチャ、機能仕様、セキュ�
 | **[⌨️ ショートカットキー & 操作ガイド (SHORTCUTS)](SHORTCUTS.ja.md)** | [JA](SHORTCUTS.ja.md) / [EN](SHORTCUTS.md) | キーボード操作、マルチペイン制御、エディタ操作、クリップボード同期の完全リファレンス | 全ユーザー |
 | **[📐 アーキテクチャ解説 (ARCHITECTURE)](ARCHITECTURE.ja.md)** | [JA](ARCHITECTURE.ja.md) / [EN](ARCHITECTURE.md) | Rust PTYコア、カーネル協調フロー制御、WebKitGTK、透過Canvas描画、プロセス管理 | 開発者 / アーキテクト |
 | **[🛡️ セキュリティポリシー (SECURITY)](SECURITY.ja.md)** | [JA](SECURITY.ja.md) / [EN](SECURITY.md) | Rust `CommandPolicy` 境界、SSRF/DNS Pinning、シークレットマスク、脅威モデル | セキュリティ監査 / 開発者 |
-| **[🔍 セキュリティステータス (SECURITY STATUS)](SECURITY_STATUS_ja.md)** | [JA](SECURITY_STATUS_ja.md) / [EN](SECURITY_STATUS.md) | Gitleaks、Secretlint、cargo-audit、cargo-deny、侵入・ファジングテスト結果レポート | セキュリティ担当 / 開発者 |
 | **[📄 ライセンスおよびサードパーティ通知 (LICENSES)](../LICENSES.ja.md)** | [JA](../LICENSES.ja.md) / [EN](../LICENSES.md) | ソースコード配布モデル、`cargo-deny` による依存関係監査、フォント管理基準 | 全ユーザー / パッケージング |
 | **[🛡️ IP デューデリジェンス記録書 (IP COMPLIANCE)](../IP_COMPLIANCE.ja.md)** | [JA](../IP_COMPLIANCE.ja.md) / [EN](../IP_COMPLIANCE.md) | アイコン意匠プロヴェナンス、類似性レビュー結果、IPデューデリジェンス記録 | 全ユーザー / 法務 |
 | **[🎨 アイコンデザイン・IPレビュー履歴 (ICON DESIGN HISTORY)](../ICON_DESIGN_HISTORY.ja.md)** | [JA](../ICON_DESIGN_HISTORY.ja.md) / [EN](../ICON_DESIGN_HISTORY.md) | 4アプリ横断AI生成対話ログ、類似性監査履歴、デザイン変更の全記録 | 全ユーザー / 法務 |

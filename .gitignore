@@ -18,3 +18,8 @@ docs/phase0/
 docs/DECISIONS.md
 docs/SESSION_HANDOVER.md
 docs/WADDLE_AGENT_IMPLEMENTATION_PLAN_v2_0_4.md
+docs/SECURITY_STATUS.md
+docs/SECURITY_STATUS_ja.md
+
+# Agent rules
+.agents/rules/documentation.md
