@@ -10,7 +10,6 @@ import { FileTreeSidebar } from './components/FileTreeSidebar';
 import { GitQuickPopover } from './components/GitQuickPopover';
 import { GitDiffModal } from './components/GitDiffModal';
 import { SettingsModal } from './components/SettingsModal';
-import { TestPlanModal } from './components/TestPlanModal';
 import { PipelineBuilderModal } from './components/PipelineBuilderModal';
 import { RichPreviewModal } from './components/RichPreviewModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -91,7 +90,6 @@ export function App() {
   const [isAiSidebarOpen, setIsAiSidebarOpen] = useState(false);
   const [isEditorOpen, setIsEditorOpen] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
-  const [isTestPlanOpen, setIsTestPlanOpen] = useState(false);
   const [isFileTreeOpen, setIsFileTreeOpen] = useState(true);
   const [targetEditorFile, setTargetEditorFile] = useState<string | null>(null);
 
@@ -110,17 +108,8 @@ export function App() {
     content: '',
   });
 
-  const openedFromSettingsRef = useRef(false);
-
   const handleCloseAiCommand = useCallback(() => setIsAiCommandOpen(false), []);
   const handleCloseSettings = useCallback(() => setIsSettingsOpen(false), []);
-  const handleCloseTestPlan = useCallback(() => {
-    setIsTestPlanOpen(false);
-    if (openedFromSettingsRef.current) {
-      openedFromSettingsRef.current = false;
-      setIsSettingsOpen(true);
-    }
-  }, []);
   const handleOpenHistoryTab = useCallback(() => {
     if (isAiSidebarOpen && copilotTab === 'history') {
       setIsAiSidebarOpen(false);
@@ -131,11 +120,6 @@ export function App() {
   }, [isAiSidebarOpen, copilotTab]);
   const handleClosePipelineBuilder = useCallback(() => setIsPipelineBuilderOpen(false), []);
   const handleCloseRichPreview = useCallback(() => setRichPreviewState((prev) => ({ ...prev, isOpen: false })), []);
-  const handleOpenTestPlan = useCallback(() => {
-    openedFromSettingsRef.current = true;
-    setIsSettingsOpen(false);
-    setIsTestPlanOpen(true);
-  }, []);
 
   const handleRichPreview = useCallback(async (filePath: string, fileName: string, content?: string) => {
     let fileContent = content;
@@ -584,15 +568,6 @@ export function App() {
           onClose={handleCloseSettings}
           config={config}
           onSaveConfig={handleUpdateConfig}
-          onOpenTestPlan={handleOpenTestPlan}
-        />
-      )}
-
-      {/* Test Verification Form Modal */}
-      {isTestPlanOpen && (
-        <TestPlanModal
-          isOpen={isTestPlanOpen}
-          onClose={handleCloseTestPlan}
         />
       )}
 

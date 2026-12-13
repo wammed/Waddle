@@ -224,4 +224,28 @@ describe('SettingsModal - About / Licenses Section', () => {
     expect(htmlJa).toContain('コマンド履歴の保存期間・容量');
     expect(htmlJa).toContain('45d');
   });
+
+  it('does not render the QA & Testing section in SettingsModal', () => {
+    const htmlEn = renderToStaticMarkup(
+      <SettingsModal
+        isOpen={true}
+        onClose={() => {}}
+        config={mockConfigEn}
+        onSaveConfig={() => {}}
+      />
+    );
+    expect(htmlEn).not.toContain('btn-open-test-plan-from-settings');
+    expect(htmlEn).not.toContain('Quality Assurance &amp; Test Plan');
+
+    const htmlJa = renderToStaticMarkup(
+      <SettingsModal
+        isOpen={true}
+        onClose={() => {}}
+        config={mockConfigJa}
+        onSaveConfig={() => {}}
+      />
+    );
+    expect(htmlJa).not.toContain('btn-open-test-plan-from-settings');
+    expect(htmlJa).not.toContain('QA &amp; Testing');
+  });
 });

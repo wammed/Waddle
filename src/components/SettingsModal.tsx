@@ -16,7 +16,6 @@ import {
   GitBranch,
   ShieldCheck,
   Zap,
-  ClipboardCheck,
   FileCode,
   Info,
   ExternalLink,
@@ -30,7 +29,6 @@ import { useI18n, translations } from '../i18n';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import waddleIcon from '../assets/waddle-icon.svg';
-import { TEST_CASES } from '../data/testPlanData';
 
 const ACKNOWLEDGED_PROJECTS = [
   {
@@ -82,7 +80,6 @@ interface SettingsModalProps {
   onClose: () => void;
   config: AppConfig;
   onSaveConfig: (newConfig: AppConfig) => void;
-  onOpenTestPlan?: () => void;
 }
 
 const inputStyle: React.CSSProperties = {
@@ -141,7 +138,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onClose,
   config,
   onSaveConfig,
-  onOpenTestPlan,
 }) => {
   const { t: globalT } = useI18n();
   const [formData, setFormData] = useState<AppConfig>({ ...config });
@@ -1939,66 +1935,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
             </div>
           </div>
-
-          {/* Quality Assurance & Test Verification Section */}
-          {onOpenTestPlan && (
-            <div className="settings-section">
-              <div className="section-title">
-                <ClipboardCheck size={14} style={{ display: 'inline', marginRight: 6, color: '#00f0ff' }} />
-                {t.settings.testPlanSectionTitle}
-              </div>
-
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  padding: '14px 16px',
-                  background: 'linear-gradient(135deg, rgba(0, 240, 255, 0.06), rgba(56, 189, 248, 0.04))',
-                  border: '1px solid rgba(0, 240, 255, 0.25)',
-                  borderRadius: '8px',
-                  marginTop: '6px',
-                }}
-              >
-                <div style={{ paddingRight: '16px' }}>
-                  <div style={{ fontSize: '13px', fontWeight: 600, color: '#f8fafc', marginBottom: '4px', display: 'flex', alignItems: 'center', gap: '8px' }}>
-                    <span>{t.settings.testPlanCardTitle}</span>
-                    <span style={{ fontSize: '10px', background: 'rgba(0, 240, 255, 0.2)', color: '#00f0ff', padding: '1px 6px', borderRadius: '4px', fontWeight: 700 }}>
-                      {TEST_CASES.length} Tests
-                    </span>
-                  </div>
-                  <div style={{ fontSize: '12px', color: '#94a3b8', lineHeight: 1.5 }}>
-                    {t.settings.testPlanCardDesc}
-                  </div>
-                </div>
-
-                <button
-                  type="button"
-                  id="btn-open-test-plan-from-settings"
-                  className="btn-secondary"
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: '6px',
-                    padding: '8px 14px',
-                    fontSize: '12px',
-                    fontWeight: 600,
-                    whiteSpace: 'nowrap',
-                    background: 'rgba(0, 240, 255, 0.12)',
-                    border: '1px solid rgba(0, 240, 255, 0.4)',
-                    color: '#00f0ff',
-                    cursor: 'pointer',
-                    borderRadius: '6px',
-                    transition: 'all 0.2s ease',
-                  }}
-                  onClick={onOpenTestPlan}
-                >
-                  <ClipboardCheck size={14} />
-                  <span>{t.settings.testPlanBtn}</span>
-                </button>
-              </div>
-            </div>
-          )}
 
           {/* About / Licenses Section */}
           <div className="settings-section" id="settings-about-licenses-section">
