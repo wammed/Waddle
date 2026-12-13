@@ -62,7 +62,7 @@ Gemini との対話記録には「リスクゼロ (zero risk)」「完全な適�
 
 ## 6. 記録の保管 (Record Keeping)
 
-詳細な Gemini との対話内容およびプロヴェナンス（C2PA メタデータ等）は、基礎となる開発記録として別途保管されています。初期の生成経緯、4アプリケーション（Fluffy, Waddle, Rooney, Toodle）を横断した類似性レビュー、デザインの変遷等の包括的な詳細履歴については、[ICON_DESIGN_HISTORY.ja.md](ICON_DESIGN_HISTORY.ja.md) を参照してください。
+詳細な Gemini との対話内容およびプロヴェナンス（C2PA メタデータ等）は、基礎となる開発記録として別途保管されています。初期の生成経緯、類似性レビュー、デザインの変遷等の詳細履歴については、[ICON_DESIGN_HISTORY.ja.md](ICON_DESIGN_HISTORY.ja.md) を参照してください。
 
 本書は公開向けの簡潔な記録であり、アイコンに重大な変更が生じた場合は更新される必要があります。
 

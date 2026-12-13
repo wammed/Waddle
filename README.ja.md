@@ -174,7 +174,7 @@ Waddle の詳しいアーキテクチャや技術ドキュメントは `docs/` �
 - **[🛡️ セキュリティポリシー (docs/SECURITY.ja.md)](docs/SECURITY.ja.md)**: 脅威モデル、多層防御、SSRF/DNS Pinning仕様
 - **[📄 ライセンスおよびサードパーティ通知 (LICENSES.ja.md)](LICENSES.ja.md)**: ソース配布方針、依存クレート管理（`cargo-deny`）、フォント規約
 - **[🛡️ IP デューデリジェンス記録書 (IP_COMPLIANCE.ja.md)](IP_COMPLIANCE.ja.md)**: アイコン意匠プロヴェナンス、類似性検証、IPデューデリジェンス記録
-- **[🎨 アイコンデザイン・IPレビュー履歴 (ICON_DESIGN_HISTORY.ja.md)](ICON_DESIGN_HISTORY.ja.md)**: 4アプリ横断AI生成対話ログ・類似性監査履歴
+- **[🎨 アイコンデザイン・IPレビュー履歴 (ICON_DESIGN_HISTORY.ja.md)](ICON_DESIGN_HISTORY.ja.md)**: Waddle アイコンのAI生成・類似性監査履歴
 
 ---
 
@@ -211,7 +211,7 @@ npm run test:security  # Gitleaks + Secretlint + cargo-audit + cargo-deny
 
 * **[ライセンスおよびサードパーティ通知 (LICENSES.ja.md)](LICENSES.ja.md)**: ソースコードのみの配布方針、サードパーティ製クレート・パッケージのライセンス適合性（`cargo-deny` によるパーミッシブポリシー準拠）、GTK3 / WebKitGTK などシステム共有ライブラリの動的リンク解決、および再配布向けパッケージング時のライセンス抽出手順。
 * **[アイコンデザイン・IPデューデリジェンス記録 (IP_COMPLIANCE.ja.md)](IP_COMPLIANCE.ja.md)**: Waddle アイコンの由来、類似性監査結果、および知的財産デューデリジェンス記録。
-* **[アイコンデザイン・IPレビュー履歴 (ICON_DESIGN_HISTORY.ja.md)](ICON_DESIGN_HISTORY.ja.md)**: 4アプリケーションを網羅したAIアイコン生成対話ログおよび類似性レビュー履歴の統合記録。
+* **[アイコンデザイン・IPレビュー履歴 (ICON_DESIGN_HISTORY.ja.md)](ICON_DESIGN_HISTORY.ja.md)**: Waddle のAIアイコン生成および類似性レビュー履歴の記録。
 
 アプリ内の設定画面「About / ライセンス」（`Ctrl + ,`）からも主要OSSへの謝辞や正式ライセンス文書への導線を確認できます。
 

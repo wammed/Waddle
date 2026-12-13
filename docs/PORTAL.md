@@ -16,7 +16,7 @@ A centralized technical knowledge hub covering Waddle's architecture, design phi
 | **[🛡️ Security Policy (SECURITY)](SECURITY.md)** | [EN](SECURITY.md) / [JA](SECURITY.ja.md) | Native Rust `CommandPolicy` boundaries, SSRF/DNS Pinning, live secret masking, threat model | Security Auditors / Devs |
 | **[📄 Licensing & Third-Party Notice (LICENSES)](../LICENSES.md)** | [EN](../LICENSES.md) / [JA](../LICENSES.ja.md) | Source-code distribution model, dependency compliance (`cargo-deny`), font governance | All Users / Packaging |
 | **[🛡️ IP Compliance Due Diligence (IP COMPLIANCE)](../IP_COMPLIANCE.md)** | [EN](../IP_COMPLIANCE.md) / [JA](../IP_COMPLIANCE.ja.md) | Icon provenance, similarity review findings, and IP due-diligence record | All Users / Legal |
-| **[🎨 Icon Design & IP Review History (ICON DESIGN HISTORY)](../ICON_DESIGN_HISTORY.md)** | [EN](../ICON_DESIGN_HISTORY.md) / [JA](../ICON_DESIGN_HISTORY.ja.md) | Cross-application AI generation logs, similarity audit history, and design iterations | All Users / Legal |
+| **[🎨 Icon Design & IP Review History (ICON DESIGN HISTORY)](../ICON_DESIGN_HISTORY.md)** | [EN](../ICON_DESIGN_HISTORY.md) / [JA](../ICON_DESIGN_HISTORY.ja.md) | AI generation logs, similarity audit history, and design iterations for Waddle | All Users / Legal |
 
 ---
 
@@ -35,7 +35,7 @@ A centralized technical knowledge hub covering Waddle's architecture, design phi
 ### For Legal, Compliance & IP Provenance
 1. Check the [Licensing Policy](../LICENSES.md) for source distribution, third-party crate governance, and font handling.
 2. Review the [IP Compliance Record](../IP_COMPLIANCE.md) for Waddle icon provenance and due diligence.
-3. Read the [Icon Design & IP Review History](../ICON_DESIGN_HISTORY.md) for the complete 4-app chronological audit log.
+3. Read the [Icon Design & IP Review History](../ICON_DESIGN_HISTORY.md) for Waddle's chronological icon audit log.
 
 ---
 

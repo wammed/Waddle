@@ -16,7 +16,7 @@ Waddle の設計思想、内部アーキテクチャ、機能仕様、セキュ�
 | **[🛡️ セキュリティポリシー (SECURITY)](SECURITY.ja.md)** | [JA](SECURITY.ja.md) / [EN](SECURITY.md) | Rust `CommandPolicy` 境界、SSRF/DNS Pinning、シークレットマスク、脅威モデル | セキュリティ監査 / 開発者 |
 | **[📄 ライセンスおよびサードパーティ通知 (LICENSES)](../LICENSES.ja.md)** | [JA](../LICENSES.ja.md) / [EN](../LICENSES.md) | ソースコード配布モデル、`cargo-deny` による依存関係監査、フォント管理基準 | 全ユーザー / パッケージング |
 | **[🛡️ IP デューデリジェンス記録書 (IP COMPLIANCE)](../IP_COMPLIANCE.ja.md)** | [JA](../IP_COMPLIANCE.ja.md) / [EN](../IP_COMPLIANCE.md) | アイコン意匠プロヴェナンス、類似性レビュー結果、IPデューデリジェンス記録 | 全ユーザー / 法務 |
-| **[🎨 アイコンデザイン・IPレビュー履歴 (ICON DESIGN HISTORY)](../ICON_DESIGN_HISTORY.ja.md)** | [JA](../ICON_DESIGN_HISTORY.ja.md) / [EN](../ICON_DESIGN_HISTORY.md) | 4アプリ横断AI生成対話ログ、類似性監査履歴、デザイン変更の全記録 | 全ユーザー / 法務 |
+| **[🎨 アイコンデザイン・IPレビュー履歴 (ICON DESIGN HISTORY)](../ICON_DESIGN_HISTORY.ja.md)** | [JA](../ICON_DESIGN_HISTORY.ja.md) / [EN](../ICON_DESIGN_HISTORY.md) | Waddle アイコンのAI生成履歴、類似性監査履歴、デザイン変更の記録 | 全ユーザー / 法務 |
 
 ---
 
@@ -35,7 +35,7 @@ Waddle の設計思想、内部アーキテクチャ、機能仕様、セキュ�
 ### 法務・ライセンス・知的財産 (IP) プロヴェナンス
 1. [ライセンスおよびサードパーティ通知](../LICENSES.ja.md) でソース配布方針、依存クレート管理、フォント規約を確認。
 2. [IP デューデリジェンス記録書](../IP_COMPLIANCE.ja.md) で Waddle アイコンの由来と類似性検証結果を確認。
-3. [アイコンデザイン・IPレビュー履歴](../ICON_DESIGN_HISTORY.ja.md) で4アプリを横断したAI対話・変更履歴の全容を確認。
+3. [アイコンデザイン・IPレビュー履歴](../ICON_DESIGN_HISTORY.ja.md) で Waddle アイコンの監査・変更履歴を確認。
 
 ---
 
