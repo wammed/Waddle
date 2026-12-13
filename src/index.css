@@ -720,6 +720,8 @@ body, html {
   min-width: 430px;
   flex-shrink: 0;
   height: 100%;
+  min-height: 0;
+  overflow: hidden;
   background: var(--bg-secondary);
   border-left: 1px solid var(--border);
   display: flex;
@@ -735,6 +737,7 @@ body, html {
   align-items: center;
   justify-content: space-between;
   background: rgba(0, 0, 0, 0.15);
+  flex-shrink: 0;
 }
 
 .sidebar-title {
@@ -753,6 +756,7 @@ body, html {
   grid-template-columns: repeat(4, minmax(0, 1fr));
   border-bottom: 1px solid var(--border);
   background: rgba(0, 0, 0, 0.12);
+  flex-shrink: 0;
 }
 
 .copilot-tab-btn {
@@ -811,6 +815,7 @@ body, html {
 .history-panel-tab {
   flex: 1;
   min-height: 0;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
   background: var(--bg-secondary);
@@ -823,6 +828,7 @@ body, html {
   padding: 8px 10px;
   border-bottom: 1px solid var(--border);
   background: rgba(0, 0, 0, 0.08);
+  flex-shrink: 0;
 }
 
 .history-subview-btn {
@@ -861,6 +867,7 @@ body, html {
   padding: 6px 10px;
   font-size: 11.5px;
   border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
 }
 
 .history-corruption-banner {
@@ -879,6 +886,7 @@ body, html {
   gap: 6px;
   padding: 8px 10px;
   border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
 }
 
 .history-search-box {
@@ -928,6 +936,7 @@ body, html {
   padding: 6px 10px;
   border-bottom: 1px solid var(--border);
   background: rgba(0, 0, 0, 0.08);
+  flex-shrink: 0;
 }
 
 .history-manage-group {
@@ -945,6 +954,7 @@ body, html {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  flex-shrink: 0;
 }
 
 .history-confirm-msg {
@@ -987,6 +997,7 @@ body, html {
 
 /* Collapsible Step Row (Appendix B) */
 .history-step-row {
+  flex-shrink: 0;
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   background: var(--bg-tertiary);
@@ -995,6 +1006,7 @@ body, html {
 
 .history-step-summary {
   width: 100%;
+  min-height: 30px;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -1331,6 +1343,7 @@ body, html {
   background: rgba(0, 0, 0, 0.15);
   font-size: 11px;
   color: var(--fg-muted);
+  flex-shrink: 0;
 }
 
 .history-pagination {
@@ -1348,6 +1361,7 @@ body, html {
 .history-audit-container {
   flex: 1;
   min-height: 0;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
 }
@@ -1357,9 +1371,11 @@ body, html {
   font-size: 11px;
   color: var(--fg-muted);
   border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
 }
 
 .history-audit-row {
+  flex-shrink: 0;
   padding: 8px;
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
