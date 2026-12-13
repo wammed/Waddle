@@ -4,14 +4,13 @@ import { TerminalPane } from './components/TerminalPane';
 import { StatusBar } from './components/StatusBar';
 import { AiCommandModal } from './components/AiCommandModal';
 import { AiErrorBanner } from './components/AiErrorBanner';
-import { AiSidebar } from './components/AiSidebar';
+import { AiSidebar, CopilotTab } from './components/AiSidebar';
 import { EditorPane } from './components/EditorPane';
 import { FileTreeSidebar } from './components/FileTreeSidebar';
 import { GitQuickPopover } from './components/GitQuickPopover';
 import { GitDiffModal } from './components/GitDiffModal';
 import { SettingsModal } from './components/SettingsModal';
 import { TestPlanModal } from './components/TestPlanModal';
-import { SessionTimelineModal } from './components/SessionTimelineModal';
 import { PipelineBuilderModal } from './components/PipelineBuilderModal';
 import { RichPreviewModal } from './components/RichPreviewModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -96,8 +95,8 @@ export function App() {
   const [isFileTreeOpen, setIsFileTreeOpen] = useState(true);
   const [targetEditorFile, setTargetEditorFile] = useState<string | null>(null);
 
-  // New Modals: Timeline, Pipeline Builder, Rich Preview
-  const [isTimelineOpen, setIsTimelineOpen] = useState(false);
+  // Copilot active tab & New Modals: Pipeline Builder, Rich Preview
+  const [copilotTab, setCopilotTab] = useState<CopilotTab>('chat');
   const [isPipelineBuilderOpen, setIsPipelineBuilderOpen] = useState(false);
   const [richPreviewState, setRichPreviewState] = useState<{
     isOpen: boolean;
@@ -122,7 +121,14 @@ export function App() {
       setIsSettingsOpen(true);
     }
   }, []);
-  const handleCloseTimeline = useCallback(() => setIsTimelineOpen(false), []);
+  const handleOpenHistoryTab = useCallback(() => {
+    if (isAiSidebarOpen && copilotTab === 'history') {
+      setIsAiSidebarOpen(false);
+    } else {
+      setCopilotTab('history');
+      setIsAiSidebarOpen(true);
+    }
+  }, [isAiSidebarOpen, copilotTab]);
   const handleClosePipelineBuilder = useCallback(() => setIsPipelineBuilderOpen(false), []);
   const handleCloseRichPreview = useCallback(() => setRichPreviewState((prev) => ({ ...prev, isOpen: false })), []);
   const handleOpenTestPlan = useCallback(() => {
@@ -246,7 +252,7 @@ export function App() {
     setIsEditorOpen,
     setIsFileTreeOpen,
     setIsSettingsOpen,
-    setIsTimelineOpen,
+    onOpenHistoryTab: handleOpenHistoryTab,
     setIsPipelineBuilderOpen,
   });
 
@@ -366,7 +372,7 @@ export function App() {
           onToggleFileTree={() => setIsFileTreeOpen((prev) => !prev)}
           onOpenSettings={() => setIsSettingsOpen(true)}
           onRefreshAll={handleFullWorkspaceRefresh}
-          onOpenTimeline={() => setIsTimelineOpen(true)}
+          onOpenHistory={handleOpenHistoryTab}
           onOpenPipelineBuilder={() => setIsPipelineBuilderOpen(true)}
           isEditorOpen={isEditorOpen}
           isAiSidebarOpen={isAiSidebarOpen}
@@ -490,13 +496,17 @@ export function App() {
             onRichPreview={handleRichPreview}
           />
 
-          {/* AI Sidebar (Copilot) */}
+          {/* AI Sidebar (Copilot — 430px 4-tab layout per D-A4) */}
           <AiSidebar
             isOpen={isAiSidebarOpen}
             onClose={() => setIsAiSidebarOpen(false)}
             context={currentAiContext}
             onInsertCommand={handleInsertCommand}
             onExecuteCommand={handleExecuteCommand}
+            activeTab={copilotTab}
+            onTabChange={setCopilotTab}
+            activeSessionId={(activePane || activeTab?.panes[0])?.sessionId}
+            onOpenPipelineBuilder={() => setIsPipelineBuilderOpen(true)}
           />
         </main>
 
@@ -583,16 +593,6 @@ export function App() {
         <TestPlanModal
           isOpen={isTestPlanOpen}
           onClose={handleCloseTestPlan}
-        />
-      )}
-
-      {/* Session Command Timeline Modal (Ctrl+Shift+H) */}
-      {isTimelineOpen && (
-        <SessionTimelineModal
-          isOpen={isTimelineOpen}
-          onClose={handleCloseTimeline}
-          onRunCommand={handleExecuteCommand}
-          theme={config.terminal.theme}
         />
       )}
 

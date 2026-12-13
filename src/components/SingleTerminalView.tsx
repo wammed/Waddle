@@ -378,6 +378,11 @@ export const SingleTerminalView: React.FC<SingleTerminalViewProps> = ({
     const persistExecutionRecord = (record: ExecutionRecord) => {
       historyWriteChain = historyWriteChain
         .then(() => TauriApi.historyUpsertRecord(record))
+        .then(() => {
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('waddle-history-updated'));
+          }
+        })
         .catch(() => {
           // Non-fatal: DB unavailable outside Tauri or transient write error
         });

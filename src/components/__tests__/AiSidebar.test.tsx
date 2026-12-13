@@ -1,0 +1,104 @@
+import { describe, it, expect, vi } from 'vitest';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { I18nProvider } from '../../i18n';
+import { AiSidebar } from '../AiSidebar';
+import { TerminalContext } from '../../types';
+
+const baseContext: TerminalContext = {
+  os: 'linux',
+  shell: 'bash',
+  cwd: '/home/susie/git/wammed/Waddle',
+  recent_command: 'git status',
+  recent_output: 'On branch main',
+};
+
+describe('AiSidebar (430px 4-tab Copilot panel)', () => {
+  it('returns empty markup when closed', () => {
+    const html = renderToStaticMarkup(
+      <I18nProvider language="en-US">
+        <AiSidebar
+          isOpen={false}
+          onClose={vi.fn()}
+          context={baseContext}
+          onInsertCommand={vi.fn()}
+          onExecuteCommand={vi.fn()}
+        />
+      </I18nProvider>
+    );
+    expect(html).toBe('');
+  });
+
+  it('renders 4 Copilot tabs (Chat, Agent, History, Pipeline) and defaults to Chat', () => {
+    const html = renderToStaticMarkup(
+      <I18nProvider language="en-US">
+        <AiSidebar
+          isOpen={true}
+          onClose={vi.fn()}
+          context={baseContext}
+          onInsertCommand={vi.fn()}
+          onExecuteCommand={vi.fn()}
+          activeTab="chat"
+        />
+      </I18nProvider>
+    );
+    expect(html).toContain('copilot-panel');
+    expect(html).toContain('data-active-tab="chat"');
+    expect(html).toContain('>Chat<');
+    expect(html).toContain('>Agent<');
+    expect(html).toContain('>History<');
+    expect(html).toContain('>Pipeline<');
+    expect(html).toContain('chat-history');
+  });
+
+  it('renders HistoryPanelTab when activeTab="history" (deep-link target)', () => {
+    const html = renderToStaticMarkup(
+      <I18nProvider language="ja">
+        <AiSidebar
+          isOpen={true}
+          onClose={vi.fn()}
+          context={baseContext}
+          onInsertCommand={vi.fn()}
+          onExecuteCommand={vi.fn()}
+          activeTab="history"
+          activeSessionId="sess-xyz"
+        />
+      </I18nProvider>
+    );
+    expect(html).toContain('data-active-tab="history"');
+    expect(html).toContain('history-panel-tab');
+    expect(html).toContain('コマンド履歴');
+    expect(html).toContain('Agent 監査ログ');
+    expect(html).not.toContain('chat-history');
+  });
+
+  it('renders Agent and Pipeline workspace tabs cleanly', () => {
+    const agentHtml = renderToStaticMarkup(
+      <I18nProvider language="en-US">
+        <AiSidebar
+          isOpen={true}
+          onClose={vi.fn()}
+          context={baseContext}
+          onInsertCommand={vi.fn()}
+          onExecuteCommand={vi.fn()}
+          activeTab="agent"
+        />
+      </I18nProvider>
+    );
+    expect(agentHtml).toContain('Autonomous Agent Mode');
+
+    const pipelineHtml = renderToStaticMarkup(
+      <I18nProvider language="en-US">
+        <AiSidebar
+          isOpen={true}
+          onClose={vi.fn()}
+          context={baseContext}
+          onInsertCommand={vi.fn()}
+          onExecuteCommand={vi.fn()}
+          activeTab="pipeline"
+          onOpenPipelineBuilder={vi.fn()}
+        />
+      </I18nProvider>
+    );
+    expect(pipelineHtml).toContain('Open Pipeline Builder');
+  });
+});

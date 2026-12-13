@@ -40,8 +40,8 @@ export interface Translations {
     testPlanTooltip: string;
     pipeline: string;
     pipelineTooltip: string;
-    timeline: string;
-    timelineTooltip: string;
+    history: string;
+    historyTooltip: string;
     refreshModalTitle: string;
     refreshModalDesc: string;
     refreshModalBulletTabs: string;
@@ -178,6 +178,85 @@ export interface Translations {
     recentError: string;
     askFixBtn: string;
     askFixPrompt: (command: string, errSnippet: string) => string;
+    tabs: {
+      chat: string;
+      agent: string;
+      history: string;
+      pipeline: string;
+    };
+    agentTab: {
+      title: string;
+      description: string;
+      statusBadge: string;
+    };
+    pipelineTab: {
+      title: string;
+      description: string;
+      openBuilderBtn: string;
+    };
+    history: {
+      subViewLabel: string;
+      commandHistoryTab: string;
+      auditLogTab: string;
+      refresh: string;
+      searchPlaceholder: string;
+      statusFilterLabel: string;
+      sessionFilterLabel: string;
+      statusAll: string;
+      statusCompleted: string;
+      statusFailed: string;
+      statusInterrupted: string;
+      statusUnknown: string;
+      sessionAll: string;
+      sessionCurrent: string;
+      deleteBeforeLabel: string;
+      age24h: string;
+      age7d: string;
+      age30d: string;
+      deleteOlderBtn: string;
+      clearAllBtn: string;
+      confirmDeleteBefore: (label: string) => string;
+      confirmClearAll: string;
+      auditPreservedNote: string;
+      confirmDelete: string;
+      cancel: string;
+      loading: string;
+      emptyHistory: string;
+      emptyAuditLog: string;
+      prevPage: string;
+      nextPage: string;
+      dbStatsTooltip: string;
+      corruptionRecoveredNotice: string;
+      auditLogReadOnlyNote: string;
+      insert: string;
+      insertBlocked: string;
+      copy: string;
+      copied: string;
+      deleteRow: string;
+      cwd: string;
+      origin: string;
+      source: string;
+      trust: string;
+      duration: string;
+      startedAt: string;
+      output: string;
+      noOutput: string;
+      truncated: string;
+      showMoreOutput: string;
+      showLessOutput: string;
+      policySafe: string;
+      policyReview: string;
+      policyBlock: string;
+      policyEvaluating: string;
+      policyEvalError: string;
+      inconsistent: string;
+      relatedEvents: string;
+      redactedInsertHint: string;
+      noCommandText: string;
+      insertedNotice: string;
+      insertedReviewNotice: string;
+      deletedCountNotice: (count: number) => string;
+    };
   };
   errorBanner: {
     detected: (command: string) => string;
@@ -400,8 +479,8 @@ export const translations: Record<Language, Translations> = {
       testPlanTooltip: 'Open Comprehensive Test Verification Form',
       pipeline: 'Pipeline',
       pipelineTooltip: 'Visual Pipeline Builder (Ctrl+Shift+P)',
-      timeline: 'Timeline',
-      timelineTooltip: 'Session Command Timeline (Ctrl+Shift+H)',
+      history: 'History',
+      historyTooltip: 'Copilot Execution History (Ctrl+Shift+H)',
       refreshModalTitle: 'Reset Entire Workspace?',
       refreshModalDesc: 'This will close all open tabs and split panes, terminate running processes, clear saved session state, and return to a fresh terminal in your home directory.',
       refreshModalBulletTabs: 'Close all tabs and split panes',
@@ -541,6 +620,92 @@ export const translations: Record<Language, Translations> = {
       askFixBtn: 'Ask AI to Fix',
       askFixPrompt: (command: string, errSnippet: string) =>
         `The previous command \`${command}\` failed with the following error. Please explain the cause and provide the exact fix command:\n\n\`\`\`\n${errSnippet}\n\`\`\``,
+      tabs: {
+        chat: 'Chat',
+        agent: 'Agent',
+        history: 'History',
+        pipeline: 'Pipeline',
+      },
+      agentTab: {
+        title: 'Autonomous Agent Mode',
+        description:
+          'Step-by-step guarded terminal automation (AgentSafe / AgentReview) will run in this workspace panel.',
+        statusBadge: 'Coming in Phase 6–7',
+      },
+      pipelineTab: {
+        title: 'Multi-Step Pipelines',
+        description:
+          'Compose sequential workflows with dry-run previews and stop-on-error guards.',
+        openBuilderBtn: 'Open Pipeline Builder',
+      },
+      history: {
+        subViewLabel: 'History view selector',
+        commandHistoryTab: 'Command History',
+        auditLogTab: 'Agent Audit Log',
+        refresh: 'Refresh history',
+        searchPlaceholder: 'Search commands, output, or path...',
+        statusFilterLabel: 'Filter by execution status',
+        sessionFilterLabel: 'Filter by session',
+        statusAll: 'All Statuses',
+        statusCompleted: 'Completed (0)',
+        statusFailed: 'Failed',
+        statusInterrupted: 'Interrupted',
+        statusUnknown: 'Unknown',
+        sessionAll: 'All Sessions',
+        sessionCurrent: 'Current Session',
+        deleteBeforeLabel: 'Retention threshold to delete',
+        age24h: 'Older than 24h',
+        age7d: 'Older than 7d',
+        age30d: 'Older than 30d',
+        deleteOlderBtn: 'Prune',
+        clearAllBtn: 'Clear All',
+        confirmDeleteBefore: (label: string) =>
+          `Delete all command history records ${label.toLowerCase()}?`,
+        confirmClearAll: 'Delete all command history records?',
+        auditPreservedNote: 'Agent Audit Log entries are separated and will not be deleted.',
+        confirmDelete: 'Confirm Delete',
+        cancel: 'Cancel',
+        loading: 'Loading...',
+        emptyHistory: 'No command execution records found.',
+        emptyAuditLog: 'No agent audit log entries recorded yet.',
+        prevPage: 'Previous page',
+        nextPage: 'Next page',
+        dbStatsTooltip: 'SQLite history database size',
+        corruptionRecoveredNotice:
+          'Corrupted history database was quarantined and recreated automatically.',
+        auditLogReadOnlyNote:
+          'Agent policy and approval records (separated from terminal command history).',
+        insert: 'Insert to Input',
+        insertBlocked: 'Blocked by Policy',
+        copy: 'Copy',
+        copied: 'Copied',
+        deleteRow: 'Delete record',
+        cwd: 'CWD',
+        origin: 'Origin',
+        source: 'Source',
+        trust: 'Trust',
+        duration: 'Duration',
+        startedAt: 'Started',
+        output: 'Masked Output',
+        noOutput: 'No captured output',
+        truncated: 'truncated',
+        showMoreOutput: 'Show full stored output',
+        showLessOutput: 'Collapse output',
+        policySafe: 'Safe',
+        policyReview: 'Review Required',
+        policyBlock: 'Blocked',
+        policyEvaluating: 'Evaluating command policy...',
+        policyEvalError: 'Policy evaluation failed; insertion blocked.',
+        inconsistent: 'Execution state mismatch recorded',
+        relatedEvents: 'Session Context',
+        redactedInsertHint:
+          'Contains masked secrets ([REDACTED_*]). Replace placeholders before pressing Enter.',
+        noCommandText: '(command text unavailable)',
+        insertedNotice: 'Inserted into active terminal input. Press Enter to execute.',
+        insertedReviewNotice:
+          'Inserted into terminal input for manual review before running.',
+        deletedCountNotice: (count: number) => `Deleted ${count} record(s).`,
+      },
     },
     errorBanner: {
       detected: (command) => `Command \`${command}\` failed with an error`,
@@ -769,8 +934,8 @@ export const translations: Record<Language, Translations> = {
       testPlanTooltip: 'Open Comprehensive Test Verification Form',
       pipeline: 'Pipeline',
       pipelineTooltip: 'Visual Pipeline Builder (Ctrl+Shift+P)',
-      timeline: 'Timeline',
-      timelineTooltip: 'Session Command Timeline (Ctrl+Shift+H)',
+      history: 'History',
+      historyTooltip: 'Copilot Execution History (Ctrl+Shift+H)',
       refreshModalTitle: 'Reset Entire Workspace?',
       refreshModalDesc: 'This will close all open tabs and split panes, terminate running processes, clear saved session state, and return to a fresh terminal in your home directory.',
       refreshModalBulletTabs: 'Close all tabs and split panes',
@@ -910,6 +1075,92 @@ export const translations: Record<Language, Translations> = {
       askFixBtn: 'Ask AI to Fix',
       askFixPrompt: (command: string, errSnippet: string) =>
         `The previous command \`${command}\` failed with the following error. Please explain the cause and provide the exact fix command:\n\n\`\`\`\n${errSnippet}\n\`\`\``,
+      tabs: {
+        chat: 'Chat',
+        agent: 'Agent',
+        history: 'History',
+        pipeline: 'Pipeline',
+      },
+      agentTab: {
+        title: 'Autonomous Agent Mode',
+        description:
+          'Step-by-step guarded terminal automation (AgentSafe / AgentReview) will run in this workspace panel.',
+        statusBadge: 'Coming in Phase 6–7',
+      },
+      pipelineTab: {
+        title: 'Multi-Step Pipelines',
+        description:
+          'Compose sequential workflows with dry-run previews and stop-on-error guards.',
+        openBuilderBtn: 'Open Pipeline Builder',
+      },
+      history: {
+        subViewLabel: 'History view selector',
+        commandHistoryTab: 'Command History',
+        auditLogTab: 'Agent Audit Log',
+        refresh: 'Refresh history',
+        searchPlaceholder: 'Search commands, output, or path...',
+        statusFilterLabel: 'Filter by execution status',
+        sessionFilterLabel: 'Filter by session',
+        statusAll: 'All Statuses',
+        statusCompleted: 'Completed (0)',
+        statusFailed: 'Failed',
+        statusInterrupted: 'Interrupted',
+        statusUnknown: 'Unknown',
+        sessionAll: 'All Sessions',
+        sessionCurrent: 'Current Session',
+        deleteBeforeLabel: 'Retention threshold to delete',
+        age24h: 'Older than 24h',
+        age7d: 'Older than 7d',
+        age30d: 'Older than 30d',
+        deleteOlderBtn: 'Prune',
+        clearAllBtn: 'Clear All',
+        confirmDeleteBefore: (label: string) =>
+          `Delete all command history records ${label.toLowerCase()}?`,
+        confirmClearAll: 'Delete all command history records?',
+        auditPreservedNote: 'Agent Audit Log entries are separated and will not be deleted.',
+        confirmDelete: 'Confirm Delete',
+        cancel: 'Cancel',
+        loading: 'Loading...',
+        emptyHistory: 'No command execution records found.',
+        emptyAuditLog: 'No agent audit log entries recorded yet.',
+        prevPage: 'Previous page',
+        nextPage: 'Next page',
+        dbStatsTooltip: 'SQLite history database size',
+        corruptionRecoveredNotice:
+          'Corrupted history database was quarantined and recreated automatically.',
+        auditLogReadOnlyNote:
+          'Agent policy and approval records (separated from terminal command history).',
+        insert: 'Insert to Input',
+        insertBlocked: 'Blocked by Policy',
+        copy: 'Copy',
+        copied: 'Copied',
+        deleteRow: 'Delete record',
+        cwd: 'CWD',
+        origin: 'Origin',
+        source: 'Source',
+        trust: 'Trust',
+        duration: 'Duration',
+        startedAt: 'Started',
+        output: 'Masked Output',
+        noOutput: 'No captured output',
+        truncated: 'truncated',
+        showMoreOutput: 'Show full stored output',
+        showLessOutput: 'Collapse output',
+        policySafe: 'Safe',
+        policyReview: 'Review Required',
+        policyBlock: 'Blocked',
+        policyEvaluating: 'Evaluating command policy...',
+        policyEvalError: 'Policy evaluation failed; insertion blocked.',
+        inconsistent: 'Execution state mismatch recorded',
+        relatedEvents: 'Session Context',
+        redactedInsertHint:
+          'Contains masked secrets ([REDACTED_*]). Replace placeholders before pressing Enter.',
+        noCommandText: '(command text unavailable)',
+        insertedNotice: 'Inserted into active terminal input. Press Enter to execute.',
+        insertedReviewNotice:
+          'Inserted into terminal input for manual review before running.',
+        deletedCountNotice: (count: number) => `Deleted ${count} record(s).`,
+      },
     },
     errorBanner: {
       detected: (command) => `Command \`${command}\` failed with an error`,
@@ -1138,8 +1389,8 @@ export const translations: Record<Language, Translations> = {
       testPlanTooltip: '包括的検証テスト入力フォームを開く',
       pipeline: 'パイプ',
       pipelineTooltip: 'パイプライン ビルダー (Ctrl+Shift+P)',
-      timeline: '履歴',
-      timelineTooltip: 'セッション タイムライン (Ctrl+Shift+H)',
+      history: '履歴',
+      historyTooltip: 'Copilot 実行履歴 (Ctrl+Shift+H)',
       refreshModalTitle: 'ワークスペース全体をリフレッシュしますか？',
       refreshModalDesc: '開いているすべてのタブと分割ペインを閉じ、実行中のプロセスを終了して、セッション保存状態をクリアし、ホームディレクトリの新規単一ターミナルに戻します。',
       refreshModalBulletTabs: 'すべてのタブと分割ペインを閉じる',
@@ -1279,6 +1530,92 @@ export const translations: Record<Language, Translations> = {
       askFixBtn: 'エラー修正を質問',
       askFixPrompt: (command: string, errSnippet: string) =>
         `直前のコマンド \`${command}\` で以下のエラーが発生しました。原因と具体的な修正コマンドを教えてください:\n\n\`\`\`\n${errSnippet}\n\`\`\``,
+      tabs: {
+        chat: 'Chat',
+        agent: 'Agent',
+        history: 'History',
+        pipeline: 'Pipeline',
+      },
+      agentTab: {
+        title: '自律 Agent モード',
+        description:
+          '段階的なポリシー審査（AgentSafe / AgentReview）を伴う自律操作がこのパネルで実行されます。',
+        statusBadge: 'Phase 6〜7 で実装予定',
+      },
+      pipelineTab: {
+        title: 'マルチステップ・パイプライン',
+        description:
+          'ドライラン事前検証とエラー時停止を備えた一連のワークフローを構築します。',
+        openBuilderBtn: 'パイプラインビルダーを開く',
+      },
+      history: {
+        subViewLabel: '履歴ビュー切り替え',
+        commandHistoryTab: 'コマンド履歴',
+        auditLogTab: 'Agent 監査ログ',
+        refresh: '履歴を再読み込み',
+        searchPlaceholder: 'コマンド・出力・パスを検索...',
+        statusFilterLabel: 'ステータスで絞り込み',
+        sessionFilterLabel: 'セッションで絞り込み',
+        statusAll: 'すべて',
+        statusCompleted: '成功 (0)',
+        statusFailed: '失敗',
+        statusInterrupted: '中断',
+        statusUnknown: '不明',
+        sessionAll: '全セッション',
+        sessionCurrent: '現在のセッション',
+        deleteBeforeLabel: '削除する保持期間しきい値',
+        age24h: '24時間より前',
+        age7d: '7日より前',
+        age30d: '30日より前',
+        deleteOlderBtn: '期間削除',
+        clearAllBtn: '全件削除',
+        confirmDeleteBefore: (label: string) =>
+          `${label} のコマンド履歴をすべて削除しますか？`,
+        confirmClearAll: 'コマンド履歴をすべて削除しますか？',
+        auditPreservedNote: 'Agent 監査ログは分離保存されており、削除対象には含まれません。',
+        confirmDelete: '削除を実行',
+        cancel: 'キャンセル',
+        loading: '読み込み中...',
+        emptyHistory: 'コマンド実行履歴はありません。',
+        emptyAuditLog: 'Agent 監査ログはまだありません。',
+        prevPage: '前のページ',
+        nextPage: '次のページ',
+        dbStatsTooltip: 'SQLite 履歴データベースサイズ',
+        corruptionRecoveredNotice:
+          '破損した履歴データベースを自動隔離し、新規データベースで復旧しました。',
+        auditLogReadOnlyNote:
+          'Agent ポリシー判定・承認ログ（通常のコマンド履歴とは分離表示されます）。',
+        insert: '入力欄へ挿入',
+        insertBlocked: 'ポリシーにより挿入禁止',
+        copy: 'コピー',
+        copied: 'コピー済み',
+        deleteRow: 'この履歴を削除',
+        cwd: 'CWD',
+        origin: '取得元',
+        source: '実行種別',
+        trust: '信頼度',
+        duration: '実行時間',
+        startedAt: '開始時刻',
+        output: 'マスク済み出力',
+        noOutput: '出力の記録なし',
+        truncated: '省略あり',
+        showMoreOutput: '保存された出力をすべて表示',
+        showLessOutput: '出力を折りたたむ',
+        policySafe: 'Safe',
+        policyReview: '要確認 (Review)',
+        policyBlock: '禁止 (Block)',
+        policyEvaluating: 'CommandPolicy を評価中...',
+        policyEvalError: 'ポリシー評価に失敗したため挿入を禁止しました。',
+        inconsistent: '実行状態の不整合を記録',
+        relatedEvents: '同一セッション前後関係',
+        redactedInsertHint:
+          'マスク済みプレースホルダ ([REDACTED_*]) を含みます。Enter を押す前に値を補完してください。',
+        noCommandText: '(コマンド文字列なし)',
+        insertedNotice: 'アクティブペインの入力欄へ挿入しました（実行するには Enter を押してください）。',
+        insertedReviewNotice:
+          '入力欄へ挿入しました。内容を確認してから Enter で実行してください。',
+        deletedCountNotice: (count: number) => `${count} 件の履歴を削除しました。`,
+      },
     },
     errorBanner: {
       detected: (command) => `コマンド \`${command}\` でエラーが検出されました`,

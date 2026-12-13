@@ -39,7 +39,7 @@ interface TitleBarProps {
   isFileTreeOpen: boolean;
   onToggleFileTree: () => void;
   onRefreshAll: () => void;
-  onOpenTimeline?: () => void;
+  onOpenHistory?: () => void;
   onOpenPipelineBuilder?: () => void;
 }
 
@@ -60,7 +60,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
   isFileTreeOpen,
   onToggleFileTree,
   onRefreshAll,
-  onOpenTimeline,
+  onOpenHistory,
   onOpenPipelineBuilder,
 }) => {
   const { t } = useI18n();
@@ -216,15 +216,15 @@ export const TitleBar: React.FC<TitleBarProps> = ({
           </button>
         )}
 
-        {onOpenTimeline && (
+        {onOpenHistory && (
           <button
-            id="btn-session-timeline"
+            id="btn-copilot-history"
             className="action-btn"
-            onClick={onOpenTimeline}
-            title={t.titleBar.timelineTooltip}
+            onClick={onOpenHistory}
+            title={t.titleBar.historyTooltip}
           >
             <History size={14} color="#89b4fa" />
-            <span>{t.titleBar.timeline}</span>
+            <span>{t.titleBar.history}</span>
           </button>
         )}
 
