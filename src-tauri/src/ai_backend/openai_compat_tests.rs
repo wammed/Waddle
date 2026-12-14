@@ -158,12 +158,14 @@ async fn test_endpoint_v1_path_normalization_and_auth_forwarding() {
         .unwrap()
         .build()
         .unwrap();
+    assert_eq!(built.url().as_str(), "http://127.0.0.1:1234/v1/models");
     assert_eq!(
-        built.url().as_str(),
-        "http://127.0.0.1:1234/v1/models"
-    );
-    assert_eq!(
-        built.headers().get("authorization").unwrap().to_str().unwrap(),
+        built
+            .headers()
+            .get("authorization")
+            .unwrap()
+            .to_str()
+            .unwrap(),
         "Bearer verify-bearer-token"
     );
 }
@@ -195,7 +197,10 @@ async fn test_connection_auth_and_error_mapping_without_body_leak() {
         body: br#"{"error":{"message":"Incorrect API key provided","type":"invalid_request_error","code":"invalid_api_key"}}"#.to_vec(),
     }));
     let list_err = adapter.list_models().await.unwrap_err();
-    assert!(matches!(list_err, AiBackendError::AuthenticationFailed { .. }));
+    assert!(matches!(
+        list_err,
+        AiBackendError::AuthenticationFailed { .. }
+    ));
 
     // 500 -> Error without raw body leak
     transport.push_json(Ok(LocalHttpResponse {
@@ -253,10 +258,8 @@ async fn test_chat_completion_structured_output_and_common_pipeline() {
         "additionalProperties": false
     });
 
-    let mut req = ChatCompletionRequest::new(
-        "qwen2.5-coder",
-        vec![ChatMessage::user("show current dir")],
-    );
+    let mut req =
+        ChatCompletionRequest::new("qwen2.5-coder", vec![ChatMessage::user("show current dir")]);
     req.temperature = Some(0.1);
     req.max_tokens = Some(256);
     req.timeout_ms = Some(2500);
@@ -298,7 +301,10 @@ async fn test_chat_completion_structured_output_and_common_pipeline() {
     let body = recorded[0].body.as_ref().unwrap();
     assert_eq!(body["stream"], false);
     assert_eq!(body["response_format"]["type"], "json_schema");
-    assert_eq!(body["response_format"]["json_schema"]["name"], "cmd_response");
+    assert_eq!(
+        body["response_format"]["json_schema"]["name"],
+        "cmd_response"
+    );
     assert_eq!(body["response_format"]["json_schema"]["strict"], true);
 
     // Unsupported structured output -> UnsupportedFeature(StructuredOutput), no fallback
@@ -437,11 +443,7 @@ data: [DONE]
 
 "#;
 
-    transport.push_stream(sse_ok(vec![
-        Ok(chunk1),
-        Ok(chunk2),
-        Ok(chunk3.to_vec()),
-    ]));
+    transport.push_stream(sse_ok(vec![Ok(chunk1), Ok(chunk2), Ok(chunk3.to_vec())]));
 
     let req = ChatCompletionRequest::new("qwen2.5-coder", vec![ChatMessage::user("stream")]);
     let stream = adapter.stream_chat(req).await.unwrap();

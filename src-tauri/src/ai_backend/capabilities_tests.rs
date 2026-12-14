@@ -324,10 +324,7 @@ async fn test_unsupported_feature_error_updates_state_and_retries_once() {
     assert_eq!(backend.sent().len(), 2);
 
     // Call 2: registry now remembers Unsupported -> goes straight to text fallback without native attempt
-    backend.push_ok_content(
-        r#"{"command":"ls","explanation":"list"}"#,
-        Vec::new(),
-    );
+    backend.push_ok_content(r#"{"command":"ls","explanation":"list"}"#, Vec::new());
     let res2 = execute_structured_with_capabilities::<TestActionPayload>(
         &backend,
         &registry,
@@ -408,14 +405,10 @@ async fn test_plan_b_silent_http_200_empty_tool_calls_downgrades_and_retries_onc
     });
     auto_req.tool_choice = Some(ToolChoice::Auto);
     backend.push_ok_content("Hello! No tool needed.", Vec::new());
-    let chat_res = execute_chat_with_capabilities(
-        &backend,
-        &registry,
-        auto_req,
-        ToolExpectation::Optional,
-    )
-    .await
-    .unwrap();
+    let chat_res =
+        execute_chat_with_capabilities(&backend, &registry, auto_req, ToolExpectation::Optional)
+            .await
+            .unwrap();
     assert_eq!(chat_res.execution_mode, PipelineExecutionMode::Native);
     assert_eq!(
         chat_res.effective_capabilities.tool_calling,

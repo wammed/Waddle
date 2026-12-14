@@ -150,20 +150,19 @@ impl AiBackend for OpenAiCompatAdapter {
 
             match self.transport.send_json(req).await {
                 Ok(resp) if (200..300).contains(&resp.status) => {
-                    let parsed: OpenAiModelsResponse =
-                        match serde_json::from_slice(&resp.body) {
-                            Ok(v) => v,
-                            Err(_) => {
-                                let err = AiBackendError::InvalidBackendResponse {
-                                    reason: "failed to decode /v1/models response".to_string(),
-                                };
-                                return Ok(connection_status_from_error(
-                                    self.endpoint.clone(),
-                                    started.elapsed(),
-                                    &err,
-                                ));
-                            }
-                        };
+                    let parsed: OpenAiModelsResponse = match serde_json::from_slice(&resp.body) {
+                        Ok(v) => v,
+                        Err(_) => {
+                            let err = AiBackendError::InvalidBackendResponse {
+                                reason: "failed to decode /v1/models response".to_string(),
+                            };
+                            return Ok(connection_status_from_error(
+                                self.endpoint.clone(),
+                                started.elapsed(),
+                                &err,
+                            ));
+                        }
+                    };
                     let count = parsed
                         .data
                         .into_iter()
@@ -173,9 +172,7 @@ impl AiBackend for OpenAiCompatAdapter {
                         backend: BackendKind::OpenAiCompatible,
                         endpoint: self.endpoint.clone(),
                         state: ConnectionState::Connected,
-                        latency_ms: Some(
-                            started.elapsed().as_millis().min(u64::MAX as u128) as u64,
-                        ),
+                        latency_ms: Some(started.elapsed().as_millis().min(u64::MAX as u128) as u64),
                         server_version: None,
                         available_models_count: Some(count),
                         error: None,
@@ -211,11 +208,13 @@ impl AiBackend for OpenAiCompatAdapter {
                 return Err(map_http_error(resp.status, &resp.body, None));
             }
 
-            let parsed: OpenAiModelsResponse = serde_json::from_slice(&resp.body).map_err(|_| {
-                AiBackendError::InvalidBackendResponse {
-                    reason: "failed to decode OpenAI-compatible /v1/models response".to_string(),
-                }
-            })?;
+            let parsed: OpenAiModelsResponse =
+                serde_json::from_slice(&resp.body).map_err(|_| {
+                    AiBackendError::InvalidBackendResponse {
+                        reason: "failed to decode OpenAI-compatible /v1/models response"
+                            .to_string(),
+                    }
+                })?;
 
             let models = parsed
                 .data
@@ -236,7 +235,10 @@ impl AiBackend for OpenAiCompatAdapter {
         })
     }
 
-    fn model_context_info<'a>(&'a self, model: &'a str) -> BoxFuture<'a, AiResult<ModelContextInfo>> {
+    fn model_context_info<'a>(
+        &'a self,
+        model: &'a str,
+    ) -> BoxFuture<'a, AiResult<ModelContextInfo>> {
         Box::pin(async move {
             if model.trim().is_empty() {
                 return Err(AiBackendError::InvalidRequest {
@@ -465,22 +467,24 @@ fn encode_openai_message(msg: &ChatMessage) -> AiResult<serde_json::Value> {
     };
 
     let mut obj = serde_json::Map::new();
-    obj.insert("role".to_string(), serde_json::Value::String(role.to_string()));
+    obj.insert(
+        "role".to_string(),
+        serde_json::Value::String(role.to_string()),
+    );
     obj.insert(
         "content".to_string(),
         serde_json::Value::String(msg.content.clone()),
     );
 
     if let Some(name) = msg.name.as_deref().filter(|s| !s.trim().is_empty()) {
-        obj.insert("name".to_string(), serde_json::Value::String(name.to_string()));
+        obj.insert(
+            "name".to_string(),
+            serde_json::Value::String(name.to_string()),
+        );
     }
 
     if msg.role == MessageRole::Tool {
-        let Some(call_id) = msg
-            .tool_call_id
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-        else {
+        let Some(call_id) = msg.tool_call_id.as_deref().filter(|s| !s.trim().is_empty()) else {
             return Err(AiBackendError::InvalidRequest {
                 reason: "tool message requires non-empty tool_call_id".to_string(),
             });
@@ -519,13 +523,11 @@ fn map_openai_chat_response(
     parsed: OpenAiChatCompletionResponse,
     fallback_model: &str,
 ) -> AiResult<ChatCompletionResponse> {
-    let choice = parsed
-        .choices
-        .into_iter()
-        .next()
-        .ok_or_else(|| AiBackendError::InvalidBackendResponse {
+    let choice = parsed.choices.into_iter().next().ok_or_else(|| {
+        AiBackendError::InvalidBackendResponse {
             reason: "OpenAI-compatible response contained empty choices array".to_string(),
-        })?;
+        }
+    })?;
 
     let msg = choice
         .message
@@ -534,7 +536,8 @@ fn map_openai_chat_response(
         })?;
 
     let tool_calls = convert_openai_tool_calls(msg.tool_calls)?;
-    let finish_reason = resolve_finish_reason(choice.finish_reason.as_deref(), !tool_calls.is_empty());
+    let finish_reason =
+        resolve_finish_reason(choice.finish_reason.as_deref(), !tool_calls.is_empty());
     let reasoning_content = msg
         .reasoning_content
         .or(msg.reasoning)
@@ -590,11 +593,11 @@ fn convert_openai_tool_calls(raw_calls: Option<Vec<OpenAiToolCall>>) -> AiResult
         }
         let arguments_json = match call.function.arguments {
             Some(serde_json::Value::String(s)) => s,
-            Some(val) => serde_json::to_string(&val).map_err(|_| {
-                AiBackendError::InvalidBackendResponse {
+            Some(val) => {
+                serde_json::to_string(&val).map_err(|_| AiBackendError::InvalidBackendResponse {
                     reason: "failed to serialize tool call arguments".to_string(),
-                }
-            })?,
+                })?
+            }
             None => String::new(),
         };
         let id = call

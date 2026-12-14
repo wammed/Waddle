@@ -128,7 +128,8 @@ impl AiBackend for OllamaAdapter {
             let mut server_version: Option<String> = None;
             match self.transport.send_json(version_req).await {
                 Ok(resp) if (200..300).contains(&resp.status) => {
-                    if let Ok(parsed) = serde_json::from_slice::<OllamaVersionResponse>(&resp.body) {
+                    if let Ok(parsed) = serde_json::from_slice::<OllamaVersionResponse>(&resp.body)
+                    {
                         server_version = parsed.version.filter(|v| !v.trim().is_empty());
                     }
                 }
@@ -224,7 +225,10 @@ impl AiBackend for OllamaAdapter {
         })
     }
 
-    fn model_context_info<'a>(&'a self, model: &'a str) -> BoxFuture<'a, AiResult<ModelContextInfo>> {
+    fn model_context_info<'a>(
+        &'a self,
+        model: &'a str,
+    ) -> BoxFuture<'a, AiResult<ModelContextInfo>> {
         Box::pin(async move {
             if model.trim().is_empty() {
                 return Err(AiBackendError::InvalidRequest {
@@ -274,7 +278,8 @@ impl AiBackend for OllamaAdapter {
             let model_name = request.model.clone();
             let payload = build_ollama_chat_payload(&request, false)?;
 
-            let req = self.build_http_request(HttpMethod::Post, API_CHAT_PATH, Some(payload), timeout);
+            let req =
+                self.build_http_request(HttpMethod::Post, API_CHAT_PATH, Some(payload), timeout);
             let resp = self.transport.send_json(req).await?;
             if !(200..300).contains(&resp.status) {
                 return Err(map_http_error(resp.status, &resp.body, Some(&model_name)));
@@ -292,7 +297,8 @@ impl AiBackend for OllamaAdapter {
 
             if !parsed.done {
                 return Err(AiBackendError::InvalidBackendResponse {
-                    reason: "non-streaming Ollama /api/chat response returned done=false".to_string(),
+                    reason: "non-streaming Ollama /api/chat response returned done=false"
+                        .to_string(),
                 });
             }
 
@@ -307,7 +313,8 @@ impl AiBackend for OllamaAdapter {
             let model_name = request.model.clone();
             let payload = build_ollama_chat_payload(&request, true)?;
 
-            let req = self.build_http_request(HttpMethod::Post, API_CHAT_PATH, Some(payload), timeout);
+            let req =
+                self.build_http_request(HttpMethod::Post, API_CHAT_PATH, Some(payload), timeout);
             let stream_resp = self.transport.send_stream(req).await?;
 
             if !(200..300).contains(&stream_resp.status) {
@@ -319,7 +326,8 @@ impl AiBackend for OllamaAdapter {
                 ));
             }
 
-            let ndjson_stream = build_ollama_ndjson_stream(stream_resp.body_stream, model_name.clone());
+            let ndjson_stream =
+                build_ollama_ndjson_stream(stream_resp.body_stream, model_name.clone());
             Ok(ChatStream::new(model_name, Box::pin(ndjson_stream)))
         })
     }
@@ -375,7 +383,10 @@ fn build_ollama_chat_payload(
     }
 
     let mut root = serde_json::Map::new();
-    root.insert("model".to_string(), serde_json::Value::String(request.model.clone()));
+    root.insert(
+        "model".to_string(),
+        serde_json::Value::String(request.model.clone()),
+    );
     root.insert("messages".to_string(), serde_json::Value::Array(messages));
     root.insert("stream".to_string(), serde_json::Value::Bool(stream));
 
@@ -427,7 +438,10 @@ fn build_ollama_chat_payload(
         match format {
             ResponseFormat::Text => {}
             ResponseFormat::JsonObject => {
-                root.insert("format".to_string(), serde_json::Value::String("json".to_string()));
+                root.insert(
+                    "format".to_string(),
+                    serde_json::Value::String("json".to_string()),
+                );
             }
             ResponseFormat::JsonSchema { schema, .. } => {
                 root.insert("format".to_string(), schema.clone());
@@ -447,7 +461,10 @@ fn encode_ollama_message(msg: &ChatMessage) -> AiResult<serde_json::Value> {
     };
 
     let mut obj = serde_json::Map::new();
-    obj.insert("role".to_string(), serde_json::Value::String(role.to_string()));
+    obj.insert(
+        "role".to_string(),
+        serde_json::Value::String(role.to_string()),
+    );
     obj.insert(
         "content".to_string(),
         serde_json::Value::String(msg.content.clone()),
@@ -484,7 +501,10 @@ fn encode_ollama_message(msg: &ChatMessage) -> AiResult<serde_json::Value> {
                 }
             }));
         }
-        obj.insert("tool_calls".to_string(), serde_json::Value::Array(encoded_calls));
+        obj.insert(
+            "tool_calls".to_string(),
+            serde_json::Value::Array(encoded_calls),
+        );
     }
 
     Ok(serde_json::Value::Object(obj))
@@ -494,12 +514,15 @@ fn map_ollama_chat_response(
     parsed: OllamaChatResponse,
     fallback_model: &str,
 ) -> AiResult<ChatCompletionResponse> {
-    let msg = parsed.message.ok_or_else(|| AiBackendError::InvalidBackendResponse {
-        reason: "Ollama /api/chat response missing message object".to_string(),
-    })?;
+    let msg = parsed
+        .message
+        .ok_or_else(|| AiBackendError::InvalidBackendResponse {
+            reason: "Ollama /api/chat response missing message object".to_string(),
+        })?;
 
     let tool_calls = convert_ollama_tool_calls(msg.tool_calls)?;
-    let finish_reason = resolve_finish_reason(parsed.done_reason.as_deref(), !tool_calls.is_empty());
+    let finish_reason =
+        resolve_finish_reason(parsed.done_reason.as_deref(), !tool_calls.is_empty());
     let usage = build_token_usage(parsed.prompt_eval_count, parsed.eval_count);
     let reasoning_content = msg.thinking.filter(|s| !s.is_empty());
     let model = parsed
@@ -546,11 +569,11 @@ fn convert_ollama_tool_calls(raw_calls: Option<Vec<OllamaToolCall>>) -> AiResult
         }
         let arguments_json = match call.function.arguments {
             Some(serde_json::Value::String(s)) => s,
-            Some(val) => serde_json::to_string(&val).map_err(|_| {
-                AiBackendError::InvalidBackendResponse {
+            Some(val) => {
+                serde_json::to_string(&val).map_err(|_| AiBackendError::InvalidBackendResponse {
                     reason: "failed to serialize Ollama tool call arguments".to_string(),
-                }
-            })?,
+                })?
+            }
             None => "{}".to_string(),
         };
         let id = call
@@ -589,7 +612,10 @@ fn resolve_finish_reason(done_reason: Option<&str>, has_tool_calls: bool) -> Fin
     }
 }
 
-fn build_token_usage(prompt_tokens: Option<u32>, completion_tokens: Option<u32>) -> Option<TokenUsage> {
+fn build_token_usage(
+    prompt_tokens: Option<u32>,
+    completion_tokens: Option<u32>,
+) -> Option<TokenUsage> {
     match (prompt_tokens, completion_tokens) {
         (None, None) => None,
         (p, c) => {
@@ -803,7 +829,8 @@ fn build_ollama_ndjson_stream(
                         state.terminated = true;
                         return Some((
                             Err(AiBackendError::StreamProtocolError {
-                                reason: "Ollama NDJSON line exceeded 1 MiB safety limit".to_string(),
+                                reason: "Ollama NDJSON line exceeded 1 MiB safety limit"
+                                    .to_string(),
                             }),
                             state,
                         ));
@@ -881,9 +908,10 @@ fn parse_ndjson_chunk(
     next_tool_call_index: &mut usize,
     saw_tool_calls: &mut bool,
 ) -> AiResult<ChatStreamChunk> {
-    let line_str = std::str::from_utf8(line_bytes).map_err(|_| AiBackendError::StreamProtocolError {
-        reason: "Ollama NDJSON chunk contained invalid UTF-8".to_string(),
-    })?;
+    let line_str =
+        std::str::from_utf8(line_bytes).map_err(|_| AiBackendError::StreamProtocolError {
+            reason: "Ollama NDJSON chunk contained invalid UTF-8".to_string(),
+        })?;
 
     let parsed: OllamaChatResponse =
         serde_json::from_str(line_str).map_err(|_| AiBackendError::StreamProtocolError {

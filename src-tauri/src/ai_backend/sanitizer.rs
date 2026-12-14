@@ -212,9 +212,11 @@ pub fn parse_model_output_diagnostics(raw: &str) -> ModelOutputDiagnostics {
         // 2. Inside Markdown code fence (outside <think>)
         if let Some(mut open_fence) = fence_state.take() {
             if is_line_start(bytes, pos) {
-                if let Some(close_len) =
-                    match_closing_fence_line(&raw[pos..], open_fence.fence_char, open_fence.fence_len)
-                {
+                if let Some(close_len) = match_closing_fence_line(
+                    &raw[pos..],
+                    open_fence.fence_char,
+                    open_fence.fence_len,
+                ) {
                     segments.push(OutputSegment::CodeFence {
                         language: open_fence.language,
                         content: open_fence.content,
@@ -760,8 +762,7 @@ fn scan_json_objects_in_slice(slice: &str, strict_fence: bool) -> JsonScanResult
                 pos += len;
                 continue;
             }
-            if bytes[pos] == b'{' && (strict_fence || looks_like_json_object_start(&slice[pos..]))
-            {
+            if bytes[pos] == b'{' && (strict_fence || looks_like_json_object_start(&slice[pos..])) {
                 result.broken_detected = true;
             }
         }
@@ -789,7 +790,9 @@ fn looks_like_json_object_start(slice: &str) -> bool {
 /// - multiple ambiguous JSON object candidates exist (no automatic selection)
 /// - any broken JSON candidate is detected
 /// - schema deserialization into `T` fails
-pub fn extract_structured_output<T: DeserializeOwned>(raw: &str) -> AiResult<ValidatedModelOutput<T>> {
+pub fn extract_structured_output<T: DeserializeOwned>(
+    raw: &str,
+) -> AiResult<ValidatedModelOutput<T>> {
     extract_structured_output_with(raw, |_| Ok(()))
 }
 

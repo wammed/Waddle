@@ -175,11 +175,10 @@ impl LocalAiEndpoint {
         }
         let port = LocalAiPort::new(self.port.get())?;
         let reconstructed = self.normalized_base_url();
-        let parsed = reqwest::Url::parse(&reconstructed).map_err(|_| {
-            AiBackendError::InvalidEndpoint {
+        let parsed =
+            reqwest::Url::parse(&reconstructed).map_err(|_| AiBackendError::InvalidEndpoint {
                 reason: "failed Stage 2 URL validation".to_string(),
-            }
-        })?;
+            })?;
 
         if parsed.scheme() != self.scheme.as_str() {
             return Err(AiBackendError::InvalidEndpoint {
@@ -192,14 +191,11 @@ impl LocalAiEndpoint {
             });
         }
         if parsed.host_str() != Some("127.0.0.1")
-            || parsed
-                .host_str()
-                .and_then(|h| h.parse::<Ipv4Addr>().ok())
+            || parsed.host_str().and_then(|h| h.parse::<Ipv4Addr>().ok())
                 != Some(Ipv4Addr::LOCALHOST)
         {
             return Err(AiBackendError::InvalidEndpoint {
-                reason: "Stage 2 host verification failed: only 127.0.0.1 is permitted"
-                    .to_string(),
+                reason: "Stage 2 host verification failed: only 127.0.0.1 is permitted".to_string(),
             });
         }
         if parsed.port() != Some(port.get()) {
@@ -233,7 +229,8 @@ impl LocalAiEndpoint {
             .any(|c| c.is_ascii_control() || c.is_whitespace())
         {
             return Err(AiBackendError::InvalidEndpoint {
-                reason: "endpoint URL must not contain whitespace or control characters".to_string(),
+                reason: "endpoint URL must not contain whitespace or control characters"
+                    .to_string(),
             });
         }
 
@@ -949,11 +946,13 @@ impl ChatStream {
                 reasoning.push_str(&delta_r);
             }
             for tc_delta in chunk.delta_tool_calls {
-                let entry = tool_calls.entry(tc_delta.index).or_insert_with(|| ToolCall {
-                    id: String::new(),
-                    name: String::new(),
-                    arguments_json: String::new(),
-                });
+                let entry = tool_calls
+                    .entry(tc_delta.index)
+                    .or_insert_with(|| ToolCall {
+                        id: String::new(),
+                        name: String::new(),
+                        arguments_json: String::new(),
+                    });
                 if let Some(id) = tc_delta.id {
                     entry.id.push_str(&id);
                 }

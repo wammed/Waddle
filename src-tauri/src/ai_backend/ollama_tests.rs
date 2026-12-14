@@ -1,6 +1,6 @@
 use super::*;
-use crate::ai_backend::transport::{LocalHttpResponse, LocalHttpStreamResponse};
 use crate::ai_backend::complete_structured;
+use crate::ai_backend::transport::{LocalHttpResponse, LocalHttpStreamResponse};
 use crate::ai_backend::types::{SecretString, ToolDefinition};
 use futures_util::stream;
 use parking_lot::Mutex;
@@ -197,7 +197,10 @@ async fn test_list_models_and_context_info() {
             "qwen2.context_length": 32768
         }
     })));
-    let ctx = adapter.model_context_info("qwen2.5-coder:7b").await.unwrap();
+    let ctx = adapter
+        .model_context_info("qwen2.5-coder:7b")
+        .await
+        .unwrap();
     assert_eq!(ctx.context_length, Some(32768));
     assert_eq!(ctx.source, ContextInfoSource::BackendApi);
 
@@ -356,7 +359,10 @@ async fn test_tool_calling_roundtrip_and_unsupported_error_mapping() {
 
     // Verify tool_name forwarded on Tool role message
     let sent = transport.recorded();
-    assert_eq!(sent[0].body.as_ref().unwrap()["messages"][2]["tool_name"], "pwd");
+    assert_eq!(
+        sent[0].body.as_ref().unwrap()["messages"][2]["tool_name"],
+        "pwd"
+    );
 
     // Model rejects tools -> UnsupportedFeature(ToolCalling)
     transport.push_json(Ok(LocalHttpResponse {
@@ -411,11 +417,7 @@ async fn test_stream_chat_ndjson_chunking_utf8_and_tool_calls() {
 {"model":"qwen2.5-coder:7b","message":{"role":"assistant","content":""},"done":true,"done_reason":"stop","prompt_eval_count":10,"eval_count":5}
 "#;
 
-    transport.push_stream(stream_ok(vec![
-        Ok(part_a),
-        Ok(part_b),
-        Ok(line2.to_vec()),
-    ]));
+    transport.push_stream(stream_ok(vec![Ok(part_a), Ok(part_b), Ok(line2.to_vec())]));
 
     let req = ChatCompletionRequest::new("qwen2.5-coder:7b", vec![ChatMessage::user("test")]);
     let chat_stream = adapter.stream_chat(req).await.unwrap();
@@ -484,11 +486,9 @@ async fn test_stream_chat_interrupted_and_error_lines() {
     ));
 
     // 3. NDJSON error line: model not found -> ModelNotFound
-    transport.push_stream(stream_ok(vec![Ok(
-        br#"{"error":"model 'ghost' not found"}
+    transport.push_stream(stream_ok(vec![Ok(br#"{"error":"model 'ghost' not found"}
 "#
-        .to_vec(),
-    )]));
+    .to_vec())]));
     let err_model = adapter
         .stream_chat(req.clone())
         .await
@@ -523,9 +523,7 @@ async fn test_stream_chat_interrupted_and_error_lines() {
     // 5. HTTP 500 on stream_chat -> sanitized HttpError without leaking raw body
     transport.push_stream(Ok(LocalHttpStreamResponse {
         status: 500,
-        body_stream: Box::pin(stream::iter(vec![Ok(
-            b"SENSITIVE_STREAM_TRACE".to_vec(),
-        )])),
+        body_stream: Box::pin(stream::iter(vec![Ok(b"SENSITIVE_STREAM_TRACE".to_vec())])),
     }));
     let err_http = adapter.stream_chat(req).await.err().unwrap();
     assert!(matches!(

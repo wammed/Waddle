@@ -119,11 +119,10 @@ impl ReqwestLocalTransport {
     }
 
     fn verify_joined_request_url(endpoint: &LocalAiEndpoint, full_url: &str) -> AiResult<()> {
-        let parsed = reqwest::Url::parse(full_url).map_err(|_| {
-            AiBackendError::SecurityPolicyBlocked {
+        let parsed =
+            reqwest::Url::parse(full_url).map_err(|_| AiBackendError::SecurityPolicyBlocked {
                 reason: "pre-send URL validation failed".to_string(),
-            }
-        })?;
+            })?;
         if parsed.scheme() != endpoint.scheme().as_str()
             || !parsed.username().is_empty()
             || parsed.password().is_some()

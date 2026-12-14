@@ -32,11 +32,8 @@ impl TokenBudget {
     pub fn from_context_info(info: &ModelContextInfo) -> Self {
         match info.context_length.filter(|&len| len > 0) {
             Some(ctx_len) => {
-                let raw_65 =
-                    (u64::from(ctx_len) * u64::from(CONTEXT_INPUT_BUDGET_PERCENT)) / 100;
-                let input_limit = u32::try_from(raw_65)
-                    .unwrap_or(ctx_len)
-                    .min(ctx_len);
+                let raw_65 = (u64::from(ctx_len) * u64::from(CONTEXT_INPUT_BUDGET_PERCENT)) / 100;
+                let input_limit = u32::try_from(raw_65).unwrap_or(ctx_len).min(ctx_len);
                 let reserved = ctx_len.saturating_sub(input_limit);
                 Self {
                     model: info.model.clone(),
@@ -138,10 +135,7 @@ pub fn estimate_tokens(text: &str) -> u32 {
 /// 1. `SafetyPolicy` segments are ALWAYS included and NEVER trimmed/dropped.
 /// 2. Remaining tiers are filled in order: `TaskInstruction` -> `CurrentStepContext` ->
 ///    `RecentHistory` -> `OlderHistory` -> `LowPriorityOutput` (newest `recency_order` first).
-pub fn allocate_token_budget(
-    budget: &TokenBudget,
-    segments: &[BudgetSegment],
-) -> BudgetAllocation {
+pub fn allocate_token_budget(budget: &TokenBudget, segments: &[BudgetSegment]) -> BudgetAllocation {
     let mut safety_policy_tokens = 0u32;
     let mut used_tokens = 0u32;
     let mut included_set: HashSet<usize> = HashSet::new();

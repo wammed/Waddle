@@ -38,8 +38,8 @@ pub use types::{
     ConnectionState, ConnectionStatus, ContextInfoSource, FinishReason, LocalAiEndpoint,
     LocalAiPort, LocalAiScheme, MessageRole, ModelContextInfo, ModelInfo, ResponseFormat,
     SecretString, StreamTermination, TokenUsage, ToolCall, ToolCallDelta, ToolChoice,
-    ToolDefinition, CONTEXT_INPUT_BUDGET_PERCENT, DEFAULT_OLLAMA_PORT,
-    DEFAULT_OPENAI_COMPAT_PORT, UNKNOWN_CONTEXT_INPUT_TOKEN_LIMIT,
+    ToolDefinition, CONTEXT_INPUT_BUDGET_PERCENT, DEFAULT_OLLAMA_PORT, DEFAULT_OPENAI_COMPAT_PORT,
+    UNKNOWN_CONTEXT_INPUT_TOKEN_LIMIT,
 };
 
 use futures_util::future::BoxFuture;
@@ -70,7 +70,10 @@ pub trait AiBackend: Send + Sync {
     fn list_models(&self) -> BoxFuture<'_, AiResult<Vec<ModelInfo>>>;
 
     /// Retrieves context window metadata for the specified model (§6.1 Model Context Information).
-    fn model_context_info<'a>(&'a self, model: &'a str) -> BoxFuture<'a, AiResult<ModelContextInfo>>;
+    fn model_context_info<'a>(
+        &'a self,
+        model: &'a str,
+    ) -> BoxFuture<'a, AiResult<ModelContextInfo>>;
 
     /// Executes a non-streaming chat completion (§6.1 Chat Completion / Tool Calling / Structured Output).
     fn chat_completion(

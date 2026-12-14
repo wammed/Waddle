@@ -121,7 +121,10 @@ impl AiBackend for MockBackend {
         Box::pin(async move {
             validate_request_for_backend(self, &request, true)?;
             let chunks = self.canned_chunks.clone();
-            Ok(ChatStream::new(request.model, Box::pin(stream::iter(chunks))))
+            Ok(ChatStream::new(
+                request.model,
+                Box::pin(stream::iter(chunks)),
+            ))
         })
     }
 }
@@ -266,7 +269,8 @@ async fn test_trait_object_safety_and_unsupported_feature_errors() {
     assert_eq!(ctx.context_length, Some(32768));
 
     // Tool Calling unsupported -> clear UnsupportedFeature error (§6.2)
-    let mut tool_req = ChatCompletionRequest::new("qwen2.5-coder:7b", vec![ChatMessage::user("hi")]);
+    let mut tool_req =
+        ChatCompletionRequest::new("qwen2.5-coder:7b", vec![ChatMessage::user("hi")]);
     tool_req.tools.push(ToolDefinition {
         name: "run_cmd".to_string(),
         description: "run".to_string(),
@@ -386,7 +390,10 @@ async fn test_common_pipeline_executes_sanitization_and_schema_validation() {
         .await
         .unwrap();
     assert_eq!(validated.value.command, "ls -la");
-    assert_eq!(validated.sanitized.thinking_blocks, vec!["Planning safe listing"]);
+    assert_eq!(
+        validated.sanitized.thinking_blocks,
+        vec!["Planning safe listing"]
+    );
 }
 
 // ============================================================================
@@ -395,7 +402,8 @@ async fn test_common_pipeline_executes_sanitization_and_schema_validation() {
 
 #[test]
 fn test_sanitizer_missing_closing_think_tag_fails_closed_without_blind_deletion() {
-    let raw = "prefix text <think>unfinished reasoning\n{\"command\": \"ls\", \"explanation\": \"ok\"}";
+    let raw =
+        "prefix text <think>unfinished reasoning\n{\"command\": \"ls\", \"explanation\": \"ok\"}";
 
     // Diagnostics must preserve remaining content instead of silently deleting it
     let diag = parse_model_output_diagnostics(raw);
@@ -516,7 +524,8 @@ fn test_sanitizer_preserves_tag_and_fence_strings_inside_json_string_literals() 
     assert!(res.sanitized.thinking_blocks.is_empty());
 
     // JSON object containing ``` inside a fenced ```json block must not close the fence early
-    let fenced_with_ticks = "```json\n{\"command\": \"printf '```\\n'\", \"explanation\": \"prints ticks\"}\n```";
+    let fenced_with_ticks =
+        "```json\n{\"command\": \"printf '```\\n'\", \"explanation\": \"prints ticks\"}\n```";
     let fenced_res = extract_structured_output::<TestCommandPayload>(fenced_with_ticks).unwrap();
     assert_eq!(fenced_res.value.command, "printf '```\n'");
 
@@ -644,7 +653,10 @@ fn test_sanitizer_rejects_schema_mismatch_without_executable_fallback() {
 #[test]
 fn test_step_3_4_additional_endpoint_and_apipath_rejection_vectors() {
     let valid_https = LocalAiEndpoint::parse("https://127.0.0.1:8443/v1").unwrap();
-    assert_eq!(valid_https.normalized_base_url(), "https://127.0.0.1:8443/v1");
+    assert_eq!(
+        valid_https.normalized_base_url(),
+        "https://127.0.0.1:8443/v1"
+    );
     assert!(valid_https.verify_url_invariants().is_ok());
 
     let userinfo_url = ["http://", "user", ":", "pass", "@127.0.0.1:11434"].concat();

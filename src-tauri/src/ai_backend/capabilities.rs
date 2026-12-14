@@ -233,7 +233,8 @@ pub async fn execute_chat_with_capabilities(
             if response.message.tool_calls.is_empty()
                 && should_treat_empty_tool_calls_as_noop(&request, tool_expectation)
             {
-                let updated_caps = registry.record_silent_tool_calling_noop(backend, &request.model);
+                let updated_caps =
+                    registry.record_silent_tool_calling_noop(backend, &request.model);
                 let retry_reason = TextFallbackReason::SilentToolCallingNoOp;
                 let fallback_req = build_text_fallback_request(&request, retry_reason);
                 let retry_resp = backend.chat_completion(fallback_req).await?;
@@ -330,7 +331,8 @@ where
     if let Some(reason) = upfront_fallback_reason(&request, &caps) {
         let fallback_req = build_text_fallback_request(&request, reason);
         let response = backend.chat_completion(fallback_req).await?;
-        let validated = extract_structured_output_with::<T, _>(&response.message.content, &validator)?;
+        let validated =
+            extract_structured_output_with::<T, _>(&response.message.content, &validator)?;
         return Ok(PipelineStructuredResult {
             response,
             validated,
@@ -347,12 +349,15 @@ where
             if response.message.tool_calls.is_empty()
                 && should_treat_empty_tool_calls_as_noop(&request, tool_expectation)
             {
-                let updated_caps = registry.record_silent_tool_calling_noop(backend, &request.model);
+                let updated_caps =
+                    registry.record_silent_tool_calling_noop(backend, &request.model);
                 let retry_reason = TextFallbackReason::SilentToolCallingNoOp;
                 let fallback_req = build_text_fallback_request(&request, retry_reason);
                 let retry_resp = backend.chat_completion(fallback_req).await?;
-                let validated =
-                    extract_structured_output_with::<T, _>(&retry_resp.message.content, &validator)?;
+                let validated = extract_structured_output_with::<T, _>(
+                    &retry_resp.message.content,
+                    &validator,
+                )?;
                 return Ok(PipelineStructuredResult {
                     response: retry_resp,
                     validated,
@@ -413,8 +418,8 @@ fn upfront_fallback_reason(
     request: &ChatCompletionRequest,
     caps: &BackendCapabilities,
 ) -> Option<TextFallbackReason> {
-    let need_tools = request.requires_tool_calling()
-        && caps.tool_calling != CapabilitySupport::Supported;
+    let need_tools =
+        request.requires_tool_calling() && caps.tool_calling != CapabilitySupport::Supported;
     let need_structured = request.requires_structured_output()
         && caps.structured_output != CapabilitySupport::Supported;
 

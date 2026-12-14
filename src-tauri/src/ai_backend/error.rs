@@ -86,10 +86,7 @@ pub enum AiBackendError {
     InvalidBackendResponse { reason: String },
     /// Model output structure could not be safely restored or validated (§6.4).
     /// Callers must never execute commands when this error occurs.
-    MalformedModelOutput {
-        reason: String,
-        raw_excerpt: String,
-    },
+    MalformedModelOutput { reason: String, raw_excerpt: String },
     /// Operation was cancelled before completion.
     Cancelled,
 }
@@ -134,12 +131,17 @@ impl fmt::Display for AiBackendError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidEndpoint { reason } => write!(f, "Invalid local AI endpoint: {reason}"),
-            Self::ConnectionFailed { reason } => write!(f, "AI backend connection failed: {reason}"),
+            Self::ConnectionFailed { reason } => {
+                write!(f, "AI backend connection failed: {reason}")
+            }
             Self::SecurityPolicyBlocked { reason } => {
                 write!(f, "AI connection blocked by security policy: {reason}")
             }
             Self::Timeout { phase, timeout_ms } => {
-                write!(f, "AI request timed out during {phase} after {timeout_ms}ms")
+                write!(
+                    f,
+                    "AI request timed out during {phase} after {timeout_ms}ms"
+                )
             }
             Self::AuthenticationFailed { reason } => {
                 write!(f, "AI backend authentication failed: {reason}")

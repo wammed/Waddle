@@ -762,8 +762,7 @@ mod tests {
 
     #[test]
     fn test_d_p0_05_legacy_localhost_config_not_silently_migrated_and_rejected_on_save() {
-        let temp_dir =
-            std::env::temp_dir().join(format!("waddle_dp005_{}", uuid::Uuid::new_v4()));
+        let temp_dir = std::env::temp_dir().join(format!("waddle_dp005_{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&temp_dir).unwrap();
         let manager = ConfigManager {
             config_path: temp_dir.join("config.json"),
