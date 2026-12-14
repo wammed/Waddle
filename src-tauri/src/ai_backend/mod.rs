@@ -1,15 +1,22 @@
 pub mod error;
+pub mod ollama;
 pub mod sanitizer;
+pub mod transport;
 pub mod types;
 
 #[cfg(test)]
 mod tests;
 
 pub use error::{AiBackendError, AiResult, BackendFeature, BackendKind};
+pub use ollama::OllamaAdapter;
 pub use sanitizer::{
     extract_structured_output, extract_structured_output_with, parse_model_output_diagnostics,
     sanitize_model_output, CodeFenceBlock, ModelOutputDiagnostics, SanitizeAnomaly,
     SanitizedOutput, ThinkTagKind, ValidatedModelOutput,
+};
+pub use transport::{
+    ApiPath, HttpMethod, LocalHttpRequest, LocalHttpResponse, LocalHttpStreamResponse,
+    LocalHttpTransport, ReqwestLocalTransport, TransportByteStream,
 };
 pub use types::{
     ApiAuth, AuthSchemeKind, AuthStatus, BackendCapabilities, BackendConfig, CapabilitySupport,
