@@ -1,5 +1,6 @@
 pub mod error;
 pub mod ollama;
+pub mod openai_compat;
 pub mod sanitizer;
 pub mod transport;
 pub mod types;
@@ -9,6 +10,7 @@ mod tests;
 
 pub use error::{AiBackendError, AiResult, BackendFeature, BackendKind};
 pub use ollama::OllamaAdapter;
+pub use openai_compat::OpenAiCompatAdapter;
 pub use sanitizer::{
     extract_structured_output, extract_structured_output_with, parse_model_output_diagnostics,
     sanitize_model_output, CodeFenceBlock, ModelOutputDiagnostics, SanitizeAnomaly,

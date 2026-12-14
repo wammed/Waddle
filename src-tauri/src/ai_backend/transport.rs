@@ -116,7 +116,7 @@ impl ReqwestLocalTransport {
             })
     }
 
-    fn build_request(
+    pub(crate) fn build_request(
         client: &reqwest::Client,
         req: &LocalHttpRequest,
     ) -> AiResult<reqwest::RequestBuilder> {
