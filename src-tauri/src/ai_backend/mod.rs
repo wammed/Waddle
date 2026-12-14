@@ -1,3 +1,5 @@
+pub mod budget;
+pub mod capabilities;
 pub mod error;
 pub mod ollama;
 pub mod openai_compat;
@@ -8,6 +10,16 @@ pub mod types;
 #[cfg(test)]
 mod tests;
 
+pub use budget::{
+    allocate_token_budget, estimate_tokens, BudgetAllocation, BudgetSegment, BudgetSource,
+    ContextSegmentPriority, TokenBudget,
+};
+pub use capabilities::{
+    build_text_fallback_request, execute_chat_with_capabilities,
+    execute_structured_with_capabilities, execute_structured_with_capabilities_and_validator,
+    CapabilityKey, CapabilityRegistry, PipelineChatResult, PipelineExecutionMode,
+    PipelineStructuredResult, TextFallbackReason, ToolExpectation,
+};
 pub use error::{AiBackendError, AiResult, BackendFeature, BackendKind};
 pub use ollama::OllamaAdapter;
 pub use openai_compat::OpenAiCompatAdapter;
