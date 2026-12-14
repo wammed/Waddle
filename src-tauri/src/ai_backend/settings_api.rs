@@ -413,6 +413,15 @@ mod tests {
         assert_eq!(ui_http.code, "http_error");
         assert!(ui_http.retryable);
         assert!(!ui_http.message.contains("Ollama internal server error"));
+
+        let timeout_err = AiBackendError::Timeout {
+            phase: "request_send".to_string(),
+            timeout_ms: 5000,
+        };
+        let ui_timeout = to_user_error(&timeout_err);
+        assert_eq!(ui_timeout.code, "timeout");
+        assert!(ui_timeout.retryable);
+        assert!(ui_timeout.message.contains("5000ms"));
     }
 
     #[tokio::test]

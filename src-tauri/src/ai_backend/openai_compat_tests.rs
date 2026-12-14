@@ -538,6 +538,170 @@ async fn test_sse_stream_missing_done_and_invalid_lines() {
 }
 
 #[tokio::test]
+async fn test_sse_stream_error_events_and_error_json_lines() {
+    let transport = Arc::new(MockTransport::new());
+    let adapter = OpenAiCompatAdapter::with_transport(
+        LocalAiEndpoint::default_openai_compat(),
+        ApiAuth::None,
+        transport.clone(),
+    );
+    let req = ChatCompletionRequest::new("qwen2.5-coder", vec![ChatMessage::user("stream")]);
+
+    // 1. SSE `event: error` with OpenAI JSON error payload -> AuthenticationFailed
+    transport.push_stream(sse_ok(vec![Ok(
+        b"event: error\ndata: {\"error\":{\"message\":\"Invalid key\",\"type\":\"authentication_error\"}}\n\n"
+            .to_vec(),
+    )]));
+    let err_event_auth = adapter
+        .stream_chat(req.clone())
+        .await
+        .unwrap()
+        .collect_response()
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err_event_auth,
+        AiBackendError::AuthenticationFailed { .. }
+    ));
+
+    // 2. Standard SSE `data:` containing JSON `{"error": ...}` -> ModelNotFound
+    transport.push_stream(sse_ok(vec![Ok(
+        b"data: {\"error\":{\"message\":\"Missing model\",\"code\":\"model_not_found\"}}\n\n"
+            .to_vec(),
+    )]));
+    let err_json_model = adapter
+        .stream_chat(req.clone())
+        .await
+        .unwrap()
+        .collect_response()
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err_json_model,
+        AiBackendError::ModelNotFound { .. }
+    ));
+
+    // 3. SSE `event: error` with non-JSON payload -> StreamProtocolError
+    transport.push_stream(sse_ok(vec![Ok(
+        b"event: error\ndata: unexpected upstream termination\n\n".to_vec(),
+    )]));
+    let err_event_proto = adapter
+        .stream_chat(req)
+        .await
+        .unwrap()
+        .collect_response()
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err_event_proto,
+        AiBackendError::StreamProtocolError { .. }
+    ));
+}
+
+#[tokio::test]
+async fn test_timeout_and_403_error_mapping() {
+    use tokio::io::AsyncReadExt;
+
+    let transport = Arc::new(MockTransport::new());
+    let adapter = OpenAiCompatAdapter::with_transport(
+        LocalAiEndpoint::default_openai_compat(),
+        ApiAuth::Bearer(SecretString::new("bad-token")),
+        transport.clone(),
+    );
+
+    // 1. Transport Timeout -> check_connection maps to Disconnected; chat_completion returns Timeout
+    transport.push_json(Err(AiBackendError::Timeout {
+        phase: "request_send".to_string(),
+        timeout_ms: 2000,
+    }));
+    let conn_timeout = adapter.check_connection().await.unwrap();
+    assert_eq!(conn_timeout.state, ConnectionState::Disconnected);
+
+    transport.push_json(Err(AiBackendError::Timeout {
+        phase: "request_send".to_string(),
+        timeout_ms: 2000,
+    }));
+    let req = ChatCompletionRequest::new("local-model", vec![ChatMessage::user("hi")]);
+    let chat_timeout = adapter.chat_completion(req.clone()).await.unwrap_err();
+    assert!(matches!(
+        chat_timeout,
+        AiBackendError::Timeout {
+            timeout_ms: 2000,
+            ..
+        }
+    ));
+
+    // 2. HTTP 408 / 504 -> Timeout
+    for status in [408u16, 504u16] {
+        transport.push_json(Ok(LocalHttpResponse {
+            status,
+            body: b"GATEWAY_TIMEOUT_STACK".to_vec(),
+        }));
+        let err = adapter.chat_completion(req.clone()).await.unwrap_err();
+        assert!(matches!(err, AiBackendError::Timeout { .. }));
+    }
+
+    // 3. HTTP 403 -> Unauthorized in check_connection, AuthenticationFailed in list_models/stream_chat without raw leak
+    transport.push_json(Ok(LocalHttpResponse {
+        status: 403,
+        body: b"SECRET_FORBIDDEN_DUMP".to_vec(),
+    }));
+    let conn_403 = adapter.check_connection().await.unwrap();
+    assert_eq!(conn_403.state, ConnectionState::Unauthorized);
+    assert!(!conn_403
+        .error
+        .as_deref()
+        .unwrap_or("")
+        .contains("SECRET_FORBIDDEN_DUMP"));
+
+    transport.push_json(Ok(LocalHttpResponse {
+        status: 403,
+        body: b"SECRET_FORBIDDEN_MODELS".to_vec(),
+    }));
+    let list_403 = adapter.list_models().await.unwrap_err();
+    assert!(matches!(
+        list_403,
+        AiBackendError::AuthenticationFailed { .. }
+    ));
+    assert!(!list_403.to_string().contains("SECRET_FORBIDDEN_MODELS"));
+
+    transport.push_stream(Ok(LocalHttpStreamResponse {
+        status: 403,
+        body_stream: Box::pin(stream::iter(vec![Ok(b"SECRET_FORBIDDEN_STREAM".to_vec())])),
+    }));
+    let stream_403 = adapter.stream_chat(req.clone()).await.err().unwrap();
+    assert!(matches!(
+        stream_403,
+        AiBackendError::AuthenticationFailed { .. }
+    ));
+
+    // 4. Real ReqwestLocalTransport timeout against a slow local 127.0.0.1 TCP listener
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = [0u8; 512];
+            let _ = sock.read(&mut buf).await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    });
+
+    let slow_ep = LocalAiEndpoint::parse(&format!("http://127.0.0.1:{port}/v1")).unwrap();
+    let real_adapter = OpenAiCompatAdapter::new(slow_ep, ApiAuth::None);
+    let mut fast_timeout_req = req;
+    fast_timeout_req.timeout_ms = Some(40);
+    let real_timeout = real_adapter
+        .chat_completion(fast_timeout_req)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        real_timeout,
+        AiBackendError::Timeout { timeout_ms: 40, .. }
+    ));
+    server.abort();
+}
+
+#[tokio::test]
 #[ignore = "requires local llama-server running at 127.0.0.1:9931"]
 async fn test_live_llama_server_smoke() {
     let ep = LocalAiEndpoint::parse("http://127.0.0.1:9931").unwrap();

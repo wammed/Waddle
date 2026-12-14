@@ -533,6 +533,83 @@ async fn test_stream_chat_interrupted_and_error_lines() {
 }
 
 #[tokio::test]
+async fn test_timeout_and_403_error_mapping() {
+    let transport = Arc::new(MockTransport::new());
+    let adapter = OllamaAdapter::with_transport(
+        LocalAiEndpoint::default_ollama(),
+        ApiAuth::Bearer(SecretString::new("bad-token")),
+        transport.clone(),
+    );
+
+    // 1. Transport Timeout -> check_connection maps to Disconnected; chat_completion returns Timeout
+    transport.push_json(Err(AiBackendError::Timeout {
+        phase: "request_send".to_string(),
+        timeout_ms: 1500,
+    }));
+    let conn_timeout = adapter.check_connection().await.unwrap();
+    assert_eq!(conn_timeout.state, ConnectionState::Disconnected);
+
+    transport.push_json(Err(AiBackendError::Timeout {
+        phase: "request_send".to_string(),
+        timeout_ms: 1500,
+    }));
+    let req = ChatCompletionRequest::new("llama3.2", vec![ChatMessage::user("hi")]);
+    let chat_timeout = adapter.chat_completion(req.clone()).await.unwrap_err();
+    assert!(matches!(
+        chat_timeout,
+        AiBackendError::Timeout {
+            timeout_ms: 1500,
+            ..
+        }
+    ));
+
+    // 2. HTTP 408 / 504 -> Timeout without raw body leak
+    for status in [408u16, 504u16] {
+        transport.push_json(Ok(LocalHttpResponse {
+            status,
+            body: b"INTERNAL_GATEWAY_TRACE".to_vec(),
+        }));
+        let err = adapter.chat_completion(req.clone()).await.unwrap_err();
+        assert!(matches!(err, AiBackendError::Timeout { .. }));
+    }
+
+    // 3. HTTP 403 -> Unauthorized in check_connection, AuthenticationFailed in chat_completion & stream_chat
+    transport.push_json(Ok(LocalHttpResponse {
+        status: 403,
+        body: b"SECRET_403_POLICY_BODY".to_vec(),
+    }));
+    let conn_403 = adapter.check_connection().await.unwrap();
+    assert_eq!(conn_403.state, ConnectionState::Unauthorized);
+    assert!(!conn_403
+        .error
+        .as_deref()
+        .unwrap_or("")
+        .contains("SECRET_403_POLICY_BODY"));
+
+    transport.push_json(Ok(LocalHttpResponse {
+        status: 403,
+        body: b"SECRET_403_CHAT_BODY".to_vec(),
+    }));
+    let err_403 = adapter.chat_completion(req.clone()).await.unwrap_err();
+    assert!(matches!(
+        err_403,
+        AiBackendError::AuthenticationFailed { .. }
+    ));
+    assert!(!err_403.to_string().contains("SECRET_403_CHAT_BODY"));
+
+    transport.push_stream(Ok(LocalHttpStreamResponse {
+        status: 403,
+        body_stream: Box::pin(stream::iter(vec![Ok(b"SECRET_403_STREAM_BODY".to_vec())])),
+    }));
+    let stream_403 = adapter.stream_chat(req).await.err().unwrap();
+    assert!(matches!(
+        stream_403,
+        AiBackendError::AuthenticationFailed { .. }
+    ));
+    assert!(!stream_403.to_string().contains("SECRET_403_STREAM_BODY"));
+}
+
+#[tokio::test]
 #[ignore = "requires local Ollama server running at 127.0.0.1:11434"]
 async fn test_live_ollama_smoke() {
     let adapter = OllamaAdapter::new(LocalAiEndpoint::default_ollama(), ApiAuth::None);
