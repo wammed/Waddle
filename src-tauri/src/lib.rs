@@ -42,6 +42,7 @@ pub struct AppState {
     pub pty_manager: PtyManager,
     pub config_manager: ConfigManager,
     pub ai_client: AiClient,
+    pub ai_credential_store: ai_backend::AiCredentialStore,
     pub shell_integration_manager: ShellIntegrationManager,
     pub history_store: HistoryStore,
 }
@@ -208,7 +209,7 @@ async fn update_session_cwd(
     state.pty_manager.update_cwd(&session_id, &cwd).await
 }
 
-// --- AI Commands (Ollama) ---
+// --- AI Commands (Legacy Ollama Path; Phase 4 Migration Target) ---
 
 #[tauri::command]
 async fn check_ollama_status(
@@ -217,6 +218,66 @@ async fn check_ollama_status(
 ) -> Result<OllamaStatus, String> {
     let ep = endpoint.unwrap_or_else(|| "http://localhost:11434".to_string());
     Ok(state.ai_client.check_ollama_status(&ep).await)
+}
+
+// --- AI Backend Commands (Phase 3 Step 3.6) ---
+
+#[tauri::command]
+async fn ai_backend_check_connection(
+    state: State<'_, AppState>,
+    backend: ai_backend::BackendKind,
+    endpoint: String,
+) -> Result<ai_backend::AiBackendStatusPayload, String> {
+    Ok(ai_backend::check_backend_connection_for_settings(
+        backend,
+        &endpoint,
+        &state.ai_credential_store,
+    )
+    .await)
+}
+
+#[tauri::command]
+fn ai_backend_get_auth_status(
+    state: State<'_, AppState>,
+    backend: ai_backend::BackendKind,
+) -> ai_backend::AuthStatus {
+    state.ai_credential_store.auth_status(backend)
+}
+
+#[tauri::command]
+fn ai_backend_set_auth(
+    state: State<'_, AppState>,
+    backend: ai_backend::BackendKind,
+    token: String,
+) -> Result<ai_backend::AuthStatus, String> {
+    state
+        .ai_credential_store
+        .set_bearer_token(backend, ai_backend::SecretString::new(token))
+}
+
+#[tauri::command]
+fn ai_backend_clear_auth(
+    state: State<'_, AppState>,
+    backend: ai_backend::BackendKind,
+) -> Result<ai_backend::AuthStatus, String> {
+    state.ai_credential_store.clear_auth(backend)
+}
+
+#[tauri::command]
+fn ai_backend_migrate_localhost_endpoint(
+    backend: ai_backend::BackendKind,
+    endpoint: String,
+) -> Result<String, ai_backend::AiBackendErrorInfo> {
+    ai_backend::migrate_legacy_localhost_endpoint(&endpoint, backend)
+}
+
+#[tauri::command]
+fn ai_backend_validate_endpoint(
+    endpoint: String,
+) -> Result<String, ai_backend::AiBackendErrorInfo> {
+    ai_backend::LocalAiEndpoint::parse(&endpoint)
+        .map(|ep| ep.normalized_base_url())
+        .map_err(|err| ai_backend::to_user_error(&err))
 }
 
 #[tauri::command]
@@ -423,6 +484,7 @@ pub fn run() {
     let pty_manager = PtyManager::new();
     let config_manager = ConfigManager::new();
     let ai_client = AiClient::new();
+    let ai_credential_store = ai_backend::AiCredentialStore::new();
     let shell_integration_manager = ShellIntegrationManager::new();
     let history_store = HistoryStore::open_default();
     let startup_cfg = config_manager.load();
@@ -436,6 +498,7 @@ pub fn run() {
         pty_manager,
         config_manager,
         ai_client,
+        ai_credential_store,
         shell_integration_manager,
         history_store,
     };
@@ -481,6 +544,12 @@ pub fn run() {
             rename_file,
             reveal_in_file_manager,
             check_ollama_status,
+            ai_backend_check_connection,
+            ai_backend_get_auth_status,
+            ai_backend_set_auth,
+            ai_backend_clear_auth,
+            ai_backend_migrate_localhost_endpoint,
+            ai_backend_validate_endpoint,
             evaluate_command_policy,
             generate_command,
             explain_error,

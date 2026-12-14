@@ -8,9 +8,13 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct AiConfig {
-    pub provider: String, // "ollama"
+    pub provider: String, // "ollama" | "openai_compatible"
     pub ollama_endpoint: String,
     pub ollama_model: String,
+    #[serde(default = "default_openai_compat_endpoint")]
+    pub openai_compat_endpoint: String,
+    #[serde(default)]
+    pub openai_compat_model: String,
     pub temperature: f32,
     pub custom_system_prompt: Option<String>,
     #[serde(default = "default_true")]
@@ -21,11 +25,30 @@ fn default_true() -> bool {
     true
 }
 
+fn default_openai_compat_endpoint() -> String {
+    "http://127.0.0.1:1234/v1".to_string()
+}
+
 impl AiConfig {
     /// Validates `ollama_endpoint` against D-C1 (`127.0.0.1` only) and D-P0-04 (`1024..=65535`).
     /// Never silently rewrites legacy `localhost` values (D-P0-05).
     pub fn validate_endpoint(&self) -> Result<crate::ai_backend::LocalAiEndpoint, String> {
         crate::ai_backend::LocalAiEndpoint::parse(&self.ollama_endpoint).map_err(|e| e.to_string())
+    }
+
+    /// Validates all AI backend settings (`provider`, `ollama_endpoint`, `openai_compat_endpoint`).
+    pub fn validate_all(&self) -> Result<(), String> {
+        if self.provider != "ollama" && self.provider != "openai_compatible" {
+            return Err(format!(
+                "Unsupported AI provider '{}': expected 'ollama' or 'openai_compatible'",
+                self.provider
+            ));
+        }
+        crate::ai_backend::LocalAiEndpoint::parse(&self.ollama_endpoint)
+            .map_err(|e| format!("Ollama endpoint invalid: {e}"))?;
+        crate::ai_backend::LocalAiEndpoint::parse(&self.openai_compat_endpoint)
+            .map_err(|e| format!("OpenAI-compatible endpoint invalid: {e}"))?;
+        Ok(())
     }
 }
 
@@ -35,6 +58,8 @@ impl Default for AiConfig {
             provider: "ollama".to_string(),
             ollama_endpoint: "http://127.0.0.1:11434".to_string(),
             ollama_model: "llama3.2".to_string(),
+            openai_compat_endpoint: default_openai_compat_endpoint(),
+            openai_compat_model: String::new(),
             temperature: 0.2,
             custom_system_prompt: None,
             enable_project_rules: true,
@@ -461,7 +486,7 @@ impl ConfigManager {
 
     pub fn save(&self, config: &AppConfig) -> Result<(), String> {
         let mut cfg = config.clone();
-        cfg.ai.validate_endpoint()?;
+        cfg.ai.validate_all()?;
         cfg.history = cfg.history.normalized();
         if let Some(ref bg) = cfg.terminal.background_image {
             validate_wallpaper_file_path(bg)?;
@@ -801,8 +826,84 @@ mod tests {
         // 4. Default config uses 127.0.0.1 and passes validation & save
         let default_cfg = AppConfig::default();
         assert_eq!(default_cfg.ai.ollama_endpoint, "http://127.0.0.1:11434");
-        assert!(default_cfg.ai.validate_endpoint().is_ok());
+        assert_eq!(
+            default_cfg.ai.openai_compat_endpoint,
+            "http://127.0.0.1:1234/v1"
+        );
+        assert!(default_cfg.ai.validate_all().is_ok());
         assert!(manager.save(&default_cfg).is_ok());
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_step_3_6_ai_config_validates_openai_compat_and_provider() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("waddle_step36_cfg_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&temp_dir).unwrap();
+        let manager = ConfigManager {
+            config_path: temp_dir.join("config.json"),
+            config_dir: temp_dir.clone(),
+        };
+
+        // Unknown provider is rejected on save
+        let mut invalid_provider = AppConfig::default();
+        invalid_provider.ai.provider = "cloud_openai".to_string();
+        assert!(invalid_provider.ai.validate_all().is_err());
+        assert!(manager.save(&invalid_provider).is_err());
+
+        // Invalid openai_compat_endpoint (localhost / remote / missing port) is rejected on save
+        let mut invalid_compat = AppConfig::default();
+        invalid_compat.ai.openai_compat_endpoint = "http://localhost:1234/v1".to_string();
+        assert!(invalid_compat.ai.validate_all().is_err());
+        assert!(manager.save(&invalid_compat).is_err());
+
+        let mut remote_compat = AppConfig::default();
+        remote_compat.ai.openai_compat_endpoint = "https://api.example.com:443/v1".to_string();
+        assert!(remote_compat.ai.validate_all().is_err());
+
+        // Valid openai_compatible config with custom safe base path is persisted
+        let mut valid_compat = AppConfig::default();
+        valid_compat.ai.provider = "openai_compatible".to_string();
+        valid_compat.ai.openai_compat_endpoint = "http://127.0.0.1:9931/v1".to_string();
+        valid_compat.ai.openai_compat_model = "gemma-3-270m-it".to_string();
+        assert!(valid_compat.ai.validate_all().is_ok());
+        assert!(manager.save(&valid_compat).is_ok());
+
+        let reloaded = manager.load();
+        assert_eq!(reloaded.ai.provider, "openai_compatible");
+        assert_eq!(
+            reloaded.ai.openai_compat_endpoint,
+            "http://127.0.0.1:9931/v1"
+        );
+        assert_eq!(reloaded.ai.openai_compat_model, "gemma-3-270m-it");
+
+        // Legacy config.json without openai_compat_* fields deserializes cleanly with defaults
+        let partial_json = r#"{
+            "ai": {
+                "provider": "ollama",
+                "ollama_endpoint": "http://127.0.0.1:11434",
+                "ollama_model": "llama3.2",
+                "temperature": 0.2
+            },
+            "terminal": {
+                "font_family": "monospace",
+                "font_size": 14,
+                "theme": "waddle_dark",
+                "cursor_style": "block",
+                "cursor_blink": true,
+                "opacity": 0.95,
+                "scrollback": 10000
+            }
+        }"#;
+        fs::write(&manager.config_path, partial_json).unwrap();
+        let loaded_partial = manager.load();
+        assert_eq!(
+            loaded_partial.ai.openai_compat_endpoint,
+            "http://127.0.0.1:1234/v1"
+        );
+        assert_eq!(loaded_partial.ai.openai_compat_model, "");
+        assert!(loaded_partial.ai.validate_all().is_ok());
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

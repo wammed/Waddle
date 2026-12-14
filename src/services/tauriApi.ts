@@ -1,6 +1,10 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, UnlistenFn } from '@tauri-apps/api/event';
 import {
+  AiAuthStatus,
+  AiBackendErrorInfo,
+  AiBackendKind,
+  AiBackendStatusPayload,
   AppConfig,
   ChatMessage,
   CommandSuggestion,
@@ -541,8 +545,10 @@ export const TauriApi = {
       return {
         ai: {
           provider: 'ollama',
-          ollama_endpoint: 'http://localhost:11434',
+          ollama_endpoint: 'http://127.0.0.1:11434',
           ollama_model: 'llama3.2',
+          openai_compat_endpoint: 'http://127.0.0.1:1234/v1',
+          openai_compat_model: '',
           temperature: 0.2,
         },
         terminal: {
@@ -562,6 +568,90 @@ export const TauriApi = {
   async saveConfig(config: AppConfig): Promise<void> {
     if (!isTauri()) return;
     return await invoke('save_config', { config });
+  },
+
+  // AI Backend Settings & Connection Management (Phase 3 Step 3.6)
+  async aiBackendCheckConnection(
+    backend: AiBackendKind,
+    endpoint: string
+  ): Promise<AiBackendStatusPayload> {
+    if (!isTauri()) {
+      return {
+        backend,
+        endpoint,
+        state: 'disconnected',
+        latency_ms: null,
+        server_version: null,
+        models: [],
+        auth_status: { status: 'not_required' },
+        error: {
+          code: 'connection_failed',
+          message: 'Local AI check unavailable outside Tauri runtime',
+          retryable: true,
+        },
+        legacy_localhost_detected: /^https?:\/\/localhost(?::|\/|$)/i.test(endpoint.trim()),
+      };
+    }
+    return await invoke<AiBackendStatusPayload>('ai_backend_check_connection', {
+      backend,
+      endpoint,
+    });
+  },
+
+  async aiBackendGetAuthStatus(backend: AiBackendKind): Promise<AiAuthStatus> {
+    if (!isTauri()) {
+      return { status: 'not_required' };
+    }
+    return await invoke<AiAuthStatus>('ai_backend_get_auth_status', { backend });
+  },
+
+  async aiBackendSetAuth(backend: AiBackendKind, token: string): Promise<AiAuthStatus> {
+    if (!isTauri()) {
+      return { status: 'configured', scheme: 'bearer' };
+    }
+    return await invoke<AiAuthStatus>('ai_backend_set_auth', { backend, token });
+  },
+
+  async aiBackendClearAuth(backend: AiBackendKind): Promise<AiAuthStatus> {
+    if (!isTauri()) {
+      return { status: 'not_required' };
+    }
+    return await invoke<AiAuthStatus>('ai_backend_clear_auth', { backend });
+  },
+
+  async aiBackendMigrateLocalhostEndpoint(
+    backend: AiBackendKind,
+    endpoint: string
+  ): Promise<string> {
+    if (!isTauri()) {
+      const defaultPort = backend === 'ollama' ? 11434 : 1234;
+      const m = endpoint.trim().match(/^(https?:\/\/)localhost(?::(\d+))?(\/.*)?$/i);
+      if (!m) {
+        throw new Error('Only legacy localhost endpoints can be migrated');
+      }
+      return `${m[1].toLowerCase()}127.0.0.1:${m[2] || defaultPort}${m[3] || ''}`.replace(/\/+$/, '');
+    }
+    try {
+      return await invoke<string>('ai_backend_migrate_localhost_endpoint', {
+        backend,
+        endpoint,
+      });
+    } catch (err: unknown) {
+      const info = err as Partial<AiBackendErrorInfo>;
+      throw new Error(info?.message || String(err));
+    }
+  },
+
+  async aiBackendValidateEndpoint(endpoint: string): Promise<string> {
+    if (!isTauri()) {
+      return endpoint.trim();
+    }
+    try {
+      return await invoke<string>('ai_backend_validate_endpoint', { endpoint });
+    } catch (err: unknown) {
+      const info = err as Partial<AiBackendErrorInfo>;
+      throw new Error(info?.message || String(err));
+    }
   },
 
   async saveWallpaperFile(

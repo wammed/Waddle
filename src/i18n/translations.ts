@@ -333,13 +333,35 @@ export interface Translations {
       ja: string;
     };
     aiSectionTitle: string;
+    aiBackendLabel: string;
+    aiBackendOllamaOption: string;
+    aiBackendOpenAiCompatOption: string;
+    aiStatusConnected: (backendLabel: string, version: string | null, count: number, latencyMs?: number | null) => string;
+    aiStatusUnauthorized: string;
+    aiStatusPolicyBlocked: string;
+    aiStatusDisconnected: string;
+    aiStatusError: string;
+    aiCheckConnectionBtn: string;
+    aiNoModelsWarning: string;
+    aiLegacyLocalhostTitle: string;
+    aiLegacyLocalhostDesc: string;
+    aiMigrateLocalhostBtn: string;
+    aiAuthTitle: string;
+    aiAuthConfiguredBadge: string;
+    aiAuthNotRequiredBadge: string;
+    aiAuthPlaceholder: string;
+    aiAuthSaveBtn: string;
+    aiAuthClearBtn: string;
+    aiAuthHint: string;
     ollamaConnected: (version: string, count: number) => string;
     ollamaDisconnected: string;
     ollamaRefetch: string;
     ollamaHint: string;
     ollamaEndpointLabel: string;
+    openAiCompatEndpointLabel: string;
     ollamaRemoteWarning: string;
     ollamaModelLabel: string;
+    openAiCompatModelLabel: string;
     temperatureLabel: (temp: number) => string;
     terminalSectionTitle: string;
     themeLabel: string;
@@ -781,14 +803,37 @@ export const translations: Record<Language, Translations> = {
         enGB: 'English (UK / GB)',
         ja: '日本語 (Japanese)',
       },
-      aiSectionTitle: 'Local AI Engine (Ollama)',
+      aiSectionTitle: 'Local AI Backend',
+      aiBackendLabel: 'AI Backend Provider',
+      aiBackendOllamaOption: 'Ollama (http://127.0.0.1:11434)',
+      aiBackendOpenAiCompatOption: 'OpenAI-Compatible API (llama.cpp / LM Studio)',
+      aiStatusConnected: (label, ver, count, latencyMs) =>
+        `${label} Connected${ver ? ` (v${ver})` : ''} - ${count} models${typeof latencyMs === 'number' ? ` · ${latencyMs}ms` : ''}`,
+      aiStatusUnauthorized: 'Authentication Failed (401/403)',
+      aiStatusPolicyBlocked: 'Blocked by Local-Only Policy (127.0.0.1 only)',
+      aiStatusDisconnected: 'Local AI Backend Disconnected',
+      aiStatusError: 'Connection Error',
+      aiCheckConnectionBtn: 'Check Connection & Models',
+      aiNoModelsWarning: 'No models returned by the backend. Load or pull a model before selecting.',
+      aiLegacyLocalhostTitle: 'Legacy "localhost" endpoint detected',
+      aiLegacyLocalhostDesc: 'Only literal 127.0.0.1 with an explicit port (1024-65535) is permitted. Automatic silent rewriting is disabled.',
+      aiMigrateLocalhostBtn: 'Switch to 127.0.0.1',
+      aiAuthTitle: 'API Authentication (Bearer Token)',
+      aiAuthConfiguredBadge: 'Token Configured (0600 Protected)',
+      aiAuthNotRequiredBadge: 'Not Configured',
+      aiAuthPlaceholder: 'Enter new Bearer token (never shown again once saved)',
+      aiAuthSaveBtn: 'Save Token',
+      aiAuthClearBtn: 'Clear Token',
+      aiAuthHint: 'Stored separately in ~/.config/waddle/ai_credentials.json (0600) and never returned to the UI or logs.',
       ollamaConnected: (ver, count) => `Ollama Connected (v${ver || '0.x'}) - ${count} models available`,
       ollamaDisconnected: 'Ollama is not running or connected',
       ollamaRefetch: 'Refetch Models',
       ollamaHint: '💡 How to start Ollama: In another terminal, run `ollama serve`, then run `ollama pull llama3.2` or `ollama pull deepseek-r1`.',
-      ollamaEndpointLabel: 'Ollama Endpoint URL',
-      ollamaRemoteWarning: '⚠️ Security Warning: A remote Ollama endpoint is configured. Terminal logs, command history, and edited code will be transmitted over the network to this external host. Ensure this network is trusted and HTTPS is used.',
-      ollamaModelLabel: 'Local Model to Use',
+      ollamaEndpointLabel: 'Ollama Endpoint URL (127.0.0.1:<port>)',
+      openAiCompatEndpointLabel: 'OpenAI-Compatible Endpoint URL (127.0.0.1:<port>[/v1])',
+      ollamaRemoteWarning: '⚠️ Local-Only Enforcement: Only IPv4 127.0.0.1 with explicit non-privileged port 1024-65535 is permitted.',
+      ollamaModelLabel: 'Ollama Model',
+      openAiCompatModelLabel: 'OpenAI-Compatible Model ID',
       temperatureLabel: (temp) => `Generation Temperature (${temp})`,
       terminalSectionTitle: 'Terminal Appearance',
       themeLabel: 'Color Theme',
@@ -1236,14 +1281,37 @@ export const translations: Record<Language, Translations> = {
         enGB: 'English (UK / GB)',
         ja: '日本語 (Japanese)',
       },
-      aiSectionTitle: 'Local AI Engine (Ollama)',
+      aiSectionTitle: 'Local AI Backend',
+      aiBackendLabel: 'AI Backend Provider',
+      aiBackendOllamaOption: 'Ollama (http://127.0.0.1:11434)',
+      aiBackendOpenAiCompatOption: 'OpenAI-Compatible API (llama.cpp / LM Studio)',
+      aiStatusConnected: (label, ver, count, latencyMs) =>
+        `${label} Connected${ver ? ` (v${ver})` : ''} - ${count} models${typeof latencyMs === 'number' ? ` · ${latencyMs}ms` : ''}`,
+      aiStatusUnauthorized: 'Authentication Failed (401/403)',
+      aiStatusPolicyBlocked: 'Blocked by Local-Only Policy (127.0.0.1 only)',
+      aiStatusDisconnected: 'Local AI Backend Disconnected',
+      aiStatusError: 'Connection Error',
+      aiCheckConnectionBtn: 'Check Connection & Models',
+      aiNoModelsWarning: 'No models returned by the backend. Load or pull a model before selecting.',
+      aiLegacyLocalhostTitle: 'Legacy "localhost" endpoint detected',
+      aiLegacyLocalhostDesc: 'Only literal 127.0.0.1 with an explicit port (1024-65535) is permitted. Automatic silent rewriting is disabled.',
+      aiMigrateLocalhostBtn: 'Switch to 127.0.0.1',
+      aiAuthTitle: 'API Authentication (Bearer Token)',
+      aiAuthConfiguredBadge: 'Token Configured (0600 Protected)',
+      aiAuthNotRequiredBadge: 'Not Configured',
+      aiAuthPlaceholder: 'Enter new Bearer token (never shown again once saved)',
+      aiAuthSaveBtn: 'Save Token',
+      aiAuthClearBtn: 'Clear Token',
+      aiAuthHint: 'Stored separately in ~/.config/waddle/ai_credentials.json (0600) and never returned to the UI or logs.',
       ollamaConnected: (ver, count) => `Ollama Connected (v${ver || '0.x'}) - ${count} models available`,
       ollamaDisconnected: 'Ollama is not running or connected',
       ollamaRefetch: 'Refetch Models',
       ollamaHint: '💡 How to start Ollama: In another terminal, run `ollama serve`, then run `ollama pull llama3.2` or `ollama pull deepseek-r1`.',
-      ollamaEndpointLabel: 'Ollama Endpoint URL',
-      ollamaRemoteWarning: '⚠️ Security Warning: A remote Ollama endpoint is configured. Terminal logs, command history, and edited code will be transmitted over the network to this external host. Ensure this network is trusted and HTTPS is used.',
-      ollamaModelLabel: 'Local Model to Use',
+      ollamaEndpointLabel: 'Ollama Endpoint URL (127.0.0.1:<port>)',
+      openAiCompatEndpointLabel: 'OpenAI-Compatible Endpoint URL (127.0.0.1:<port>[/v1])',
+      ollamaRemoteWarning: '⚠️ Local-Only Enforcement: Only IPv4 127.0.0.1 with explicit non-privileged port 1024-65535 is permitted.',
+      ollamaModelLabel: 'Ollama Model',
+      openAiCompatModelLabel: 'OpenAI-Compatible Model ID',
       temperatureLabel: (temp) => `Generation Temperature (${temp})`,
       terminalSectionTitle: 'Terminal Appearance',
       themeLabel: 'Colour Theme',
@@ -1691,14 +1759,37 @@ export const translations: Record<Language, Translations> = {
         enGB: 'English (UK / GB)',
         ja: '日本語 (Japanese)',
       },
-      aiSectionTitle: 'ローカル AI エンジン (Ollama)',
+      aiSectionTitle: 'ローカル AI バックエンド',
+      aiBackendLabel: 'AI バックエンド種別',
+      aiBackendOllamaOption: 'Ollama (http://127.0.0.1:11434)',
+      aiBackendOpenAiCompatOption: 'OpenAI 互換 API (llama.cpp / LM Studio)',
+      aiStatusConnected: (label, ver, count, latencyMs) =>
+        `${label} 接続完了${ver ? ` (v${ver})` : ''} - ${count} モデル${typeof latencyMs === 'number' ? ` · ${latencyMs}ms` : ''}`,
+      aiStatusUnauthorized: '認証エラー (401/403)',
+      aiStatusPolicyBlocked: 'ローカル限定ポリシーにより遮断 (127.0.0.1 のみ許可)',
+      aiStatusDisconnected: 'ローカル AI バックエンド未接続',
+      aiStatusError: '接続エラー',
+      aiCheckConnectionBtn: '接続状態・モデル再取得',
+      aiNoModelsWarning: '利用可能なモデルが見つかりませんでした。サーバー側でモデルをロード／取得してください。',
+      aiLegacyLocalhostTitle: '旧形式の "localhost" エンドポイントを検出',
+      aiLegacyLocalhostDesc: 'セキュリティ方針により 127.0.0.1 と明示ポート (1024-65535) のみ許可されます。自動書き換えは行いません。',
+      aiMigrateLocalhostBtn: '127.0.0.1 へ移行',
+      aiAuthTitle: 'API 認証 (Bearer トークン)',
+      aiAuthConfiguredBadge: '設定済み (0600 保護)',
+      aiAuthNotRequiredBadge: '未設定',
+      aiAuthPlaceholder: '新しい Bearer トークンを入力（保存後は平文表示されません）',
+      aiAuthSaveBtn: 'トークン保存',
+      aiAuthClearBtn: '削除',
+      aiAuthHint: '~/.config/waddle/ai_credentials.json (0600) に分離保存され、UI やログには平文で返却されません。',
       ollamaConnected: (ver, count) => `Ollama 接続完了 (v${ver || '0.x'}) - ${count}個のモデル利用可能`,
       ollamaDisconnected: 'Ollama 未起動または未接続',
       ollamaRefetch: 'モデル再取得',
       ollamaHint: '💡 Ollamaの起動方法: 別のターミナルで `ollama serve` を実行し、`ollama pull llama3.2` または `ollama pull deepseek-r1` を実行してください。',
-      ollamaEndpointLabel: 'Ollama エンドポイント URL',
-      ollamaRemoteWarning: '⚠️ セキュリティ警告: リモートのOllamaエンドポイントが設定されています。ターミナルログ、コマンド履歴、および編集コードがネットワーク経由で外部ホストに送信されます。信頼できるネットワーク環境かつHTTPS暗号化の使用を推奨します。',
-      ollamaModelLabel: '使用するローカルモデル',
+      ollamaEndpointLabel: 'Ollama エンドポイント URL (127.0.0.1:<port>)',
+      openAiCompatEndpointLabel: 'OpenAI 互換エンドポイント URL (127.0.0.1:<port>[/v1])',
+      ollamaRemoteWarning: '⚠️ ローカル限定ポリシー: IPv4 127.0.0.1 および非特権ポート 1024〜65535 のみ許可されます。',
+      ollamaModelLabel: '使用する Ollama モデル',
+      openAiCompatModelLabel: '使用する OpenAI 互換モデル ID',
       temperatureLabel: (temp) => `生成 Temperature (${temp})`,
       terminalSectionTitle: 'ターミナル外観',
       themeLabel: 'カラーテーマ',

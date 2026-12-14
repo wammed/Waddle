@@ -1,9 +1,11 @@
 pub mod budget;
 pub mod capabilities;
+pub mod credentials;
 pub mod error;
 pub mod ollama;
 pub mod openai_compat;
 pub mod sanitizer;
+pub mod settings_api;
 pub mod transport;
 pub mod types;
 
@@ -20,6 +22,7 @@ pub use capabilities::{
     CapabilityKey, CapabilityRegistry, PipelineChatResult, PipelineExecutionMode,
     PipelineStructuredResult, TextFallbackReason, ToolExpectation,
 };
+pub use credentials::AiCredentialStore;
 pub use error::{AiBackendError, AiResult, BackendFeature, BackendKind};
 pub use ollama::OllamaAdapter;
 pub use openai_compat::OpenAiCompatAdapter;
@@ -27,6 +30,11 @@ pub use sanitizer::{
     extract_structured_output, extract_structured_output_with, parse_model_output_diagnostics,
     sanitize_model_output, CodeFenceBlock, ModelOutputDiagnostics, SanitizeAnomaly,
     SanitizedOutput, ThinkTagKind, ValidatedModelOutput,
+};
+pub use settings_api::{
+    build_backend_adapter, check_backend_connection_for_settings, check_backend_with_adapter,
+    is_legacy_localhost_url, migrate_legacy_localhost_endpoint, to_user_error, AiBackendErrorInfo,
+    AiBackendStatusPayload,
 };
 pub use transport::{
     ApiPath, HttpMethod, LocalHttpRequest, LocalHttpResponse, LocalHttpStreamResponse,

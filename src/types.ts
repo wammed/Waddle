@@ -1,7 +1,51 @@
+export type AiBackendKind = 'ollama' | 'openai_compatible';
+
+export type AiBackendConnectionState =
+  | 'connected'
+  | 'disconnected'
+  | 'unauthorized'
+  | 'policy_blocked'
+  | 'error';
+
+export type AiAuthStatus =
+  | { status: 'not_required' }
+  | { status: 'configured'; scheme: 'none' | 'bearer' | 'api_key_header' }
+  | { status: 'missing_required' }
+  | { status: 'rejected'; reason: string };
+
+export interface AiBackendModelInfo {
+  id: string;
+  display_name?: string | null;
+  context_length?: number | null;
+  parameter_size?: string | null;
+  quantization?: string | null;
+  owned_by?: string | null;
+}
+
+export interface AiBackendErrorInfo {
+  code: string;
+  message: string;
+  retryable: boolean;
+}
+
+export interface AiBackendStatusPayload {
+  backend: AiBackendKind;
+  endpoint: string;
+  state: AiBackendConnectionState;
+  latency_ms?: number | null;
+  server_version?: string | null;
+  models: AiBackendModelInfo[];
+  auth_status: AiAuthStatus;
+  error?: AiBackendErrorInfo | null;
+  legacy_localhost_detected: boolean;
+}
+
 export interface AiConfig {
-  provider: 'ollama';
+  provider: AiBackendKind;
   ollama_endpoint: string;
   ollama_model: string;
+  openai_compat_endpoint?: string;
+  openai_compat_model?: string;
   temperature: number;
   custom_system_prompt?: string;
   enable_project_rules?: boolean;

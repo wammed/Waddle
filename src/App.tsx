@@ -29,8 +29,10 @@ const DEFAULT_CONFIG: AppConfig = {
   },
   ai: {
     provider: 'ollama',
-    ollama_endpoint: 'http://localhost:11434',
+    ollama_endpoint: 'http://127.0.0.1:11434',
     ollama_model: 'llama3.2',
+    openai_compat_endpoint: 'http://127.0.0.1:1234/v1',
+    openai_compat_model: '',
     temperature: 0.2,
   },
   terminal: {

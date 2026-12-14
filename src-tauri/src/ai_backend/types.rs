@@ -314,10 +314,19 @@ fn strip_ascii_prefix_ignore_case<'a>(input: &'a str, prefix: &str) -> Option<&'
     }
 }
 
+const MAX_ENDPOINT_BASE_PATH_BYTES: usize = 128;
+
 fn normalize_and_validate_path(raw_path: &str) -> AiResult<String> {
     if !raw_path.starts_with('/') {
         return Err(AiBackendError::InvalidEndpoint {
             reason: "endpoint path must start with '/'".to_string(),
+        });
+    }
+    if raw_path.len() > MAX_ENDPOINT_BASE_PATH_BYTES {
+        return Err(AiBackendError::InvalidEndpoint {
+            reason: format!(
+                "endpoint base path exceeds {MAX_ENDPOINT_BASE_PATH_BYTES} bytes limit"
+            ),
         });
     }
     if raw_path
@@ -328,21 +337,24 @@ fn normalize_and_validate_path(raw_path: &str) -> AiResult<String> {
             reason: "endpoint path must not contain whitespace or control characters".to_string(),
         });
     }
-    for forbidden in ['\\', '@', '?', '#'] {
+    for forbidden in ['\\', '@', '?', '#', '%'] {
         if raw_path.contains(forbidden) {
             return Err(AiBackendError::InvalidEndpoint {
                 reason: format!("endpoint path contains forbidden character '{forbidden}'"),
             });
         }
     }
+    if !raw_path
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~'))
+    {
+        return Err(AiBackendError::InvalidEndpoint {
+            reason: "endpoint base path may only contain [A-Za-z0-9._~/-]".to_string(),
+        });
+    }
     if raw_path.contains("//") {
         return Err(AiBackendError::InvalidEndpoint {
             reason: "endpoint path must not contain empty '//' segments".to_string(),
-        });
-    }
-    if contains_encoded_control_or_dot(raw_path) {
-        return Err(AiBackendError::InvalidEndpoint {
-            reason: "endpoint path contains disallowed percent-encoded sequence".to_string(),
         });
     }
 
@@ -359,31 +371,6 @@ fn normalize_and_validate_path(raw_path: &str) -> AiResult<String> {
         }
     }
     Ok(trimmed.to_string())
-}
-
-fn contains_encoded_control_or_dot(path: &str) -> bool {
-    let bytes = path.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return true;
-            }
-            let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) else {
-                return true;
-            };
-            let Ok(val) = u8::from_str_radix(hex_str, 16) else {
-                return true;
-            };
-            if val <= 0x1f || val == 0x7f || val == b'.' || val == b'/' || val == b'\\' {
-                return true;
-            }
-            i += 3;
-            continue;
-        }
-        i += 1;
-    }
-    false
 }
 
 impl fmt::Display for LocalAiEndpoint {
