@@ -23,6 +23,7 @@ docs/SECURITY_STATUS_ja.md
 
 # Agent rules
 .agents/rules/documentation.md
+.agents/rules/rust-verification.md
 
 # Local developer & verification tools
 generate_icons.py
