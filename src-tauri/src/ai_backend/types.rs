@@ -155,12 +155,64 @@ impl LocalAiEndpoint {
             None | Some("") | Some("/") => String::new(),
             Some(raw_path) => normalize_and_validate_path(raw_path)?,
         };
-        Ok(Self {
+        let endpoint = Self {
             scheme,
             host: Ipv4Addr::LOCALHOST,
             port,
             base_path: normalized_path,
-        })
+        };
+        endpoint.verify_url_invariants()?;
+        Ok(endpoint)
+    }
+
+    /// Stage 2 structural re-verification via `reqwest::Url::parse` (Step 0.5 / Step 3.4).
+    /// Ensures the reconstructed URL matches D-C1 (`127.0.0.1` only) and D-P0-04 (`1024..=65535`).
+    pub fn verify_url_invariants(&self) -> AiResult<()> {
+        if self.host != Ipv4Addr::LOCALHOST {
+            return Err(AiBackendError::SecurityPolicyBlocked {
+                reason: "endpoint host must strictly be 127.0.0.1".to_string(),
+            });
+        }
+        let port = LocalAiPort::new(self.port.get())?;
+        let reconstructed = self.normalized_base_url();
+        let parsed = reqwest::Url::parse(&reconstructed).map_err(|_| {
+            AiBackendError::InvalidEndpoint {
+                reason: "failed Stage 2 URL validation".to_string(),
+            }
+        })?;
+
+        if parsed.scheme() != self.scheme.as_str() {
+            return Err(AiBackendError::InvalidEndpoint {
+                reason: "Stage 2 URL scheme mismatch".to_string(),
+            });
+        }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(AiBackendError::InvalidEndpoint {
+                reason: "userinfo is forbidden in local AI endpoint".to_string(),
+            });
+        }
+        if parsed.host_str() != Some("127.0.0.1")
+            || parsed
+                .host_str()
+                .and_then(|h| h.parse::<Ipv4Addr>().ok())
+                != Some(Ipv4Addr::LOCALHOST)
+        {
+            return Err(AiBackendError::InvalidEndpoint {
+                reason: "Stage 2 host verification failed: only 127.0.0.1 is permitted"
+                    .to_string(),
+            });
+        }
+        if parsed.port() != Some(port.get()) {
+            return Err(AiBackendError::InvalidEndpoint {
+                reason: "Stage 2 port verification failed".to_string(),
+            });
+        }
+        if parsed.query().is_some() || parsed.fragment().is_some() {
+            return Err(AiBackendError::InvalidEndpoint {
+                reason: "query and fragment are forbidden in local AI endpoint".to_string(),
+            });
+        }
+        Ok(())
     }
 
     /// Parses and strictly validates an endpoint URL string before any WHATWG normalization can occur.

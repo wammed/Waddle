@@ -1,7 +1,8 @@
 use crate::ai_backend::error::{AiBackendError, AiResult};
-use crate::ai_backend::types::{ApiAuth, LocalAiEndpoint};
+use crate::ai_backend::types::{ApiAuth, LocalAiEndpoint, LocalAiPort};
 use futures_util::future::BoxFuture;
 use futures_util::{Stream, StreamExt};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
 use std::time::Duration;
 
@@ -93,9 +94,11 @@ pub trait LocalHttpTransport: Send + Sync {
     ) -> BoxFuture<'_, AiResult<LocalHttpStreamResponse>>;
 }
 
-/// Default `reqwest`-backed local transport.
-/// Note: full `.no_proxy()`, 3xx response rejection, and Stage 2 `Url` re-verification
-/// are hardened in Step 3.4 within this transport layer.
+/// Default `reqwest`-backed local transport enforcing Step 3.4 connection security:
+/// - IPv4 `127.0.0.1` literal + explicit port `1024..=65535` (no DNS lookup)
+/// - `.no_proxy()` to block `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` bypass
+/// - `.redirect(Policy::none())` + explicit 3xx rejection
+/// - Stage 2 `reqwest::Url` re-verification right before sending each request
 #[derive(Debug, Default, Clone)]
 pub struct ReqwestLocalTransport;
 
@@ -104,9 +107,43 @@ impl ReqwestLocalTransport {
         Self
     }
 
+    fn verify_socket_addr(endpoint: &LocalAiEndpoint) -> AiResult<SocketAddr> {
+        endpoint.verify_url_invariants()?;
+        let addr = endpoint.socket_addr();
+        if addr.ip() != IpAddr::V4(Ipv4Addr::LOCALHOST) || addr.port() < LocalAiPort::MIN {
+            return Err(AiBackendError::SecurityPolicyBlocked {
+                reason: "resolved socket address violates local-only 127.0.0.1 policy".to_string(),
+            });
+        }
+        Ok(addr)
+    }
+
+    fn verify_joined_request_url(endpoint: &LocalAiEndpoint, full_url: &str) -> AiResult<()> {
+        let parsed = reqwest::Url::parse(full_url).map_err(|_| {
+            AiBackendError::SecurityPolicyBlocked {
+                reason: "pre-send URL validation failed".to_string(),
+            }
+        })?;
+        if parsed.scheme() != endpoint.scheme().as_str()
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.host_str() != Some("127.0.0.1")
+            || parsed.port() != Some(endpoint.port().get())
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+        {
+            return Err(AiBackendError::SecurityPolicyBlocked {
+                reason: "pre-send URL verification rejected endpoint/path combination".to_string(),
+            });
+        }
+        Ok(())
+    }
+
     fn build_client(endpoint: &LocalAiEndpoint, timeout: Duration) -> AiResult<reqwest::Client> {
+        let verified_addr = Self::verify_socket_addr(endpoint)?;
         reqwest::Client::builder()
-            .resolve("127.0.0.1", endpoint.socket_addr())
+            .no_proxy()
+            .resolve("127.0.0.1", verified_addr)
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(5))
             .timeout(timeout)
@@ -120,12 +157,15 @@ impl ReqwestLocalTransport {
         client: &reqwest::Client,
         req: &LocalHttpRequest,
     ) -> AiResult<reqwest::RequestBuilder> {
+        // Re-verify endpoint and relative API path right before request dispatch.
+        let reverified_endpoint = LocalAiEndpoint::parse(&req.endpoint.normalized_base_url())?;
         let validated_path = ApiPath::parse(req.path.as_str())?;
         let url = format!(
             "{}{}",
-            req.endpoint.normalized_base_url(),
+            reverified_endpoint.normalized_base_url(),
             validated_path.as_str()
         );
+        Self::verify_joined_request_url(&reverified_endpoint, &url)?;
 
         let mut builder = match req.method {
             HttpMethod::Get => client.get(&url),

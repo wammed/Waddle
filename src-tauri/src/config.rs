@@ -21,11 +21,19 @@ fn default_true() -> bool {
     true
 }
 
+impl AiConfig {
+    /// Validates `ollama_endpoint` against D-C1 (`127.0.0.1` only) and D-P0-04 (`1024..=65535`).
+    /// Never silently rewrites legacy `localhost` values (D-P0-05).
+    pub fn validate_endpoint(&self) -> Result<crate::ai_backend::LocalAiEndpoint, String> {
+        crate::ai_backend::LocalAiEndpoint::parse(&self.ollama_endpoint).map_err(|e| e.to_string())
+    }
+}
+
 impl Default for AiConfig {
     fn default() -> Self {
         Self {
             provider: "ollama".to_string(),
-            ollama_endpoint: "http://localhost:11434".to_string(),
+            ollama_endpoint: "http://127.0.0.1:11434".to_string(),
             ollama_model: "llama3.2".to_string(),
             temperature: 0.2,
             custom_system_prompt: None,
@@ -453,6 +461,7 @@ impl ConfigManager {
 
     pub fn save(&self, config: &AppConfig) -> Result<(), String> {
         let mut cfg = config.clone();
+        cfg.ai.validate_endpoint()?;
         cfg.history = cfg.history.normalized();
         if let Some(ref bg) = cfg.terminal.background_image {
             validate_wallpaper_file_path(bg)?;
@@ -747,6 +756,54 @@ mod tests {
             assert_eq!(dir_mode, 0o700);
             assert_eq!(file_mode, 0o600);
         }
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_d_p0_05_legacy_localhost_config_not_silently_migrated_and_rejected_on_save() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("waddle_dp005_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&temp_dir).unwrap();
+        let manager = ConfigManager {
+            config_path: temp_dir.join("config.json"),
+            config_dir: temp_dir.clone(),
+        };
+
+        let legacy_json = r#"{
+            "ai": {
+                "provider": "ollama",
+                "ollama_endpoint": "http://localhost:11434",
+                "ollama_model": "llama3.2",
+                "temperature": 0.2
+            },
+            "terminal": {
+                "font_family": "monospace",
+                "font_size": 14,
+                "theme": "waddle_dark",
+                "cursor_style": "block",
+                "cursor_blink": true,
+                "opacity": 0.95,
+                "scrollback": 10000
+            }
+        }"#;
+        fs::write(&manager.config_path, legacy_json).unwrap();
+
+        // 1. Load must NOT silently rewrite localhost -> 127.0.0.1
+        let loaded = manager.load();
+        assert_eq!(loaded.ai.ollama_endpoint, "http://localhost:11434");
+
+        // 2. Explicit validation detects legacy localhost as an error
+        assert!(loaded.ai.validate_endpoint().is_err());
+
+        // 3. Saving legacy/invalid endpoint is explicitly rejected
+        assert!(manager.save(&loaded).is_err());
+
+        // 4. Default config uses 127.0.0.1 and passes validation & save
+        let default_cfg = AppConfig::default();
+        assert_eq!(default_cfg.ai.ollama_endpoint, "http://127.0.0.1:11434");
+        assert!(default_cfg.ai.validate_endpoint().is_ok());
+        assert!(manager.save(&default_cfg).is_ok());
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

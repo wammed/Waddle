@@ -534,3 +534,127 @@ async fn test_sse_stream_missing_done_and_invalid_lines() {
         AiBackendError::AuthenticationFailed { .. }
     ));
 }
+
+#[tokio::test]
+#[ignore = "requires local llama-server running at 127.0.0.1:9931"]
+async fn test_live_llama_server_smoke() {
+    let ep = LocalAiEndpoint::parse("http://127.0.0.1:9931").unwrap();
+    let adapter = OpenAiCompatAdapter::new(ep, ApiAuth::None);
+
+    let conn = adapter.check_connection().await.unwrap();
+    eprintln!("LLAMA_CONN: {:?}", conn);
+    assert_eq!(conn.state, ConnectionState::Connected);
+
+    let models = adapter.list_models().await.unwrap();
+    eprintln!("LLAMA_MODELS: {:?}", models);
+    assert!(!models.is_empty());
+
+    let model = models
+        .iter()
+        .find(|m| m.id.contains("gemma-3-270m"))
+        .unwrap_or(&models[0])
+        .id
+        .clone();
+
+    let mut chat_req = ChatCompletionRequest::new(
+        model.clone(),
+        vec![ChatMessage::user("Reply with one word: pong")],
+    );
+    chat_req.max_tokens = Some(16);
+    chat_req.temperature = Some(0.0);
+    let chat_resp = adapter.chat_completion(chat_req.clone()).await;
+    eprintln!("LLAMA_CHAT: {:?}", chat_resp);
+    assert!(chat_resp.is_ok());
+
+    let stream_res = adapter
+        .stream_chat(chat_req)
+        .await
+        .unwrap()
+        .collect_response()
+        .await;
+    eprintln!("LLAMA_STREAM: {:?}", stream_res);
+    assert!(stream_res.is_ok());
+
+    // Structured output probe (json_object)
+    let mut json_obj_req = ChatCompletionRequest::new(
+        model.clone(),
+        vec![ChatMessage::user("Return JSON {\"ok\": true}")],
+    );
+    json_obj_req.max_tokens = Some(32);
+    json_obj_req.temperature = Some(0.0);
+    json_obj_req.response_format = Some(ResponseFormat::JsonObject);
+    let json_obj_res = adapter.chat_completion(json_obj_req).await;
+    eprintln!("LLAMA_JSON_OBJECT: {:?}", json_obj_res);
+
+    // Structured output probe (json_schema)
+    let mut json_schema_req = ChatCompletionRequest::new(
+        model.clone(),
+        vec![ChatMessage::user("Return JSON with ok=true")],
+    );
+    json_schema_req.max_tokens = Some(32);
+    json_schema_req.temperature = Some(0.0);
+    json_schema_req.response_format = Some(ResponseFormat::JsonSchema {
+        name: "ping_schema".to_string(),
+        description: None,
+        schema: serde_json::json!({
+            "type": "object",
+            "properties": { "ok": { "type": "boolean" } },
+            "required": ["ok"],
+            "additionalProperties": false
+        }),
+        strict: true,
+    });
+    let json_schema_res = adapter.chat_completion(json_schema_req).await;
+    eprintln!("LLAMA_JSON_SCHEMA: {:?}", json_schema_res);
+
+    // Tool calling probe
+    let mut tool_req = ChatCompletionRequest::new(
+        model,
+        vec![ChatMessage::user("Check current directory using pwd tool")],
+    );
+    tool_req.max_tokens = Some(48);
+    tool_req.temperature = Some(0.0);
+    tool_req.tools.push(ToolDefinition {
+        name: "pwd".to_string(),
+        description: "Print working directory".to_string(),
+        parameters_schema: serde_json::json!({ "type": "object", "properties": {} }),
+    });
+    let tool_res = adapter.chat_completion(tool_req).await;
+    eprintln!("LLAMA_TOOL_CALLING: {:?}", tool_res);
+}
+
+#[tokio::test]
+#[ignore = "requires local LM Studio server running at 127.0.0.1:1234"]
+async fn test_live_lm_studio_smoke() {
+    // 1. Without /v1 suffix
+    let ep_root = LocalAiEndpoint::parse("http://127.0.0.1:1234").unwrap();
+    let adapter_root = OpenAiCompatAdapter::new(ep_root, ApiAuth::None);
+    let conn_root = adapter_root.check_connection().await.unwrap();
+    eprintln!("LMS_CONN_ROOT: {:?}", conn_root);
+    assert_eq!(conn_root.state, ConnectionState::Connected);
+    let models_root = adapter_root.list_models().await.unwrap();
+    eprintln!("LMS_MODELS_ROOT: {:?}", models_root);
+    assert!(!models_root.is_empty());
+
+    // 2. With /v1 suffix
+    let ep_v1 = LocalAiEndpoint::parse("http://127.0.0.1:1234/v1").unwrap();
+    let adapter_v1 = OpenAiCompatAdapter::new(ep_v1, ApiAuth::None);
+    let conn_v1 = adapter_v1.check_connection().await.unwrap();
+    eprintln!("LMS_CONN_V1: {:?}", conn_v1);
+    assert_eq!(conn_v1.state, ConnectionState::Connected);
+    let models_v1 = adapter_v1.list_models().await.unwrap();
+    eprintln!("LMS_MODELS_V1: {:?}", models_v1);
+    assert_eq!(models_root.len(), models_v1.len());
+
+    // 3. Attempt chat_completion on loaded embedding model and record error/outcome
+    let model = models_v1
+        .iter()
+        .find(|m| m.id.contains("nomic-embed"))
+        .unwrap_or(&models_v1[0])
+        .id
+        .clone();
+    let mut req = ChatCompletionRequest::new(model, vec![ChatMessage::user("hi")]);
+    req.max_tokens = Some(8);
+    let chat_attempt = adapter_v1.chat_completion(req).await;
+    eprintln!("LMS_CHAT_EMBEDDING_ATTEMPT: {:?}", chat_attempt);
+}

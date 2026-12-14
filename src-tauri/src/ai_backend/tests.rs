@@ -636,3 +636,213 @@ fn test_sanitizer_rejects_schema_mismatch_without_executable_fallback() {
         Err(AiBackendError::MalformedModelOutput { .. })
     ));
 }
+
+// ============================================================================
+// Step 3.4 Connection Security Tests (D-C1, D-P0-04, Redirect, No-Proxy, Re-verification)
+// ============================================================================
+
+#[test]
+fn test_step_3_4_additional_endpoint_and_apipath_rejection_vectors() {
+    let valid_https = LocalAiEndpoint::parse("https://127.0.0.1:8443/v1").unwrap();
+    assert_eq!(valid_https.normalized_base_url(), "https://127.0.0.1:8443/v1");
+    assert!(valid_https.verify_url_invariants().is_ok());
+
+    let userinfo_url = ["http://", "user", ":", "pass", "@127.0.0.1:11434"].concat();
+    let extra_forbidden = [
+        "http://172.16.0.1:11434",
+        "http://8.8.8.8:11434",
+        "http://127.0.0.0:11434",
+        "http://[fd00:ec2::254]:11434",
+        "http://[::ffff:7f00:1]:11434",
+        "http://0x7f.0.0.1:11434",
+        userinfo_url.as_str(),
+        "http://127.0.0.1:1023",
+        "http://127.0.0.1:11434/v1?override=1",
+        "http://127.0.0.1:11434/v1#frag",
+    ];
+    for raw in extra_forbidden {
+        assert!(
+            matches!(
+                LocalAiEndpoint::parse(raw),
+                Err(AiBackendError::InvalidEndpoint { .. })
+            ),
+            "expected '{raw}' to be rejected"
+        );
+    }
+
+    // Pre-send ApiPath injection must fail in transport
+    let bad_paths = [
+        "//evil.com/v1/models",
+        "/../etc/passwd",
+        "http://127.0.0.1:11434/api/tags",
+        "/api/tags?redirect=http://evil.com",
+        "/api/tags#frag",
+        "/api/@evil.com",
+        "/api\\evil",
+    ];
+    for bad in bad_paths {
+        assert!(
+            ApiPath::parse(bad).is_err(),
+            "expected ApiPath '{bad}' to be rejected"
+        );
+    }
+}
+
+async fn spawn_single_response_http_server(
+    http_response: &'static str,
+) -> (u16, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    assert!(port >= LocalAiPort::MIN);
+
+    let handle = tokio::spawn(async move {
+        for _ in 0..4 {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = [0u8; 2048];
+            let _ = socket.read(&mut buf).await;
+            let _ = socket.write_all(http_response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+    (port, handle)
+}
+
+#[tokio::test]
+async fn test_step_3_4_redirect_blocked_for_both_adapters() {
+    let redirect_resp = "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    let (port, handle) = spawn_single_response_http_server(redirect_resp).await;
+
+    let ollama_ep = LocalAiEndpoint::parse(&format!("http://127.0.0.1:{port}")).unwrap();
+    let ollama = OllamaAdapter::new(ollama_ep, ApiAuth::None);
+
+    let ollama_err = ollama.list_models().await.unwrap_err();
+    assert!(matches!(
+        ollama_err,
+        AiBackendError::SecurityPolicyBlocked { .. }
+    ));
+
+    let ollama_conn = ollama.check_connection().await.unwrap();
+    assert_eq!(ollama_conn.state, ConnectionState::PolicyBlocked);
+
+    let openai_ep = LocalAiEndpoint::parse(&format!("http://127.0.0.1:{port}/v1")).unwrap();
+    let openai = OpenAiCompatAdapter::new(openai_ep, ApiAuth::None);
+
+    let openai_err = openai.list_models().await.unwrap_err();
+    assert!(matches!(
+        openai_err,
+        AiBackendError::SecurityPolicyBlocked { .. }
+    ));
+
+    let stream_req = ChatCompletionRequest::new("local", vec![ChatMessage::user("hi")]);
+    let stream_err = openai.stream_chat(stream_req).await.err().unwrap();
+    assert!(matches!(
+        stream_err,
+        AiBackendError::SecurityPolicyBlocked { .. }
+    ));
+
+    handle.abort();
+}
+
+struct EnvRestoreGuard {
+    saved: Vec<(&'static str, Option<String>)>,
+}
+
+impl EnvRestoreGuard {
+    fn set_vars(vars: &[(&'static str, String)]) -> Self {
+        let mut saved = Vec::with_capacity(vars.len());
+        for (key, val) in vars {
+            saved.push((*key, std::env::var(key).ok()));
+            std::env::set_var(key, val);
+        }
+        Self { saved }
+    }
+}
+
+impl Drop for EnvRestoreGuard {
+    fn drop(&mut self) {
+        for (key, prev) in &self.saved {
+            match prev {
+                Some(v) => std::env::set_var(key, v),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_step_3_4_proxy_env_bypass_prevented_for_both_adapters() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Dummy proxy listener: must receive 0 connections when adapters make requests
+    let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_port = proxy_listener.local_addr().unwrap().port();
+    let proxy_hits = Arc::new(AtomicUsize::new(0));
+    let proxy_hits_clone = proxy_hits.clone();
+    let proxy_handle = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = proxy_listener.accept().await {
+            proxy_hits_clone.fetch_add(1, Ordering::SeqCst);
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    // Local mock AI server serving both /api/tags and /v1/models
+    let ai_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ai_port = ai_listener.local_addr().unwrap().port();
+    assert!(ai_port >= LocalAiPort::MIN);
+    let ai_handle = tokio::spawn(async move {
+        for _ in 0..4 {
+            let Ok((mut sock, _)) = ai_listener.accept().await else {
+                break;
+            };
+            let mut buf = [0u8; 2048];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req_head = String::from_utf8_lossy(&buf[..n]);
+            let body = if req_head.contains("/api/tags") {
+                r#"{"models":[{"name":"llama3.2"}]}"#
+            } else {
+                r#"{"object":"list","data":[{"id":"local-model"}]}"#
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let proxy_url = format!("http://127.0.0.1:{proxy_port}");
+    let _env_guard = EnvRestoreGuard::set_vars(&[
+        ("HTTP_PROXY", proxy_url.clone()),
+        ("http_proxy", proxy_url.clone()),
+        ("HTTPS_PROXY", proxy_url.clone()),
+        ("https_proxy", proxy_url.clone()),
+        ("ALL_PROXY", proxy_url.clone()),
+        ("all_proxy", proxy_url),
+    ]);
+
+    // Both default adapters use ReqwestLocalTransport with .no_proxy()
+    let ollama_ep = LocalAiEndpoint::parse(&format!("http://127.0.0.1:{ai_port}")).unwrap();
+    let ollama = OllamaAdapter::new(ollama_ep, ApiAuth::None);
+    let ollama_models = ollama.list_models().await.unwrap();
+    assert_eq!(ollama_models[0].id, "llama3.2");
+
+    let openai_ep = LocalAiEndpoint::parse(&format!("http://127.0.0.1:{ai_port}/v1")).unwrap();
+    let openai = OpenAiCompatAdapter::new(openai_ep, ApiAuth::None);
+    let openai_models = openai.list_models().await.unwrap();
+    assert_eq!(openai_models[0].id, "local-model");
+
+    assert_eq!(
+        proxy_hits.load(Ordering::SeqCst),
+        0,
+        "requests must bypass proxy env vars and connect directly to 127.0.0.1"
+    );
+
+    proxy_handle.abort();
+    ai_handle.abort();
+}
