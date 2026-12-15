@@ -1,5 +1,6 @@
 pub mod context;
 pub mod request_analysis;
+pub mod task_planner;
 pub mod types;
 
 #[cfg(test)]
@@ -14,6 +15,12 @@ pub use request_analysis::{
     analyze_request, request_analysis_json_schema, validate_request_analysis_output,
     ExtractedRequestInfo, RequestAnalysisInput, RequestAnalysisOutput, RequestAnalysisResult,
     RequestIntent, TaskComplexity,
+};
+pub use task_planner::{
+    create_task_plan, task_plan_json_schema, validate_task_plan_model_output, PlanLoopDecision,
+    PlanStatus, PlanStepStatus, PlanStopReason, PlannedStep, PlannedStepGate, StepLimitCheck,
+    TaskPlan, TaskPlanModelOutput, TaskPlanModelStep, TaskPlanResult, TaskPlannerInput,
+    MAX_CONFIGURABLE_STEPS_PER_RUN,
 };
 pub use types::{
     evaluate_phase4_command_gate, AgentModelRouting, AgentSafeCommand, EvaluatedAgentCommand,

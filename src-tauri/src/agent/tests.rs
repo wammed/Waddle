@@ -628,3 +628,371 @@ async fn test_request_analysis_runtime_fallback_and_agent_block_gate() {
     assert_eq!(safe_cmds.len(), 1);
     assert_eq!(safe_cmds[0].as_str(), "pwd");
 }
+
+fn sample_request_analysis_result(
+    intent: RequestIntent,
+    can_proceed: bool,
+) -> RequestAnalysisResult {
+    use crate::ai_backend::budget::{allocate_token_budget, TokenBudget};
+
+    let budget = TokenBudget::from_context_info(&ModelContextInfo {
+        model: "qwen2.5-coder:7b".to_string(),
+        context_length: Some(16384),
+        max_output_tokens: Some(2048),
+        source: ContextInfoSource::BackendApi,
+    });
+    let allocation = allocate_token_budget(&budget, &[]);
+
+    RequestAnalysisResult {
+        stage: OrchestratorStage::RequestAnalysis,
+        model_used: ModelTarget::new(BackendKind::Ollama, "qwen2.5-coder:7b"),
+        analysis: RequestAnalysisOutput {
+            intent,
+            complexity: TaskComplexity::MultiStep,
+            summary: "Inspect files, analyze status, and prepare validation".to_string(),
+            extracted_entities: ExtractedRequestInfo {
+                target_paths: vec!["src-tauri/src/lib.rs".to_string()],
+                target_commands: vec!["ls -la".to_string(), "cargo test".to_string()],
+                search_queries: vec!["AppState".to_string()],
+                constraints: vec!["read-only before approval".to_string()],
+                missing_information: if intent == RequestIntent::ClarificationNeeded {
+                    vec!["target file missing".to_string()]
+                } else {
+                    vec![]
+                },
+            },
+            recommended_subagents: vec![
+                SubagentRole::Investigation,
+                SubagentRole::Analysis,
+                SubagentRole::Review,
+            ],
+            requires_command_execution: true,
+            can_proceed_to_planning: can_proceed,
+        },
+        evaluated_commands: vec![],
+        execution_mode: PipelineExecutionMode::Native,
+        effective_capabilities: caps_structured_supported(),
+        budget_allocation: allocation,
+    }
+}
+
+#[tokio::test]
+async fn test_task_planner_valid_plan_pre_evaluates_commands_and_preserves_history_budget() {
+    let plan_json = r#"<think>Decomposing into ordered steps.</think>
+{
+  "goal_summary": "Inspect repo, analyze findings, and check safety gates",
+  "steps": [
+    {
+      "role": "investigation",
+      "objective": "List workspace files read-only",
+      "inputs": ["cwd"],
+      "expected_output": "Directory listing",
+      "candidate_commands": ["ls -la"]
+    },
+    {
+      "role": "analysis",
+      "objective": "Analyze recent terminal output",
+      "inputs": ["step_1_output"],
+      "expected_output": "Root cause summary",
+      "candidate_commands": []
+    },
+    {
+      "role": "execution",
+      "objective": "Run cargo test (requires AgentReview)",
+      "inputs": ["workspace_root"],
+      "expected_output": "Test execution report",
+      "candidate_commands": ["cargo test"]
+    },
+    {
+      "role": "execution",
+      "objective": "Unsafe destructive command",
+      "inputs": ["none"],
+      "expected_output": "Never executed",
+      "candidate_commands": ["rm -rf /"]
+    },
+    {
+      "role": "review",
+      "objective": "Verify results and safety constraints",
+      "inputs": ["step_2_output"],
+      "expected_output": "Verification summary",
+      "candidate_commands": []
+    }
+  ]
+}"#;
+
+    let backend =
+        MockAgentBackend::new(caps_structured_supported(), vec![Ok(plan_json.to_string())]);
+    let registry = CapabilityRegistry::new();
+    let routing = AgentModelRouting::single_model(BackendKind::Ollama, "qwen2.5-coder:7b");
+    let analysis = sample_request_analysis_result(RequestIntent::ExecuteTask, true);
+
+    let mut input =
+        TaskPlannerInput::from_analysis("Inspect workspace and test", analysis, "sess-plan-1");
+    input.history_context = Some(AiHistoryContext {
+        session_id: "sess-plan-1".to_string(),
+        pane_id: Some("pane-1".to_string()),
+        recent_commands: vec![AiHistoryMetadataItem {
+            id: "1".to_string(),
+            session_id: "sess-plan-1".to_string(),
+            pane_id: "pane-1".to_string(),
+            command_masked: "pwd".to_string(),
+            cwd: "/tmp/ws".to_string(),
+            status: CommandState::Completed,
+            exit_code: Some(0),
+            trust: TrustLevel::Confirmed,
+            started_at: Some(10),
+            finished_at: Some(11),
+            duration_ms: Some(1),
+        }],
+        recent_outputs: vec![AiHistoryOutputItem {
+            command_id: "1".to_string(),
+            command_masked: "pwd".to_string(),
+            status: CommandState::Completed,
+            exit_code: Some(0),
+            trust: TrustLevel::Confirmed,
+            output_compressed: "/tmp/ws".to_string(),
+            output_truncated: false,
+        }],
+    });
+
+    let result = create_task_plan(&backend, &registry, &routing, &input)
+        .await
+        .expect("valid task plan should pass schema and pre-evaluation");
+
+    assert_eq!(result.stage, OrchestratorStage::TaskPlanning);
+    assert_eq!(result.plan.status, PlanStatus::Pending);
+    assert!(!result.plan.step_limit.exceeded);
+    assert_eq!(result.plan.step_limit.max_steps, DEFAULT_MAX_STEPS_PER_RUN);
+    assert_eq!(result.plan.step_limit.actual_steps, 5);
+    assert!(result.plan.can_start_delegation());
+    assert!(result.plan.has_review_required_steps());
+    assert!(result.plan.has_blocked_steps());
+
+    // Step 1: AgentSafe
+    let s1 = &result.plan.steps[0];
+    assert_eq!(s1.step_index, 1);
+    assert_eq!(s1.role, SubagentRole::Investigation);
+    assert_eq!(s1.gate, PlannedStepGate::AllowedAgentSafe);
+    assert_eq!(s1.status, PlanStepStatus::Pending);
+    assert_eq!(s1.agent_safe_commands().len(), 1);
+    assert_eq!(s1.agent_safe_commands()[0].as_str(), "ls -la");
+
+    // Step 2: No command
+    assert_eq!(
+        result.plan.steps[1].gate,
+        PlannedStepGate::NoCommandExecution
+    );
+
+    // Step 3: AgentReview -> RequiresApprovalNotExecuted (never AgentSafe)
+    let s3 = &result.plan.steps[2];
+    assert_eq!(s3.gate, PlannedStepGate::RequiresApprovalNotExecuted);
+    assert!(s3.requires_approval());
+    assert!(s3.agent_safe_commands().is_empty());
+
+    // Step 4: AgentBlock -> BlockedByPolicy
+    let s4 = &result.plan.steps[3];
+    assert_eq!(s4.gate, PlannedStepGate::BlockedByPolicy);
+    assert!(s4.is_blocked());
+    assert!(s4.agent_safe_commands().is_empty());
+
+    // Bridge to SubagentInput works cleanly for Step 4.3-4.6
+    let subagent_in = s1.to_subagent_input(
+        "del-1",
+        "run-1",
+        "sess-plan-1",
+        Some("pane-1".to_string()),
+        None,
+        None,
+    );
+    assert_eq!(subagent_in.role, SubagentRole::Investigation);
+    assert_eq!(subagent_in.step_index, 1);
+}
+
+#[tokio::test]
+async fn test_task_planner_enforces_20_step_limit_without_truncating_and_forbids_unlimited() {
+    let steps_json: Vec<serde_json::Value> = (1..=21)
+        .map(|i| {
+            serde_json::json!({
+                "role": "investigation",
+                "objective": format!("Inspect item {i}"),
+                "inputs": ["workspace"],
+                "expected_output": format!("Finding {i}"),
+                "candidate_commands": []
+            })
+        })
+        .collect();
+    let oversized_plan = serde_json::json!({
+        "goal_summary": "Oversized 21-step plan",
+        "steps": steps_json
+    })
+    .to_string();
+
+    let backend = MockAgentBackend::new(caps_structured_supported(), vec![Ok(oversized_plan)]);
+    let registry = CapabilityRegistry::new();
+    let routing = AgentModelRouting::single_model(BackendKind::Ollama, "qwen2.5-coder:7b");
+    let analysis = sample_request_analysis_result(RequestIntent::Investigate, true);
+    let input =
+        TaskPlannerInput::from_analysis("Do 21 investigations", analysis.clone(), "sess-20");
+
+    let result = create_task_plan(&backend, &registry, &routing, &input)
+        .await
+        .expect("oversized plan should be returned with explicit limit exceeded status");
+
+    assert_eq!(
+        result.plan.steps.len(),
+        21,
+        "oversized plan must NOT be truncated"
+    );
+    assert!(result.plan.step_limit.exceeded);
+    assert_eq!(result.plan.step_limit.max_steps, 20);
+    assert_eq!(result.plan.step_limit.actual_steps, 21);
+    assert_eq!(result.plan.status, PlanStatus::Stopped);
+    assert_eq!(
+        result.plan.stop_reason,
+        Some(PlanStopReason::StepLimitExceeded {
+            actual_steps: 21,
+            max_steps: 20,
+        })
+    );
+    assert!(!result.plan.can_start_delegation());
+    assert!(result
+        .plan
+        .steps
+        .iter()
+        .all(|s| s.status == PlanStepStatus::Stopped));
+
+    // Unlimited (0) or above hard cap must be rejected upfront
+    for invalid_limit in [0u32, MAX_CONFIGURABLE_STEPS_PER_RUN + 1] {
+        let mut bad_input =
+            TaskPlannerInput::from_analysis("Invalid limit", analysis.clone(), "sess-bad");
+        bad_input.max_steps_per_run = invalid_limit;
+        let err = create_task_plan(&backend, &registry, &routing, &bad_input)
+            .await
+            .expect_err("unlimited or over-cap step limits must be rejected");
+        assert!(matches!(err, AiBackendError::InvalidRequest { .. }));
+    }
+}
+
+#[tokio::test]
+async fn test_task_planner_text_fallback_and_fails_closed_on_malformed_plan() {
+    let registry = CapabilityRegistry::new();
+    let routing = AgentModelRouting::single_model(BackendKind::Ollama, "qwen2.5-coder:7b");
+    let analysis = sample_request_analysis_result(RequestIntent::Analyze, true);
+    let input = TaskPlannerInput::from_analysis("Analyze logs", analysis, "sess-fb");
+
+    // 1. Unsupported StructuredOutput uses Step 3.5 text fallback
+    let valid_fallback = serde_json::json!({
+        "goal_summary": "Analyze logs in text fallback mode",
+        "steps": [{
+            "role": "analysis",
+            "objective": "Inspect log patterns",
+            "inputs": ["recent_terminal_history"],
+            "expected_output": "Error diagnosis",
+            "candidate_commands": []
+        }]
+    })
+    .to_string();
+    let fb_backend = MockAgentBackend::new(caps_structured_unsupported(), vec![Ok(valid_fallback)]);
+    let fb_res = create_task_plan(&fb_backend, &registry, &routing, &input)
+        .await
+        .expect("text fallback should succeed");
+    assert!(matches!(
+        fb_res.execution_mode,
+        PipelineExecutionMode::TextFallback { .. }
+    ));
+    assert!(fb_backend.captured_requests()[0].response_format.is_none());
+    assert!(fb_backend.captured_requests()[0].messages[0]
+        .content
+        .contains("SECURITY & EXECUTION POLICY"));
+
+    // 2. Malformed or schema-invalid outputs fail closed as MalformedModelOutput
+    let malformed_cases = [
+        "Not JSON at all",
+        "<think>unclosed",
+        r#"{"goal_summary":"a","steps":[{"role":"analysis","objective":"o","inputs":[],"expected_output":"e","candidate_commands":[]}]} {"goal_summary":"b","steps":[{"role":"review","objective":"o","inputs":[],"expected_output":"e","candidate_commands":[]}]}"#,
+        r#"{"goal_summary":"  ","steps":[{"role":"analysis","objective":"o","inputs":[],"expected_output":"e","candidate_commands":[]}]}"#,
+        r#"{"goal_summary":"Empty steps","steps":[]}"#,
+        r#"{"goal_summary":"Empty step objective","steps":[{"role":"analysis","objective":"  ","inputs":[],"expected_output":"e","candidate_commands":[]}]}"#,
+        r#"{"goal_summary":"Empty expected output","steps":[{"role":"analysis","objective":"o","inputs":[],"expected_output":"","candidate_commands":[]}]}"#,
+        r#"{"goal_summary":"Unknown role","steps":[{"role":"admin","objective":"o","inputs":[],"expected_output":"e","candidate_commands":[]}]}"#,
+    ];
+
+    for bad_payload in malformed_cases {
+        let bad_backend = MockAgentBackend::new(
+            caps_structured_supported(),
+            vec![Ok(bad_payload.to_string())],
+        );
+        let err = create_task_plan(&bad_backend, &registry, &routing, &input)
+            .await
+            .expect_err("malformed plan must not be adopted");
+        assert!(
+            matches!(err, AiBackendError::MalformedModelOutput { .. }),
+            "expected MalformedModelOutput for '{bad_payload}', got {err:?}"
+        );
+    }
+
+    // 3. ClarificationNeeded analysis is rejected before calling backend
+    let clarify_analysis =
+        sample_request_analysis_result(RequestIntent::ClarificationNeeded, false);
+    let clarify_input =
+        TaskPlannerInput::from_analysis("Unclear request", clarify_analysis, "sess-clarify");
+    let no_call_backend = MockAgentBackend::new(caps_structured_supported(), vec![]);
+    let clarify_err = create_task_plan(&no_call_backend, &registry, &routing, &clarify_input)
+        .await
+        .expect_err("non-plannable analysis must not call planner backend");
+    assert!(matches!(clarify_err, AiBackendError::InvalidRequest { .. }));
+    assert!(no_call_backend.captured_requests().is_empty());
+}
+
+#[test]
+fn test_task_plan_state_transitions_and_loop_decision_types() {
+    let mut plan = TaskPlan {
+        revision: 1,
+        goal_summary: "Run read-only checks".to_string(),
+        status: PlanStatus::Pending,
+        stop_reason: None,
+        step_limit: StepLimitCheck {
+            max_steps: 20,
+            actual_steps: 1,
+            exceeded: false,
+        },
+        steps: vec![PlannedStep {
+            step_index: 1,
+            role: SubagentRole::Investigation,
+            objective: "Check status".to_string(),
+            inputs: vec![],
+            expected_output: "Status".to_string(),
+            evaluated_commands: vec![evaluate_phase4_command_gate("pwd", None)],
+            gate: PlannedStepGate::AllowedAgentSafe,
+            status: PlanStepStatus::Pending,
+            gate_note: None,
+        }],
+    };
+
+    assert!(plan.can_start_delegation());
+    plan.mark_running().unwrap();
+    assert_eq!(plan.status, PlanStatus::Running);
+    plan.mark_completed();
+    assert_eq!(plan.status, PlanStatus::Completed);
+    plan.mark_failed("transient error");
+    assert_eq!(plan.status, PlanStatus::Failed);
+    plan.mark_stopped(PlanStopReason::UserCancelled);
+    assert_eq!(plan.status, PlanStatus::Stopped);
+    assert!(plan.mark_running().is_err());
+
+    let decisions = [
+        PlanLoopDecision::Continue,
+        PlanLoopDecision::Replan {
+            reason: "new error observed".to_string(),
+        },
+        PlanLoopDecision::Stop {
+            reason: PlanStopReason::StepTimeout {
+                step_index: 1,
+                timeout_secs: DEFAULT_STEP_TIMEOUT_SECS,
+            },
+        },
+    ];
+    let serialized = serde_json::to_string(&decisions).unwrap();
+    let roundtrip: Vec<PlanLoopDecision> = serde_json::from_str(&serialized).unwrap();
+    assert_eq!(roundtrip, decisions);
+}
