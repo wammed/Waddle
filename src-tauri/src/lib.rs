@@ -1,3 +1,4 @@
+pub mod agent;
 pub mod ai;
 pub mod ai_backend;
 pub mod clipboard_ops;
