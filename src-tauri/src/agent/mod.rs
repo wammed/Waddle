@@ -1,4 +1,5 @@
 pub mod context;
+pub mod investigation;
 pub mod request_analysis;
 pub mod task_planner;
 pub mod types;
@@ -10,6 +11,12 @@ pub use context::{
     assemble_agent_context, load_history_context_for_agent, resolve_model_context_info_or_fallback,
     AgentContextInput, AgentStepLogContext, AgentStepSummaryContext, AssembledAgentContext,
     DEFAULT_AGENT_SAFETY_POLICY_PROMPT,
+};
+pub use investigation::{
+    investigation_json_schema, run_investigation, validate_investigation_output,
+    AgentSafeCommandExecutor, CollectedReadOnlyArtifact, InvestigationEvidenceItem,
+    InvestigationInput, InvestigationModelOutput, InvestigationResult,
+    MAX_INVESTIGATION_DIR_ENTRIES, MAX_INVESTIGATION_EXCERPT_CHARS, MAX_INVESTIGATION_FILE_BYTES,
 };
 pub use request_analysis::{
     analyze_request, request_analysis_json_schema, validate_request_analysis_output,
