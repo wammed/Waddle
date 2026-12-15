@@ -1,3 +1,4 @@
+pub mod analysis;
 pub mod context;
 pub mod investigation;
 pub mod request_analysis;
@@ -6,6 +7,13 @@ pub mod types;
 
 #[cfg(test)]
 mod tests;
+
+pub use analysis::{
+    analysis_json_schema, clean_and_mask_terminal_output, compress_head_tail_for_budget,
+    run_analysis, serialize_untrusted_json_escaped, validate_analysis_output, AnalysisEvidenceItem,
+    AnalysisInput, AnalysisModelOutput, AnalysisResult, CompressedArtifactReport,
+    CompressionMetadata, TerminalOutputEntry,
+};
 
 pub use context::{
     assemble_agent_context, load_history_context_for_agent, resolve_model_context_info_or_fallback,
