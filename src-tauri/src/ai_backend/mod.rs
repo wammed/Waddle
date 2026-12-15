@@ -5,6 +5,7 @@ pub mod error;
 pub mod ollama;
 pub mod openai_compat;
 pub mod sanitizer;
+pub mod service;
 pub mod settings_api;
 pub mod transport;
 pub mod types;

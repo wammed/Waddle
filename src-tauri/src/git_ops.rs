@@ -94,10 +94,24 @@ pub async fn git_generate_commit_message(
     }
 
     let config = state.config_manager.load();
-    state
-        .ai_client
-        .generate_commit_message(&target_diff, &config.ai)
-        .await
+    let (backend, configured_model) = crate::ai_backend::service::resolve_configured_backend(
+        &config.ai,
+        &state.ai_credential_store,
+    )
+    .map_err(|err| crate::ai_backend::to_user_error(&err).message)?;
+    let model =
+        crate::ai_backend::service::resolve_effective_model(backend.as_ref(), &configured_model)
+            .await
+            .map_err(|err| crate::ai_backend::to_user_error(&err).message)?;
+    crate::ai_backend::service::generate_commit_message_with_backend(
+        backend.as_ref(),
+        &state.ai_capability_registry,
+        &model,
+        &target_diff,
+        &config.ai,
+    )
+    .await
+    .map_err(|err| crate::ai_backend::to_user_error(&err).message)
 }
 
 #[cfg(test)]

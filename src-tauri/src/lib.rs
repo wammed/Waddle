@@ -1,5 +1,4 @@
 pub mod agent;
-pub mod ai;
 pub mod ai_backend;
 pub mod clipboard_ops;
 pub mod command_policy;
@@ -10,13 +9,17 @@ pub mod fs_ops;
 pub mod git_ops;
 pub mod history_store;
 pub mod kitty;
+pub mod project_rules;
 pub mod pty;
 pub mod secret_masker;
 pub mod shell_integration;
 pub mod system;
 
-use ai::{
-    AiClient, ChatMessage, CommandSuggestion, ErrorExplanation, OllamaStatus, TerminalContext,
+use ai_backend::service::{
+    check_ollama_status_for_config, edit_code_with_backend, explain_error_with_backend,
+    generate_command_with_backend, resolve_configured_backend, resolve_effective_model,
+    stream_chat_with_backend, CommandSuggestion, ErrorExplanation, LegacyChatMessage, OllamaStatus,
+    TerminalContext,
 };
 use command_policy::{CommandPolicy, CommandPolicyEvaluation, PolicyAction};
 use config::ConfigManager;
@@ -25,9 +28,10 @@ use history_store::{
     AgentAuditEntry, AiHistoryContext, HistoryQuery, HistoryQueryResult, HistoryStats,
     HistoryStore, LegacySessionHistoryEntry, PruneReport,
 };
+use project_rules::{load_project_rules_info, ProjectRulesInfo};
 use pty::{PtyCreateOptions, PtyManager, PtySessionInfo};
 use shell_integration::{ShellIntegrationManager, ShellIntegrationStatus};
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Emitter, State};
 
 pub use clipboard_ops::*;
 pub use editor_ops::*;
@@ -42,8 +46,8 @@ pub use system::*;
 pub struct AppState {
     pub pty_manager: PtyManager,
     pub config_manager: ConfigManager,
-    pub ai_client: AiClient,
     pub ai_credential_store: ai_backend::AiCredentialStore,
+    pub ai_capability_registry: ai_backend::CapabilityRegistry,
     pub shell_integration_manager: ShellIntegrationManager,
     pub history_store: HistoryStore,
 }
@@ -210,15 +214,31 @@ async fn update_session_cwd(
     state.pty_manager.update_cwd(&session_id, &cwd).await
 }
 
-// --- AI Commands (Legacy Ollama Path; Phase 4 Migration Target) ---
+// --- AI Commands (Unified on ai_backend Pipeline; Step 4.0) ---
+
+async fn resolve_active_ai_backend(
+    state: &AppState,
+    ai_cfg: &config::AiConfig,
+) -> Result<(Box<dyn ai_backend::AiBackend>, String), String> {
+    let (backend, configured_model) =
+        resolve_configured_backend(ai_cfg, &state.ai_credential_store)
+            .map_err(|err| ai_backend::to_user_error(&err).message)?;
+    let model = resolve_effective_model(backend.as_ref(), &configured_model)
+        .await
+        .map_err(|err| ai_backend::to_user_error(&err).message)?;
+    Ok((backend, model))
+}
 
 #[tauri::command]
 async fn check_ollama_status(
     state: State<'_, AppState>,
     endpoint: Option<String>,
 ) -> Result<OllamaStatus, String> {
-    let ep = endpoint.unwrap_or_else(|| "http://localhost:11434".to_string());
-    Ok(state.ai_client.check_ollama_status(&ep).await)
+    let config = state.config_manager.load();
+    Ok(
+        check_ollama_status_for_config(endpoint.as_deref(), &config.ai, &state.ai_credential_store)
+            .await,
+    )
 }
 
 // --- AI Backend Commands (Phase 3 Step 3.6) ---
@@ -291,10 +311,17 @@ async fn generate_command(
     if context.language.is_none() {
         context.language = Some(config.general.language.clone());
     }
-    state
-        .ai_client
-        .generate_command(&prompt, &context, &config.ai)
-        .await
+    let (backend, model) = resolve_active_ai_backend(&state, &config.ai).await?;
+    generate_command_with_backend(
+        backend.as_ref(),
+        &state.ai_capability_registry,
+        &model,
+        &prompt,
+        &context,
+        &config.ai,
+    )
+    .await
+    .map_err(|err| ai_backend::to_user_error(&err).message)
 }
 
 #[tauri::command]
@@ -309,10 +336,19 @@ async fn explain_error(
     if context.language.is_none() {
         context.language = Some(config.general.language.clone());
     }
-    state
-        .ai_client
-        .explain_error(&command, &output, exit_code, &context, &config.ai)
-        .await
+    let (backend, model) = resolve_active_ai_backend(&state, &config.ai).await?;
+    explain_error_with_backend(
+        backend.as_ref(),
+        &state.ai_capability_registry,
+        &model,
+        &command,
+        &output,
+        exit_code,
+        &context,
+        &config.ai,
+    )
+    .await
+    .map_err(|err| ai_backend::to_user_error(&err).message)
 }
 
 #[tauri::command]
@@ -320,17 +356,32 @@ async fn stream_ai_chat(
     app: AppHandle,
     state: State<'_, AppState>,
     chat_id: String,
-    messages: Vec<ChatMessage>,
+    messages: Vec<LegacyChatMessage>,
     mut context: TerminalContext,
 ) -> Result<(), String> {
     let config = state.config_manager.load();
     if context.language.is_none() {
         context.language = Some(config.general.language.clone());
     }
-    state
-        .ai_client
-        .stream_chat(app, chat_id, messages, &context, &config.ai)
-        .await
+    let (backend, model) = resolve_active_ai_backend(&state, &config.ai).await?;
+    let chunk_event = format!("ai-chat-chunk-{chat_id}");
+    let done_event = format!("ai-chat-done-{chat_id}");
+    stream_chat_with_backend(
+        backend.as_ref(),
+        &state.ai_capability_registry,
+        &model,
+        &messages,
+        &context,
+        &config.ai,
+        |delta| {
+            let _ = app.emit(&chunk_event, delta);
+        },
+        || {
+            let _ = app.emit(&done_event, ());
+        },
+    )
+    .await
+    .map_err(|err| ai_backend::to_user_error(&err).message)
 }
 
 #[tauri::command]
@@ -345,16 +396,19 @@ async fn ai_edit_code(
     if context.language.is_none() {
         context.language = Some(config.general.language.clone());
     }
-    state
-        .ai_client
-        .edit_code(
-            &instruction,
-            &code,
-            file_name.as_deref(),
-            &context,
-            &config.ai,
-        )
-        .await
+    let (backend, model) = resolve_active_ai_backend(&state, &config.ai).await?;
+    edit_code_with_backend(
+        backend.as_ref(),
+        &state.ai_capability_registry,
+        &model,
+        &instruction,
+        &code,
+        file_name.as_deref(),
+        &context,
+        &config.ai,
+    )
+    .await
+    .map_err(|err| ai_backend::to_user_error(&err).message)
 }
 
 #[tauri::command]
@@ -362,12 +416,12 @@ fn get_project_rules(
     state: State<'_, AppState>,
     cwd: String,
     lang: Option<String>,
-) -> Result<Option<ai::ProjectRulesInfo>, String> {
+) -> Result<Option<ProjectRulesInfo>, String> {
     let effective_lang = lang.unwrap_or_else(|| {
         let config = state.config_manager.load();
         config.general.language
     });
-    Ok(ai::load_project_rules_info(&cwd, Some(&effective_lang)))
+    Ok(load_project_rules_info(&cwd, Some(&effective_lang)))
 }
 
 // --- Command History Commands ---
@@ -484,8 +538,8 @@ fn kitty_read_file(
 pub fn run() {
     let pty_manager = PtyManager::new();
     let config_manager = ConfigManager::new();
-    let ai_client = AiClient::new();
     let ai_credential_store = ai_backend::AiCredentialStore::new();
+    let ai_capability_registry = ai_backend::CapabilityRegistry::new();
     let shell_integration_manager = ShellIntegrationManager::new();
     let history_store = HistoryStore::open_default();
     let startup_cfg = config_manager.load();
@@ -498,8 +552,8 @@ pub fn run() {
     let state = AppState {
         pty_manager,
         config_manager,
-        ai_client,
         ai_credential_store,
+        ai_capability_registry,
         shell_integration_manager,
         history_store,
     };

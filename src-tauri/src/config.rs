@@ -374,7 +374,7 @@ impl ConfigManager {
         {
             let _ = fs::set_permissions(&config_dir, fs::Permissions::from_mode(0o700));
         }
-        crate::ai::ensure_global_rules(&config_dir);
+        crate::project_rules::ensure_global_rules(&config_dir);
         Self {
             config_path: config_dir.join("config.json"),
             config_dir,
