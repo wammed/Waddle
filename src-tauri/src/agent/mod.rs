@@ -2,6 +2,7 @@ pub mod analysis;
 pub mod context;
 pub mod investigation;
 pub mod request_analysis;
+pub mod review;
 pub mod task_planner;
 pub mod types;
 
@@ -30,6 +31,11 @@ pub use request_analysis::{
     analyze_request, request_analysis_json_schema, validate_request_analysis_output,
     ExtractedRequestInfo, RequestAnalysisInput, RequestAnalysisOutput, RequestAnalysisResult,
     RequestIntent, TaskComplexity,
+};
+pub use review::{
+    map_verdict_to_loop_decision, review_json_schema, run_review, validate_review_output,
+    DiscrepancyCategory, ReviewDiscrepancy, ReviewEvidenceItem, ReviewInput, ReviewModelOutput,
+    ReviewResult, ReviewVerdict,
 };
 pub use task_planner::{
     create_task_plan, task_plan_json_schema, validate_task_plan_model_output, PlanLoopDecision,
