@@ -121,6 +121,7 @@ export function useTerminalTabs({ isFileTreeOpen }: UseTerminalTabsOptions) {
         sessionId: pty.id,
         cwd: pty.cwd,
         title: 'bash',
+        shellIntegration: pty.shell_integration,
         gitStatus: {
           is_repo: false,
           modified_count: 0,
@@ -286,6 +287,7 @@ export function useTerminalTabs({ isFileTreeOpen }: UseTerminalTabsOptions) {
               sessionId: pty.id,
               cwd: pty.cwd,
               title: 'bash',
+              shellIntegration: pty.shell_integration,
               gitStatus: {
                 is_repo: false,
                 modified_count: 0,
@@ -477,6 +479,7 @@ export function useTerminalTabs({ isFileTreeOpen }: UseTerminalTabsOptions) {
                   sessionId: pty.id,
                   cwd: pty.cwd,
                   title: savedPane.title || 'bash',
+                  shellIntegration: pty.shell_integration,
                   gitStatus: {
                     is_repo: false,
                     modified_count: 0,
@@ -601,6 +604,7 @@ export function useTerminalTabs({ isFileTreeOpen }: UseTerminalTabsOptions) {
         sessionId: pty.id,
         cwd: pty.cwd,
         title: 'bash',
+        shellIntegration: pty.shell_integration,
         gitStatus: {
           is_repo: false,
           modified_count: 0,

@@ -9,8 +9,9 @@ import {
   ShieldAlert,
   ShieldCheck,
   BookOpen,
+  Terminal,
 } from 'lucide-react';
-import { AppConfig, GitStatus, SystemInfo, ProjectRulesInfo } from '../types';
+import { AppConfig, GitStatus, SystemInfo, ProjectRulesInfo, ShellIntegrationStatus } from '../types';
 import { useI18n } from '../i18n';
 import { TauriApi } from '../services/tauriApi';
 
@@ -19,6 +20,7 @@ interface StatusBarProps {
   gitStatus: GitStatus;
   config: AppConfig;
   systemInfo: SystemInfo | null;
+  shellIntegration?: ShellIntegrationStatus;
   onOpenAiCommand: () => void;
   onOpenSettings: () => void;
   onToggleGitPopover?: () => void;
@@ -26,11 +28,70 @@ interface StatusBarProps {
   isAiActive?: boolean;
 }
 
+export interface ShellIntegrationBadgeInfo {
+  label: string;
+  color: string;
+  tooltip: string;
+}
+
+export function getShellIntegrationBadgeInfo(
+  config: AppConfig,
+  shellIntegration?: ShellIntegrationStatus
+): ShellIntegrationBadgeInfo {
+  const configuredMode = config.terminal?.shell_integration ?? 'auto';
+  if (configuredMode === 'off') {
+    return {
+      label: 'Shell: Off',
+      color: '#94a3b8',
+      tooltip: 'Shell Integration: Off (設定で無効化中 / クリックで設定)',
+    };
+  }
+
+  if (!shellIntegration) {
+    return {
+      label: 'Shell: Auto',
+      color: '#94a3b8',
+      tooltip: 'Shell Integration: Auto (セッション待機中)',
+    };
+  }
+
+  const shellLabel = shellIntegration.shell_kind.toUpperCase();
+  const reasonSuffix = shellIntegration.reason ? ` - ${shellIntegration.reason}` : '';
+
+  switch (shellIntegration.state) {
+    case 'active':
+      return {
+        label: 'Shell: Active',
+        color: '#a6e3a1',
+        tooltip: `Shell Integration: Active (${shellLabel})${reasonSuffix}`,
+      };
+    case 'disabled':
+      return {
+        label: 'Shell: Off',
+        color: '#94a3b8',
+        tooltip: `Shell Integration: Disabled (${shellLabel})${reasonSuffix}`,
+      };
+    case 'unsupported':
+      return {
+        label: 'Shell: Unsupported',
+        color: '#f9e2af',
+        tooltip: `Shell Integration: Unsupported (${shellLabel})${reasonSuffix}`,
+      };
+    case 'fallback':
+      return {
+        label: 'Shell: Fallback',
+        color: '#f9e2af',
+        tooltip: `Shell Integration: Fallback (${shellLabel})${reasonSuffix}`,
+      };
+  }
+}
+
 export const StatusBar: React.FC<StatusBarProps> = ({
   cwd,
   gitStatus,
   config,
   systemInfo,
+  shellIntegration,
   onOpenAiCommand,
   onOpenSettings,
   onToggleGitPopover,
@@ -164,6 +225,23 @@ export const StatusBar: React.FC<StatusBarProps> = ({
       </div>
 
       <div className="statusbar-right">
+        {/* Shell Integration Status Indicator (D-A1) */}
+        {(() => {
+          const badge = getShellIntegrationBadgeInfo(config, shellIntegration);
+          return (
+            <div
+              className="status-item"
+              data-testid="statusbar-shell-integration"
+              onClick={onOpenSettings}
+              title={badge.tooltip}
+              style={{ color: badge.color, gap: '4px', cursor: 'pointer' }}
+            >
+              <Terminal size={12} />
+              <span style={{ fontSize: '11px' }}>{badge.label}</span>
+            </div>
+          );
+        })()}
+
         {/* Secret Masking Indicator */}
         {config.terminal?.mask_secrets !== false && (
           <div

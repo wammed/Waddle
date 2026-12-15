@@ -648,8 +648,8 @@ Waddle's local AI subsystem (`Ctrl+K` command generator, error diagnostic watchd
 
 ```mermaid
 flowchart TD
-    Cwd["Working Directory (e.g., Rooney/src/components)"] --> CheckProject["1. Ancestor Traversal (Up to 12 levels / .git root)"]
-    CheckProject -->|"Found: Rooney/.waddle/"| ProjectRules["[Top Priority] Project-Specific Rules Active\n(Rooney/.waddle/rules.md / rules_ja.md)"]
+    Cwd["Working Directory (e.g., my-app/src/components)"] --> CheckProject["1. Ancestor Traversal (Up to 12 levels / .git root)"]
+    CheckProject -->|"Found: my-app/.waddle/"| ProjectRules["[Top Priority] Project-Specific Rules Active\n(my-app/.waddle/rules.md / rules_ja.md)"]
     CheckProject -->|"Not Found (outside repo e.g., cd ~)"| CheckGlobal["2. Global Common Directory Search\n(~/.config/waddle/)"]
     CheckGlobal --> GlobalRules["[Fallback] Global Common Rules Active\n(~/.config/waddle/rules.md / rules_ja.md)"]
     
@@ -660,11 +660,11 @@ flowchart TD
 #### 1. Two-Tier Hierarchical Discovery
 1. **Tier 1 (Top Priority): Project-Specific Rules (`<PROJECT_ROOT>/.waddle/`)**:
    - Traverses upwards from current directory up to 12 ancestor levels or the Git repository root (`.git`).
-   - **Concrete Example (Project `Rooney`)**:
-     - Place your project-specific rules in the project root at `Rooney/.waddle/`:
-       - English locales (`en-US`, `en-GB`): `Rooney/.waddle/rules.md`
-       - Japanese locale (`ja`): `Rooney/.waddle/rules_ja.md`
-     - Even when working inside deep subdirectories (e.g. `cd Rooney/src/components`), **Waddle automatically walks up ancestors and resolves `Rooney/.waddle/rules.md`**, ensuring project constraints are never lost while moving around inside the codebase.
+   - **Concrete Example (Project `my-app`)**:
+     - Place your project-specific rules in the project root at `my-app/.waddle/`:
+       - English locales (`en-US`, `en-GB`): `my-app/.waddle/rules.md`
+       - Japanese locale (`ja`): `my-app/.waddle/rules_ja.md`
+     - Even when working inside deep subdirectories (e.g. `cd my-app/src/components`), **Waddle automatically walks up ancestors and resolves `my-app/.waddle/rules.md`**, ensuring project constraints are never lost while moving around inside the codebase.
 2. **Tier 2 (Fallback & Default): Global Common Rules (`~/.config/waddle/`)**:
    - When navigating outside any repository (e.g. `cd ~` or `/tmp`), or inside projects without `.waddle/`, **Waddle automatically loads global common rules from `~/.config/waddle/`**:
      - English locales: `~/.config/waddle/rules.md`

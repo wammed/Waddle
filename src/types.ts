@@ -1,10 +1,68 @@
+export type AiBackendKind = 'ollama' | 'openai_compatible';
+
+export type AiBackendConnectionState =
+  | 'connected'
+  | 'disconnected'
+  | 'unauthorized'
+  | 'policy_blocked'
+  | 'error';
+
+export type AiAuthStatus =
+  | { status: 'not_required' }
+  | { status: 'configured'; scheme: 'none' | 'bearer' | 'api_key_header' }
+  | { status: 'missing_required' }
+  | { status: 'rejected'; reason: string };
+
+export interface AiBackendModelInfo {
+  id: string;
+  display_name?: string | null;
+  context_length?: number | null;
+  parameter_size?: string | null;
+  quantization?: string | null;
+  owned_by?: string | null;
+}
+
+export interface AiBackendErrorInfo {
+  code: string;
+  message: string;
+  retryable: boolean;
+}
+
+export interface AiBackendStatusPayload {
+  backend: AiBackendKind;
+  endpoint: string;
+  state: AiBackendConnectionState;
+  latency_ms?: number | null;
+  server_version?: string | null;
+  models: AiBackendModelInfo[];
+  auth_status: AiAuthStatus;
+  error?: AiBackendErrorInfo | null;
+  legacy_localhost_detected: boolean;
+}
+
 export interface AiConfig {
-  provider: 'ollama';
+  provider: AiBackendKind;
   ollama_endpoint: string;
   ollama_model: string;
+  openai_compat_endpoint?: string;
+  openai_compat_model?: string;
   temperature: number;
   custom_system_prompt?: string;
   enable_project_rules?: boolean;
+}
+
+export type ShellIntegrationMode = 'auto' | 'off';
+
+export type ShellKind = 'bash' | 'zsh' | 'fish' | 'unsupported';
+
+export type ShellIntegrationState = 'active' | 'disabled' | 'unsupported' | 'fallback';
+
+export interface ShellIntegrationStatus {
+  mode: ShellIntegrationMode;
+  shell_kind: ShellKind;
+  state: ShellIntegrationState;
+  script_dir?: string | null;
+  reason?: string | null;
 }
 
 export interface TerminalConfig {
@@ -21,6 +79,7 @@ export interface TerminalConfig {
   background_blur?: number;
   mask_secrets?: boolean;
   watchdog_auto_analyze?: boolean;
+  shell_integration?: ShellIntegrationMode;
 }
 
 export interface SessionCommandRecord {
@@ -57,6 +116,12 @@ export interface EditorConfig {
   autosave: boolean;
 }
 
+export interface HistoryConfig {
+  retention_days: number;
+  max_size_mb: number;
+  max_records: number;
+}
+
 export interface AppConfig {
   general?: GeneralConfig;
   ai: AiConfig;
@@ -64,6 +129,7 @@ export interface AppConfig {
   git?: GitConfig;
   kitty_graphics?: KittyGraphicsConfig;
   editor?: EditorConfig;
+  history?: HistoryConfig;
 }
 
 export interface EditorOpenResult {
@@ -122,6 +188,7 @@ export interface PtySessionInfo {
   pid: number;
   shell: string;
   cwd: string;
+  shell_integration?: ShellIntegrationStatus;
 }
 
 export interface GitFileEntry {
@@ -213,6 +280,7 @@ export interface TerminalPaneInfo {
   cwd: string;
   title: string;
   gitStatus: GitStatus;
+  shellIntegration?: ShellIntegrationStatus;
   lastCommand?: string;
   lastExitCode?: number;
   lastOutput?: string;
@@ -273,3 +341,181 @@ export interface DirectoryListing {
   total_count: number;
   has_more: boolean;
 }
+
+// Phase 2 (Step 2.1): Common execution, history, and terminal event contract types
+export type ExecutionSource = 'user' | 'pipeline' | 'agent';
+
+export type ExecutionCommandOrigin =
+  | 'osc633'
+  | 'osc133_cmdline_url'
+  | 'input_tracking'
+  | 'agent';
+
+export type CommandState =
+  | 'pending'
+  | 'running'
+  | 'completed'
+  | 'failed'
+  | 'interrupted'
+  | 'unknown';
+
+export type TrustLevel = 'confirmed' | 'inferred' | 'unknown';
+
+export type MeasurementProvenance = 'osc' | 'manual' | 'os_exit';
+
+export type TerminalEventKind =
+  | 'prompt_start'
+  | 'command_input'
+  | 'command_start'
+  | 'command_end'
+  | 'cwd_changed'
+  | 'osc_inconsistency'
+  | 'shell_fallback'
+  | 'process_exit';
+
+export interface CommandRequest {
+  request_id: string;
+  source: ExecutionSource;
+  session_id: string;
+  pane_id: string;
+  run_id?: string | null;
+  step_index?: number | null;
+  raw_command: string;
+  cwd: string;
+  approval_ticket_id?: string | null;
+}
+
+export interface CommandResult {
+  request_id: string;
+  status: CommandState;
+  exit_code?: number | null;
+  trust: TrustLevel;
+  provenance: MeasurementProvenance;
+  output_masked: string;
+  output_truncated: boolean;
+  duration_ms?: number | null;
+}
+
+export interface ExecutionRecord {
+  id: string;
+  pane_id: string;
+  terminal_id: string;
+  session_id: string;
+  source: ExecutionSource;
+  agent_run_id?: string | null;
+  command?: string | null;
+  masked_command?: string | null;
+  command_origin: ExecutionCommandOrigin;
+  status: CommandState;
+  trust: TrustLevel;
+  related_events: string[];
+  cwd: string;
+  started_at?: number | null;
+  finished_at?: number | null;
+  exit_code?: number | null;
+  output: string;
+  truncated: boolean;
+  osc133: boolean;
+  inconsistent: boolean;
+  inconsistency_reason?: string | null;
+}
+
+export interface TerminalEvent {
+  id: string;
+  kind: TerminalEventKind;
+  terminal_id: string;
+  session_id: string;
+  pane_id: string;
+  command_id?: string | null;
+  timestamp_ms: number;
+  exit_code?: number | null;
+  cwd?: string | null;
+  trust: TrustLevel;
+  detail?: string | null;
+}
+
+// Phase 2 (Step 2.3): SQLite command history & agent audit log IPC contract types
+export interface HistoryQuery {
+  session_id?: string | null;
+  pane_id?: string | null;
+  source?: ExecutionSource | null;
+  status?: CommandState | null;
+  search?: string | null;
+  limit?: number | null;
+  offset?: number | null;
+}
+
+export interface HistoryQueryResult {
+  records: ExecutionRecord[];
+  total_count: number;
+  has_more: boolean;
+}
+
+export interface HistoryStats {
+  total_records: number;
+  audit_records: number;
+  db_size_bytes: number;
+  recovered_from_corruption: boolean;
+}
+
+export interface AgentAuditEntry {
+  id: string;
+  run_id: string;
+  step_index: number;
+  command_masked: string;
+  policy_action: string;
+  policy_reason: string;
+  approval_status: string;
+  exit_code?: number | null;
+  created_at: number;
+}
+
+// Phase 2 (Step 2.5): History retention, pruning, legacy migration, and scoped AI context
+export interface PruneReport {
+  expired_deleted: number;
+  fifo_deleted: number;
+  vacuumed: boolean;
+}
+
+export interface LegacySessionHistoryEntry {
+  id: string;
+  command: string;
+  cwd: string;
+  timestamp: number;
+  duration_ms?: number | null;
+  exit_code?: number | null;
+  output_snippet?: string | null;
+  pane_id?: string | null;
+}
+
+export interface AiHistoryMetadataItem {
+  id: string;
+  session_id: string;
+  pane_id: string;
+  command_masked: string;
+  cwd: string;
+  status: CommandState;
+  exit_code?: number | null;
+  trust: TrustLevel;
+  started_at?: number | null;
+  finished_at?: number | null;
+  duration_ms?: number | null;
+}
+
+export interface AiHistoryOutputItem {
+  command_id: string;
+  command_masked: string;
+  status: CommandState;
+  exit_code?: number | null;
+  trust: TrustLevel;
+  output_compressed: string;
+  output_truncated: boolean;
+}
+
+export interface AiHistoryContext {
+  session_id: string;
+  pane_id?: string | null;
+  recent_commands: AiHistoryMetadataItem[];
+  recent_outputs: AiHistoryOutputItem[];
+}
+

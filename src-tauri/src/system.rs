@@ -13,6 +13,25 @@ pub struct SystemInfo {
     pub user: String,
 }
 
+pub fn resolve_local_hostname() -> String {
+    resolve_local_hostname_from(
+        Path::new("/proc/sys/kernel/hostname"),
+        Path::new("/etc/hostname"),
+    )
+}
+
+fn resolve_local_hostname_from(proc_hostname_path: &Path, etc_hostname_path: &Path) -> String {
+    for candidate in [proc_hostname_path, etc_hostname_path] {
+        if let Ok(content) = std::fs::read_to_string(candidate) {
+            let trimmed = content.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    "localhost".to_string()
+}
+
 #[tauri::command]
 pub fn get_system_info() -> SystemInfo {
     let os = std::fs::read_to_string("/etc/os-release")
@@ -35,9 +54,7 @@ pub fn get_system_info() -> SystemInfo {
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|_| "Unknown Kernel".to_string());
 
-    let hostname = std::fs::read_to_string("/etc/hostname")
-        .map(|s| s.trim().to_string())
-        .unwrap_or_else(|_| "localhost".to_string());
+    let hostname = resolve_local_hostname();
 
     let default_shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string());
     let user = std::env::var("USER").unwrap_or_else(|_| "user".to_string());
@@ -135,7 +152,13 @@ pub fn get_config(state: State<'_, AppState>) -> AppConfig {
 
 #[tauri::command]
 pub fn save_config(state: State<'_, AppState>, config: AppConfig) -> Result<(), String> {
-    state.config_manager.save(&config)
+    state.config_manager.save(&config)?;
+    let normalized = config.history.normalized();
+    state
+        .history_store
+        .set_retention_policy((&normalized).into());
+    let _ = state.history_store.prune_expired_and_oversized();
+    Ok(())
 }
 
 #[tauri::command]
@@ -193,5 +216,42 @@ pub fn log_kitty_debug(msg: String) {
         {
             let _ = writeln!(f, "{}", trimmed);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    #[test]
+    fn test_resolve_local_hostname_prefers_proc_and_falls_back() {
+        let dir = std::env::temp_dir().join(format!("waddle_sys_test_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let proc_path = dir.join("proc_hostname");
+        let etc_path = dir.join("etc_hostname");
+
+        // Missing both -> localhost
+        assert_eq!(
+            resolve_local_hostname_from(&proc_path, &etc_path),
+            "localhost"
+        );
+
+        // Empty proc + populated etc -> etc
+        std::fs::write(&proc_path, "   \n").unwrap();
+        std::fs::write(&etc_path, "etc-host\n").unwrap();
+        assert_eq!(
+            resolve_local_hostname_from(&proc_path, &etc_path),
+            "etc-host"
+        );
+
+        // Populated proc overrides etc (runtime hostname priority)
+        std::fs::write(&proc_path, "runtime-host\n").unwrap();
+        assert_eq!(
+            resolve_local_hostname_from(&proc_path, &etc_path),
+            "runtime-host"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

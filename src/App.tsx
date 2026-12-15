@@ -4,19 +4,18 @@ import { TerminalPane } from './components/TerminalPane';
 import { StatusBar } from './components/StatusBar';
 import { AiCommandModal } from './components/AiCommandModal';
 import { AiErrorBanner } from './components/AiErrorBanner';
-import { AiSidebar } from './components/AiSidebar';
+import { AiSidebar, CopilotTab } from './components/AiSidebar';
 import { EditorPane } from './components/EditorPane';
 import { FileTreeSidebar } from './components/FileTreeSidebar';
 import { GitQuickPopover } from './components/GitQuickPopover';
 import { GitDiffModal } from './components/GitDiffModal';
 import { SettingsModal } from './components/SettingsModal';
-import { TestPlanModal } from './components/TestPlanModal';
-import { SessionTimelineModal } from './components/SessionTimelineModal';
 import { PipelineBuilderModal } from './components/PipelineBuilderModal';
 import { RichPreviewModal } from './components/RichPreviewModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { AppConfig, SystemInfo, TerminalContext } from './types';
 import { TauriApi } from './services/tauriApi';
+import { migrateLegacySessionHistoryToSqlite } from './services/sessionHistory';
 import { THEMES, hexToRgbString } from './theme';
 import { convertFileSrc } from '@tauri-apps/api/core';
 import waddleWallpaper from './assets/waddle-wallpaper.png';
@@ -30,8 +29,10 @@ const DEFAULT_CONFIG: AppConfig = {
   },
   ai: {
     provider: 'ollama',
-    ollama_endpoint: 'http://localhost:11434',
+    ollama_endpoint: 'http://127.0.0.1:11434',
     ollama_model: 'llama3.2',
+    openai_compat_endpoint: 'http://127.0.0.1:1234/v1',
+    openai_compat_model: '',
     temperature: 0.2,
   },
   terminal: {
@@ -45,10 +46,16 @@ const DEFAULT_CONFIG: AppConfig = {
     background_image: 'preset_cyberpunk',
     background_opacity: 0.85,
     background_blur: 0,
+    shell_integration: 'auto',
   },
   git: {
     enabled: true,
     restrict_to_github: true,
+  },
+  history: {
+    retention_days: 30,
+    max_size_mb: 50,
+    max_records: 10000,
   },
 };
 
@@ -85,12 +92,11 @@ export function App() {
   const [isAiSidebarOpen, setIsAiSidebarOpen] = useState(false);
   const [isEditorOpen, setIsEditorOpen] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
-  const [isTestPlanOpen, setIsTestPlanOpen] = useState(false);
   const [isFileTreeOpen, setIsFileTreeOpen] = useState(true);
   const [targetEditorFile, setTargetEditorFile] = useState<string | null>(null);
 
-  // New Modals: Timeline, Pipeline Builder, Rich Preview
-  const [isTimelineOpen, setIsTimelineOpen] = useState(false);
+  // Copilot active tab & New Modals: Pipeline Builder, Rich Preview
+  const [copilotTab, setCopilotTab] = useState<CopilotTab>('chat');
   const [isPipelineBuilderOpen, setIsPipelineBuilderOpen] = useState(false);
   const [richPreviewState, setRichPreviewState] = useState<{
     isOpen: boolean;
@@ -104,25 +110,18 @@ export function App() {
     content: '',
   });
 
-  const openedFromSettingsRef = useRef(false);
-
   const handleCloseAiCommand = useCallback(() => setIsAiCommandOpen(false), []);
   const handleCloseSettings = useCallback(() => setIsSettingsOpen(false), []);
-  const handleCloseTestPlan = useCallback(() => {
-    setIsTestPlanOpen(false);
-    if (openedFromSettingsRef.current) {
-      openedFromSettingsRef.current = false;
-      setIsSettingsOpen(true);
+  const handleOpenHistoryTab = useCallback(() => {
+    if (isAiSidebarOpen && copilotTab === 'history') {
+      setIsAiSidebarOpen(false);
+    } else {
+      setCopilotTab('history');
+      setIsAiSidebarOpen(true);
     }
-  }, []);
-  const handleCloseTimeline = useCallback(() => setIsTimelineOpen(false), []);
+  }, [isAiSidebarOpen, copilotTab]);
   const handleClosePipelineBuilder = useCallback(() => setIsPipelineBuilderOpen(false), []);
   const handleCloseRichPreview = useCallback(() => setRichPreviewState((prev) => ({ ...prev, isOpen: false })), []);
-  const handleOpenTestPlan = useCallback(() => {
-    openedFromSettingsRef.current = true;
-    setIsSettingsOpen(false);
-    setIsTestPlanOpen(true);
-  }, []);
 
   const handleRichPreview = useCallback(async (filePath: string, fileName: string, content?: string) => {
     let fileContent = content;
@@ -239,7 +238,7 @@ export function App() {
     setIsEditorOpen,
     setIsFileTreeOpen,
     setIsSettingsOpen,
-    setIsTimelineOpen,
+    onOpenHistoryTab: handleOpenHistoryTab,
     setIsPipelineBuilderOpen,
   });
 
@@ -277,6 +276,7 @@ export function App() {
         ]);
         handleUpdateConfig(loadedConfig);
         setSystemInfo(sysInfo);
+        void migrateLegacySessionHistoryToSqlite().catch(() => {});
       } catch (err) {
         console.warn('Init fetch failed:', err);
       }
@@ -358,7 +358,7 @@ export function App() {
           onToggleFileTree={() => setIsFileTreeOpen((prev) => !prev)}
           onOpenSettings={() => setIsSettingsOpen(true)}
           onRefreshAll={handleFullWorkspaceRefresh}
-          onOpenTimeline={() => setIsTimelineOpen(true)}
+          onOpenHistory={handleOpenHistoryTab}
           onOpenPipelineBuilder={() => setIsPipelineBuilderOpen(true)}
           isEditorOpen={isEditorOpen}
           isAiSidebarOpen={isAiSidebarOpen}
@@ -454,6 +454,7 @@ export function App() {
                   tab={tab}
                   config={config}
                   isActive={tab.id === activeTabId}
+                  localHostname={systemInfo?.hostname ?? null}
                   onSelectPane={handleSelectPane}
                   onClosePane={handleClosePane}
                   onToggleZoomPane={handleToggleZoomPane}
@@ -481,13 +482,17 @@ export function App() {
             onRichPreview={handleRichPreview}
           />
 
-          {/* AI Sidebar (Copilot) */}
+          {/* AI Sidebar (Copilot — 430px 4-tab layout per D-A4) */}
           <AiSidebar
             isOpen={isAiSidebarOpen}
             onClose={() => setIsAiSidebarOpen(false)}
             context={currentAiContext}
             onInsertCommand={handleInsertCommand}
             onExecuteCommand={handleExecuteCommand}
+            activeTab={copilotTab}
+            onTabChange={setCopilotTab}
+            activeSessionId={(activePane || activeTab?.panes[0])?.sessionId}
+            onOpenPipelineBuilder={() => setIsPipelineBuilderOpen(true)}
           />
         </main>
 
@@ -504,6 +509,7 @@ export function App() {
         }
         config={config}
         systemInfo={systemInfo}
+        shellIntegration={activePane?.shellIntegration}
         onOpenAiCommand={() => setIsAiCommandOpen(true)}
         onOpenSettings={() => setIsSettingsOpen(true)}
         onToggleGitPopover={() => setIsGitPopoverOpen((prev) => !prev)}
@@ -564,25 +570,6 @@ export function App() {
           onClose={handleCloseSettings}
           config={config}
           onSaveConfig={handleUpdateConfig}
-          onOpenTestPlan={handleOpenTestPlan}
-        />
-      )}
-
-      {/* Test Verification Form Modal */}
-      {isTestPlanOpen && (
-        <TestPlanModal
-          isOpen={isTestPlanOpen}
-          onClose={handleCloseTestPlan}
-        />
-      )}
-
-      {/* Session Command Timeline Modal (Ctrl+Shift+H) */}
-      {isTimelineOpen && (
-        <SessionTimelineModal
-          isOpen={isTimelineOpen}
-          onClose={handleCloseTimeline}
-          onRunCommand={handleExecuteCommand}
-          theme={config.terminal.theme}
         />
       )}
 

@@ -41,7 +41,7 @@ pub struct EditorSaveResult {
 }
 
 /// Convert a canonical path to an autosave cache filename.
-/// Example: /home/susie/.config/fish/config.fish -> %home%susie%.config%fish%config.fish
+/// Example: /home/user/.config/fish/config.fish -> %home%user%.config%fish%config.fish
 pub fn path_to_autosave_filename(canonical_path: &Path) -> String {
     let s = canonical_path.to_string_lossy();
     s.replace('/', "%")
@@ -311,11 +311,7 @@ pub fn is_shell_config(canonical_path: &Path, home_dir: &Path) -> bool {
     }
 
     // 3. Dotfile naming convention (.bash_* or .zsh_*)
-    if file_name.starts_with(".bash_") || file_name.starts_with(".zsh_") {
-        return true;
-    }
-
-    false
+    file_name.starts_with(".bash_") || file_name.starts_with(".zsh_")
 }
 
 /// Validate if the current process is running as root (prohibited inside editor).

@@ -1,3 +1,6 @@
+use crate::shell_integration::{
+    ShellIntegrationManager, ShellIntegrationMode, ShellIntegrationState, ShellIntegrationStatus,
+};
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -16,6 +19,15 @@ pub struct PtySessionInfo {
     pub pid: u32,
     pub shell: String,
     pub cwd: String,
+    pub shell_integration: ShellIntegrationStatus,
+}
+
+#[derive(Debug, Clone)]
+pub struct PtyCreateOptions {
+    pub rows: u16,
+    pub cols: u16,
+    pub cwd: Option<String>,
+    pub shell: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
@@ -52,6 +64,8 @@ struct Session {
     alive: Arc<AtomicBool>,
     last_known_cwd: String,
     shell: String,
+    shell_integration_status: ShellIntegrationStatus,
+    shell_integration_nonce: Option<String>,
     start_tx: Arc<parking_lot::Mutex<Option<std::sync::mpsc::Sender<()>>>>,
     interrupt_requested: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
@@ -407,13 +421,17 @@ impl PtyManager {
     pub async fn create_pty(
         &self,
         app: AppHandle,
-        rows: u16,
-        cols: u16,
-        cwd: Option<String>,
-        shell: Option<String>,
+        opts: PtyCreateOptions,
+        shell_integration_manager: &ShellIntegrationManager,
+        shell_integration_mode: ShellIntegrationMode,
     ) -> Result<PtySessionInfo, String> {
-        self.create_pty_internal(Some(app), rows, cols, cwd, shell)
-            .await
+        self.create_pty_internal(
+            Some(app),
+            opts,
+            shell_integration_manager,
+            shell_integration_mode,
+        )
+        .await
     }
 
     pub async fn create_pty_headless(
@@ -423,17 +441,34 @@ impl PtyManager {
         cwd: Option<String>,
         shell: Option<String>,
     ) -> Result<PtySessionInfo, String> {
-        self.create_pty_internal(None, rows, cols, cwd, shell).await
+        let mgr = ShellIntegrationManager::new();
+        self.create_pty_internal(
+            None,
+            PtyCreateOptions {
+                rows,
+                cols,
+                cwd,
+                shell,
+            },
+            &mgr,
+            ShellIntegrationMode::Auto,
+        )
+        .await
     }
 
     pub async fn create_pty_internal(
         &self,
         app: Option<AppHandle>,
-        rows: u16,
-        cols: u16,
-        cwd: Option<String>,
-        shell: Option<String>,
+        opts: PtyCreateOptions,
+        shell_integration_manager: &ShellIntegrationManager,
+        shell_integration_mode: ShellIntegrationMode,
     ) -> Result<PtySessionInfo, String> {
+        let PtyCreateOptions {
+            rows,
+            cols,
+            cwd,
+            shell,
+        } = opts;
         let pty_system = native_pty_system();
         let pixel_width = cols.saturating_mul(9);
         let pixel_height = rows.saturating_mul(18);
@@ -456,17 +491,57 @@ impl PtyManager {
             _ => dirs::home_dir().unwrap_or_else(|| PathBuf::from("/")),
         };
 
-        let mut cmd = CommandBuilder::new(&shell_cmd);
-        cmd.cwd(&target_cwd);
-        cmd.env("TERM", "xterm-kitty");
-        cmd.env("COLORTERM", "truecolor");
-        cmd.env("WADDLE_TERMINAL", "1");
-        cmd.env("KITTY_WINDOW_ID", "1");
+        let mut launch_plan =
+            shell_integration_manager.prepare_launch(&shell_cmd, shell_integration_mode);
 
-        let child = pair
-            .slave
-            .spawn_command(cmd)
-            .map_err(|e| format!("Failed to spawn shell: {}", e))?;
+        let build_cmd = |plan: Option<&crate::shell_integration::ShellLaunchPlan>| {
+            let mut cmd = CommandBuilder::new(&shell_cmd);
+            cmd.cwd(&target_cwd);
+            cmd.env("TERM", "xterm-kitty");
+            cmd.env("COLORTERM", "truecolor");
+            cmd.env("WADDLE_TERMINAL", "1");
+            cmd.env("KITTY_WINDOW_ID", "1");
+            if let Some(p) = plan {
+                for arg in &p.args {
+                    cmd.arg(arg);
+                }
+                for (k, v) in &p.env_set {
+                    cmd.env(k, v);
+                }
+                for k in &p.env_remove {
+                    cmd.env_remove(k);
+                }
+            }
+            cmd
+        };
+
+        let child = if launch_plan.status.state == ShellIntegrationState::Active {
+            match pair.slave.spawn_command(build_cmd(Some(&launch_plan))) {
+                Ok(c) => c,
+                Err(first_err) => {
+                    eprintln!(
+                        "[ShellIntegration] Integrated spawn failed ({}), retrying plain shell",
+                        first_err
+                    );
+                    launch_plan.args.clear();
+                    launch_plan.env_set.clear();
+                    launch_plan.env_remove.clear();
+                    launch_plan.nonce = None;
+                    launch_plan.status.state = ShellIntegrationState::Fallback;
+                    launch_plan.status.reason = Some(format!(
+                        "Integrated launch failed, fell back to plain shell: {}",
+                        first_err
+                    ));
+                    pair.slave
+                        .spawn_command(build_cmd(None))
+                        .map_err(|e| format!("Failed to spawn shell: {}", e))?
+                }
+            }
+        } else {
+            pair.slave
+                .spawn_command(build_cmd(None))
+                .map_err(|e| format!("Failed to spawn shell: {}", e))?
+        };
 
         let pid = child.process_id().unwrap_or(0);
         let id = Uuid::new_v4().to_string();
@@ -643,6 +718,8 @@ impl PtyManager {
             alive,
             last_known_cwd: target_cwd.to_string_lossy().to_string(),
             shell: shell_cmd.clone(),
+            shell_integration_status: launch_plan.status.clone(),
+            shell_integration_nonce: launch_plan.nonce,
             start_tx,
             interrupt_requested,
             paused,
@@ -653,10 +730,57 @@ impl PtyManager {
             pid,
             shell: shell_cmd,
             cwd: session.last_known_cwd.clone(),
+            shell_integration: launch_plan.status,
         };
 
         self.sessions.lock().await.insert(id, session);
         Ok(session_info)
+    }
+
+    pub async fn get_shell_integration_status(
+        &self,
+        session_id: &str,
+    ) -> Result<ShellIntegrationStatus, String> {
+        let sessions = self.sessions.lock().await;
+        if let Some(session) = sessions.get(session_id) {
+            Ok(session.shell_integration_status.clone())
+        } else {
+            Err("Session not found".to_string())
+        }
+    }
+
+    pub async fn get_shell_integration_nonce(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<String>, String> {
+        let sessions = self.sessions.lock().await;
+        if let Some(session) = sessions.get(session_id) {
+            Ok(session.shell_integration_nonce.clone())
+        } else {
+            Err("Session not found".to_string())
+        }
+    }
+
+    pub async fn mark_shell_integration_fallback(
+        &self,
+        session_id: &str,
+        reason: String,
+    ) -> Result<ShellIntegrationStatus, String> {
+        let mut sessions = self.sessions.lock().await;
+        if let Some(session) = sessions.get_mut(session_id) {
+            if session.shell_integration_status.state == ShellIntegrationState::Active {
+                session.shell_integration_status.state = ShellIntegrationState::Fallback;
+                let trimmed = reason.trim();
+                session.shell_integration_status.reason = if trimmed.is_empty() {
+                    Some("Shell integration fell back at runtime".to_string())
+                } else {
+                    Some(trimmed.to_string())
+                };
+            }
+            Ok(session.shell_integration_status.clone())
+        } else {
+            Err("Session not found".to_string())
+        }
     }
 
     pub async fn start_pty(&self, session_id: &str) -> Result<(), String> {
@@ -752,6 +876,21 @@ impl PtyManager {
                 }
             }
             Ok(session.last_known_cwd.clone())
+        } else {
+            Err("Session not found".to_string())
+        }
+    }
+
+    pub async fn update_cwd(
+        &self,
+        session_id: &str,
+        candidate_cwd: &str,
+    ) -> Result<String, String> {
+        let validated = validate_cwd_candidate(candidate_cwd)?;
+        let mut sessions = self.sessions.lock().await;
+        if let Some(session) = sessions.get_mut(session_id) {
+            session.last_known_cwd = validated.clone();
+            Ok(validated)
         } else {
             Err("Session not found".to_string())
         }
@@ -1469,6 +1608,37 @@ pub fn git_pull(path_str: &str, restrict_to_github: bool) -> Result<String, Stri
     }
 }
 
+/// Validates and normalizes an OSC 7 / session CWD candidate path before updating state.
+pub fn validate_cwd_candidate(raw_cwd: &str) -> Result<String, String> {
+    if raw_cwd.is_empty() || raw_cwd.len() > 4096 {
+        return Err("Invalid CWD length".to_string());
+    }
+    if raw_cwd.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("CWD contains control characters".to_string());
+    }
+    let path = std::path::Path::new(raw_cwd);
+    if !path.is_absolute() {
+        return Err("CWD must be an absolute path".to_string());
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("CWD must not contain parent traversal".to_string());
+    }
+    let meta = std::fs::metadata(path).map_err(|e| format!("Invalid CWD directory: {}", e))?;
+    if !meta.is_dir() {
+        return Err("CWD path is not a directory".to_string());
+    }
+
+    let trimmed = raw_cwd.trim_end_matches('/');
+    if trimmed.is_empty() {
+        Ok("/".to_string())
+    } else {
+        Ok(trimmed.to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1804,5 +1974,83 @@ mod tests {
             !file_path.exists(),
             "Temporary file must be deleted upon inlining!"
         );
+    }
+
+    #[test]
+    fn test_validate_cwd_candidate_accepts_existing_dir_and_normalizes_trailing_slash() {
+        let base = std::env::temp_dir().join(format!(
+            "waddle_cwd_valid_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let hidden_dir = base.join("..hidden");
+        std::fs::create_dir_all(&hidden_dir).unwrap();
+
+        let with_slash = format!("{}/", base.display());
+        assert_eq!(
+            validate_cwd_candidate(&with_slash).unwrap(),
+            base.to_string_lossy()
+        );
+        assert_eq!(
+            validate_cwd_candidate(&hidden_dir.to_string_lossy()).unwrap(),
+            hidden_dir.to_string_lossy()
+        );
+        assert_eq!(validate_cwd_candidate("/").unwrap(), "/");
+        assert_eq!(validate_cwd_candidate("///").unwrap(), "/");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_validate_cwd_candidate_rejects_invalid_and_missing_paths() {
+        let base = std::env::temp_dir().join(format!(
+            "waddle_cwd_invalid_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let file_path = base.join("not_a_dir.txt");
+        std::fs::write(&file_path, "hello").unwrap();
+
+        assert!(validate_cwd_candidate("").is_err());
+        assert!(validate_cwd_candidate("relative/path").is_err());
+        assert!(validate_cwd_candidate("/tmp/../etc").is_err());
+        assert!(validate_cwd_candidate("/tmp/a\x07b").is_err());
+        assert!(validate_cwd_candidate(&format!("/{}", "a".repeat(5000))).is_err());
+        assert!(validate_cwd_candidate(&base.join("does_not_exist").to_string_lossy()).is_err());
+        assert!(validate_cwd_candidate(&file_path.to_string_lossy()).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn test_pty_manager_update_cwd_unknown_session_errors() {
+        let mgr = PtyManager::new();
+        let dir =
+            std::env::temp_dir().join(format!("waddle_cwd_sess_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let err = mgr
+            .update_cwd("missing-session", &dir.to_string_lossy())
+            .await
+            .unwrap_err();
+        assert!(err.contains("Session not found"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_pty_manager_shell_integration_nonce_and_fallback_unknown_session_errors() {
+        let mgr = PtyManager::new();
+
+        let nonce_err = mgr
+            .get_shell_integration_nonce("missing-session")
+            .await
+            .unwrap_err();
+        assert!(nonce_err.contains("Session not found"));
+
+        let fb_err = mgr
+            .mark_shell_integration_fallback("missing-session", "no osc".to_string())
+            .await
+            .unwrap_err();
+        assert!(fb_err.contains("Session not found"));
     }
 }

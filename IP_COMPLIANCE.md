@@ -62,7 +62,7 @@ The visual review was not a comprehensive trademark, copyright, design-right, or
 
 ## 6. Record Keeping
 
-The detailed Gemini conversation and provenance metadata (including C2PA records) are retained separately as underlying development records. For the comprehensive cross-application historical archive covering initial generation, similarity reviews, and design transitions across Fluffy, Waddle, Rooney, and Toodle, see [ICON_DESIGN_HISTORY.md](ICON_DESIGN_HISTORY.md).
+The detailed Gemini conversation and provenance metadata (including C2PA records) are retained separately as underlying development records. For the detailed historical archive covering initial generation, similarity reviews, and design transitions for Waddle, see [ICON_DESIGN_HISTORY.md](ICON_DESIGN_HISTORY.md).
 
 This document is the concise public-facing record and should be updated if the icon changes materially.
 

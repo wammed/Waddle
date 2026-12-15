@@ -15,22 +15,32 @@ import {
   AlertTriangle,
   GitBranch,
   ShieldCheck,
+  ShieldAlert,
+  Key,
+  ArrowRight,
   Zap,
-  ClipboardCheck,
   FileCode,
   Info,
   ExternalLink,
   Heart,
   Scale,
 } from 'lucide-react';
-import { AppConfig, Language, OllamaStatus } from '../types';
+import {
+  AppConfig,
+  AiAuthStatus,
+  AiBackendKind,
+  AiBackendStatusPayload,
+  Language,
+} from '../types';
 import { THEMES } from '../theme';
 import { TauriApi } from '../services/tauriApi';
+import {
+  migrateLocalhostEndpointLocally,
+  validateLocalAiEndpoint,
+} from '../services/aiEndpointValidation';
 import { useI18n, translations } from '../i18n';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { openUrl } from '@tauri-apps/plugin-opener';
-import waddleIcon from '../assets/waddle-icon.svg';
-import { TEST_CASES } from '../data/testPlanData';
 
 const ACKNOWLEDGED_PROJECTS = [
   {
@@ -82,7 +92,8 @@ interface SettingsModalProps {
   onClose: () => void;
   config: AppConfig;
   onSaveConfig: (newConfig: AppConfig) => void;
-  onOpenTestPlan?: () => void;
+  initialAiStatus?: AiBackendStatusPayload | null;
+  initialAuthStatus?: AiAuthStatus | null;
 }
 
 const inputStyle: React.CSSProperties = {
@@ -141,14 +152,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onClose,
   config,
   onSaveConfig,
-  onOpenTestPlan,
+  initialAiStatus = null,
+  initialAuthStatus = null,
 }) => {
   const { t: globalT } = useI18n();
   const [formData, setFormData] = useState<AppConfig>({ ...config });
   const selectedLang = formData.general?.language || 'en-US';
   const t = translations[selectedLang] || globalT;
-  const [ollamaStatus, setOllamaStatus] = useState<OllamaStatus | null>(null);
-  const [isCheckingOllama, setIsCheckingOllama] = useState(false);
+  const [aiStatus, setAiStatus] = useState<AiBackendStatusPayload | null>(initialAiStatus);
+  const [isCheckingBackend, setIsCheckingBackend] = useState(false);
+  const [authStatus, setAuthStatus] = useState<AiAuthStatus | null>(initialAuthStatus);
+  const [bearerTokenInput, setBearerTokenInput] = useState('');
+  const [isSavingAuth, setIsSavingAuth] = useState(false);
+  const [authFeedback, setAuthFeedback] = useState<string | null>(null);
+  const [aiSaveError, setAiSaveError] = useState<string | null>(null);
   const [savedSuccess, setSavedSuccess] = useState(false);
   const [bgMode, setBgMode] = useState<'none' | 'preset_cyberpunk' | 'custom'>('none');
   const [customBgPath, setCustomBgPath] = useState<string>('');
@@ -160,36 +177,135 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
-  const fetchOllamaStatus = async (endpoint?: string) => {
-    setIsCheckingOllama(true);
+  const activeBackend: AiBackendKind =
+    formData.ai.provider === 'openai_compatible' ? 'openai_compatible' : 'ollama';
+
+  const getEndpointForBackend = (ai: AppConfig['ai'], backend: AiBackendKind): string =>
+    backend === 'openai_compatible'
+      ? ai.openai_compat_endpoint ?? 'http://127.0.0.1:1234/v1'
+      : ai.ollama_endpoint;
+
+  const getModelForBackend = (ai: AppConfig['ai'], backend: AiBackendKind): string =>
+    backend === 'openai_compatible' ? ai.openai_compat_model ?? '' : ai.ollama_model;
+
+  const fetchBackendStatus = async (backend?: AiBackendKind, endpointOverride?: string) => {
+    const targetBackend = backend ?? activeBackend;
+    const targetEndpoint = endpointOverride ?? getEndpointForBackend(formData.ai, targetBackend);
+    setIsCheckingBackend(true);
     try {
-      const status = await TauriApi.checkOllamaStatus(endpoint || formData.ai.ollama_endpoint);
-      setOllamaStatus(status);
-      if (status.models.length > 0) {
+      const [status, auth] = await Promise.all([
+        TauriApi.aiBackendCheckConnection(targetBackend, targetEndpoint),
+        TauriApi.aiBackendGetAuthStatus(targetBackend).catch(() => null),
+      ]);
+      setAiStatus(status);
+      if (auth) {
+        setAuthStatus(auth);
+      }
+      if (status.state === 'connected' && status.models.length > 0) {
+        const modelIds = status.models.map((m) => m.id);
         setFormData((prev) => {
-          if (!prev.ai.ollama_model || !status.models.includes(prev.ai.ollama_model)) {
+          const currentModel = getModelForBackend(prev.ai, targetBackend);
+          if (!currentModel || !modelIds.includes(currentModel)) {
+            if (targetBackend === 'openai_compatible') {
+              return {
+                ...prev,
+                ai: { ...prev.ai, openai_compat_model: modelIds[0] },
+              };
+            }
             return {
               ...prev,
-              ai: { ...prev.ai, ollama_model: status.models[0] },
+              ai: { ...prev.ai, ollama_model: modelIds[0] },
             };
           }
           return prev;
         });
       }
     } catch (err) {
-      console.warn('Ollama status check error:', err);
+      console.warn('AI backend status check error:', err);
     } finally {
-      setIsCheckingOllama(false);
+      setIsCheckingBackend(false);
+    }
+  };
+
+  const handleMigrateLocalhost = async () => {
+    const currentEndpoint = getEndpointForBackend(formData.ai, activeBackend);
+    setAiSaveError(null);
+    let migrated: string | null = null;
+    try {
+      migrated = await TauriApi.aiBackendMigrateLocalhostEndpoint(activeBackend, currentEndpoint);
+    } catch {
+      migrated = migrateLocalhostEndpointLocally(currentEndpoint);
+    }
+    if (!migrated) {
+      setAiSaveError('Failed to migrate legacy localhost endpoint.');
+      return;
+    }
+    setFormData((prev) => ({
+      ...prev,
+      ai:
+        activeBackend === 'openai_compatible'
+          ? { ...prev.ai, openai_compat_endpoint: migrated! }
+          : { ...prev.ai, ollama_endpoint: migrated! },
+    }));
+    await fetchBackendStatus(activeBackend, migrated);
+  };
+
+  const handleSaveAuth = async () => {
+    const trimmed = bearerTokenInput.trim();
+    if (!trimmed) return;
+    setIsSavingAuth(true);
+    setAuthFeedback(null);
+    try {
+      const next = await TauriApi.aiBackendSetAuth(activeBackend, trimmed);
+      setAuthStatus(next);
+      setBearerTokenInput('');
+      setAuthFeedback(t.settings.aiAuthConfiguredBadge);
+      await fetchBackendStatus(activeBackend);
+    } catch (err: any) {
+      const msg = typeof err === 'string' ? err : err?.message || String(err);
+      setAuthFeedback(msg);
+    } finally {
+      setIsSavingAuth(false);
+    }
+  };
+
+  const handleClearAuth = async () => {
+    setIsSavingAuth(true);
+    setAuthFeedback(null);
+    try {
+      const next = await TauriApi.aiBackendClearAuth(activeBackend);
+      setAuthStatus(next);
+      setBearerTokenInput('');
+      setAuthFeedback(t.settings.aiAuthNotRequiredBadge);
+      await fetchBackendStatus(activeBackend);
+    } catch (err: any) {
+      const msg = typeof err === 'string' ? err : err?.message || String(err);
+      setAuthFeedback(msg);
+    } finally {
+      setIsSavingAuth(false);
     }
   };
 
   // Only initialize form data when modal transitions from closed to open
   useEffect(() => {
     if (isOpen && !prevIsOpenRef.current) {
-      setFormData({ ...config });
+      const initialBackend: AiBackendKind =
+        config.ai.provider === 'openai_compatible' ? 'openai_compatible' : 'ollama';
+      setFormData({
+        ...config,
+        ai: {
+          ...config.ai,
+          provider: initialBackend,
+          openai_compat_endpoint: config.ai.openai_compat_endpoint ?? 'http://127.0.0.1:1234/v1',
+          openai_compat_model: config.ai.openai_compat_model ?? '',
+        },
+      });
       setWallpaperError(null);
+      setAiSaveError(null);
+      setAuthFeedback(null);
+      setBearerTokenInput('');
       setIsDraggingOver(false);
-      fetchOllamaStatus(config.ai.ollama_endpoint);
+      fetchBackendStatus(initialBackend, getEndpointForBackend(config.ai, initialBackend));
       const initialLang = config.general?.language || 'en-US';
       const isKnownPreset = getFontOptions(initialLang).some((f) => f.value === config.terminal.font_family);
       setIsCustomFont(!isKnownPreset && config.terminal.font_family !== 'custom');
@@ -433,12 +549,33 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const handleSave = async () => {
     setWallpaperError(null);
+    setAiSaveError(null);
     try {
+      const ollamaCheck = validateLocalAiEndpoint(formData.ai.ollama_endpoint);
+      if (!ollamaCheck.valid) {
+        setAiSaveError(ollamaCheck.error || 'Invalid Ollama endpoint.');
+        return;
+      }
+      const openAiEndpoint =
+        formData.ai.openai_compat_endpoint ?? 'http://127.0.0.1:1234/v1';
+      const openAiCheck = validateLocalAiEndpoint(openAiEndpoint);
+      if (!openAiCheck.valid) {
+        setAiSaveError(openAiCheck.error || 'Invalid OpenAI-compatible endpoint.');
+        return;
+      }
+
       if (formData.terminal.background_image && bgMode === 'custom') {
         await TauriApi.validateWallpaperPath(formData.terminal.background_image);
       }
       const sanitizedConfig: AppConfig = {
         ...formData,
+        ai: {
+          ...formData.ai,
+          provider: activeBackend,
+          ollama_endpoint: ollamaCheck.normalized || formData.ai.ollama_endpoint.trim(),
+          openai_compat_endpoint: openAiCheck.normalized || openAiEndpoint.trim(),
+          openai_compat_model: formData.ai.openai_compat_model ?? '',
+        },
         general: {
           ...formData.general,
           language: formData.general?.language || 'en-US',
@@ -458,6 +595,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         editor: {
           autosave: formData.editor?.autosave ?? true,
         },
+        history: {
+          retention_days: Math.max(7, Math.min(90, Math.round(formData.history?.retention_days ?? 30))),
+          max_size_mb: Math.max(5, Math.min(50, Math.round(formData.history?.max_size_mb ?? 50))),
+          max_records: Math.max(100, Math.min(10000, Math.round(formData.history?.max_records ?? 10000))),
+        },
       };
       await TauriApi.saveConfig(sanitizedConfig);
       onSaveConfig(sanitizedConfig);
@@ -469,6 +611,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     } catch (err: any) {
       console.error('Failed to save config:', err);
       const errMsg = typeof err === 'string' ? err : err?.message || String(err);
+      setAiSaveError(errMsg);
       setWallpaperError(errMsg);
     }
   };
@@ -514,7 +657,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               }}
             >
               <img
-                src={waddleIcon}
+                src="/waddle-icon.svg"
                 alt="Waddle"
                 style={{
                   width: '46px',
@@ -588,159 +731,502 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           </div>
 
-          {/* Ollama Local AI Section */}
+          {/* Local AI Backend Section (Step 3.6) */}
           <div className="settings-section">
             <div className="section-title">
               <HardDrive size={14} style={{ display: 'inline', marginRight: 6 }} />
               {t.settings.aiSectionTitle}
             </div>
 
-            {/* Status Card */}
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                padding: '10px 14px',
-                background: ollamaStatus?.available ? 'rgba(16, 185, 129, 0.15)' : 'rgba(244, 63, 94, 0.15)',
-                border: `1px solid ${ollamaStatus?.available ? 'rgba(16, 185, 129, 0.4)' : 'rgba(244, 63, 94, 0.4)'}`,
-                borderRadius: '8px',
-                fontSize: '13px',
-              }}
-            >
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                {ollamaStatus?.available ? (
-                  <CheckCircle2 size={16} style={{ color: '#10b981' }} />
-                ) : (
-                  <AlertCircle size={16} style={{ color: '#f43f5e' }} />
-                )}
-                <div>
-                  <div style={{ fontWeight: 600, color: '#f8fafc' }}>
-                    {ollamaStatus?.available
-                      ? t.settings.ollamaConnected(ollamaStatus.version || '0.x', ollamaStatus.models.length)
-                      : t.settings.ollamaDisconnected}
-                  </div>
-                </div>
-              </div>
-
-              <button
-                type="button"
-                onClick={() => fetchOllamaStatus()}
-                disabled={isCheckingOllama}
-                className="btn-secondary"
-                style={{ padding: '6px 10px', fontSize: '12px' }}
-              >
-                <RefreshCw size={12} className={isCheckingOllama ? 'animate-spin' : ''} />
-                <span>{t.settings.ollamaRefetch}</span>
-              </button>
-            </div>
-
-            {!ollamaStatus?.available && (
-              <div
-                style={{
-                  marginTop: '10px',
-                  padding: '10px 12px',
-                  fontSize: '12px',
-                  color: '#94a3b8',
-                  border: '1px dashed rgba(244, 63, 94, 0.3)',
-                  background: 'rgba(0, 0, 0, 0.4)',
-                  borderRadius: '6px',
-                  lineHeight: 1.6,
-                }}
-              >
-                {t.settings.ollamaHint}
-              </div>
-            )}
-
+            {/* Backend Provider Selector */}
             <div className="form-group">
-              <label className="form-label" style={{ color: '#94a3b8' }}>{t.settings.ollamaEndpointLabel}</label>
-              <input
-                type="text"
-                className="form-input"
+              <label className="form-label" style={{ color: '#94a3b8' }}>
+                {t.settings.aiBackendLabel}
+              </label>
+              <select
+                className="form-select"
                 style={inputStyle}
-                placeholder="http://localhost:11434"
-                value={formData.ai.ollama_endpoint}
+                value={activeBackend}
                 onChange={(e) => {
-                  const val = e.target.value;
+                  const nextBackend: AiBackendKind =
+                    e.target.value === 'openai_compatible' ? 'openai_compatible' : 'ollama';
+                  const nextEndpoint = getEndpointForBackend(formData.ai, nextBackend);
+                  setAiSaveError(null);
+                  setAuthFeedback(null);
+                  setBearerTokenInput('');
                   setFormData((prev) => ({
                     ...prev,
-                    ai: { ...prev.ai, ollama_endpoint: val },
+                    ai: {
+                      ...prev.ai,
+                      provider: nextBackend,
+                    },
                   }));
+                  fetchBackendStatus(nextBackend, nextEndpoint);
                 }}
-              />
+              >
+                <option value="ollama" style={{ background: '#181e2e', color: '#f8fafc' }}>
+                  {t.settings.aiBackendOllamaOption}
+                </option>
+                <option
+                  value="openai_compatible"
+                  style={{ background: '#181e2e', color: '#f8fafc' }}
+                >
+                  {t.settings.aiBackendOpenAiCompatOption}
+                </option>
+              </select>
             </div>
 
-            {/* Remote Ollama Endpoint Security Warning */}
+            {/* Connection Status Card */}
             {(() => {
-              const ep = formData.ai.ollama_endpoint?.trim().toLowerCase() || '';
-              const isRemote =
-                ep !== '' &&
-                !ep.includes('localhost') &&
-                !ep.includes('127.0.0.1') &&
-                !ep.includes('0.0.0.0') &&
-                !ep.includes('::1');
-              if (!isRemote) return null;
+              const connState = aiStatus?.state ?? 'disconnected';
+              const isConnected = connState === 'connected';
+              const isPolicyOrUnauthorized =
+                connState === 'policy_blocked' || connState === 'unauthorized';
+              const backendLabel =
+                activeBackend === 'openai_compatible'
+                  ? t.settings.aiBackendOpenAiCompatOption
+                  : t.settings.aiBackendOllamaOption;
+
+              const statusBg = isConnected
+                ? 'rgba(16, 185, 129, 0.15)'
+                : connState === 'unauthorized'
+                  ? 'rgba(245, 158, 11, 0.15)'
+                  : 'rgba(244, 63, 94, 0.15)';
+              const statusBorder = isConnected
+                ? 'rgba(16, 185, 129, 0.4)'
+                : connState === 'unauthorized'
+                  ? 'rgba(245, 158, 11, 0.4)'
+                  : 'rgba(244, 63, 94, 0.4)';
+
+              let statusText = t.settings.aiStatusDisconnected;
+              if (connState === 'connected' && aiStatus) {
+                statusText = t.settings.aiStatusConnected(
+                  backendLabel,
+                  aiStatus.server_version || '-',
+                  aiStatus.models.length,
+                  aiStatus.latency_ms ?? 0
+                );
+              } else if (connState === 'unauthorized') {
+                statusText = t.settings.aiStatusUnauthorized;
+              } else if (connState === 'policy_blocked') {
+                statusText = t.settings.aiStatusPolicyBlocked;
+              } else if (connState === 'error') {
+                statusText = t.settings.aiStatusError;
+              }
+
               return (
-                <div
-                  style={{
-                    display: 'flex',
-                    alignItems: 'flex-start',
-                    gap: '8px',
-                    padding: '8px 12px',
-                    marginTop: '-4px',
-                    marginBottom: '12px',
-                    background: 'rgba(245, 158, 11, 0.12)',
-                    border: '1px solid rgba(245, 158, 11, 0.35)',
-                    borderRadius: '6px',
-                    fontSize: '12px',
-                    color: '#fbbf24',
-                    lineHeight: 1.5,
-                  }}
-                >
-                  <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
-                  <span>{t.settings.ollamaRemoteWarning}</span>
+                <>
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      padding: '10px 14px',
+                      background: statusBg,
+                      border: `1px solid ${statusBorder}`,
+                      borderRadius: '8px',
+                      fontSize: '13px',
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                      {isConnected ? (
+                        <CheckCircle2 size={16} style={{ color: '#10b981' }} />
+                      ) : isPolicyOrUnauthorized ? (
+                        <ShieldAlert
+                          size={16}
+                          style={{
+                            color: connState === 'unauthorized' ? '#f59e0b' : '#f43f5e',
+                          }}
+                        />
+                      ) : (
+                        <AlertCircle size={16} style={{ color: '#f43f5e' }} />
+                      )}
+                      <div>
+                        <div style={{ fontWeight: 600, color: '#f8fafc' }}>{statusText}</div>
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => fetchBackendStatus()}
+                      disabled={isCheckingBackend}
+                      className="btn-secondary"
+                      style={{ padding: '6px 10px', fontSize: '12px' }}
+                    >
+                      <RefreshCw size={12} className={isCheckingBackend ? 'animate-spin' : ''} />
+                      <span>{t.settings.aiCheckConnectionBtn}</span>
+                    </button>
+                  </div>
+
+                  {aiStatus?.error && (
+                    <div
+                      style={{
+                        marginTop: '10px',
+                        padding: '10px 12px',
+                        fontSize: '12px',
+                        color: '#fecdd3',
+                        border: '1px solid rgba(244, 63, 94, 0.35)',
+                        background: 'rgba(136, 19, 55, 0.25)',
+                        borderRadius: '6px',
+                        lineHeight: 1.5,
+                      }}
+                    >
+                      <div style={{ fontWeight: 600, marginBottom: '2px' }}>
+                        [{aiStatus.error.code}]
+                      </div>
+                      <div>{aiStatus.error.message}</div>
+                    </div>
+                  )}
+
+                  {isConnected && aiStatus && aiStatus.models.length === 0 && (
+                    <div
+                      style={{
+                        marginTop: '10px',
+                        padding: '10px 12px',
+                        fontSize: '12px',
+                        color: '#fde68a',
+                        border: '1px solid rgba(245, 158, 11, 0.35)',
+                        background: 'rgba(245, 158, 11, 0.12)',
+                        borderRadius: '6px',
+                        lineHeight: 1.5,
+                      }}
+                    >
+                      {t.settings.aiNoModelsWarning}
+                    </div>
+                  )}
+
+                  {!isConnected && !aiStatus?.error && activeBackend === 'ollama' && (
+                    <div
+                      style={{
+                        marginTop: '10px',
+                        padding: '10px 12px',
+                        fontSize: '12px',
+                        color: '#94a3b8',
+                        border: '1px dashed rgba(244, 63, 94, 0.3)',
+                        background: 'rgba(0, 0, 0, 0.4)',
+                        borderRadius: '6px',
+                        lineHeight: 1.6,
+                      }}
+                    >
+                      {t.settings.ollamaHint}
+                    </div>
+                  )}
+                </>
+              );
+            })()}
+
+            {/* Endpoint Input */}
+            {(() => {
+              const currentEndpoint = getEndpointForBackend(formData.ai, activeBackend);
+              const endpointValidation = validateLocalAiEndpoint(currentEndpoint);
+              const endpointLabel =
+                activeBackend === 'openai_compatible'
+                  ? t.settings.openAiCompatEndpointLabel
+                  : t.settings.ollamaEndpointLabel;
+              const endpointPlaceholder =
+                activeBackend === 'openai_compatible'
+                  ? 'http://127.0.0.1:1234/v1'
+                  : 'http://127.0.0.1:11434';
+
+              return (
+                <>
+                  <div className="form-group" style={{ marginTop: '12px' }}>
+                    <label className="form-label" style={{ color: '#94a3b8' }}>
+                      {endpointLabel}
+                    </label>
+                    <input
+                      type="text"
+                      className="form-input"
+                      style={inputStyle}
+                      placeholder={endpointPlaceholder}
+                      value={currentEndpoint}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setAiSaveError(null);
+                        setFormData((prev) => ({
+                          ...prev,
+                          ai:
+                            activeBackend === 'openai_compatible'
+                              ? { ...prev.ai, openai_compat_endpoint: val }
+                              : { ...prev.ai, ollama_endpoint: val },
+                        }));
+                      }}
+                    />
+                  </div>
+
+                  {/* Legacy localhost detection + explicit 1-click migration (D-P0-05) */}
+                  {endpointValidation.isLegacyLocalhost && (
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: '10px',
+                        padding: '10px 12px',
+                        marginTop: '-4px',
+                        marginBottom: '12px',
+                        background: 'rgba(245, 158, 11, 0.14)',
+                        border: '1px solid rgba(245, 158, 11, 0.4)',
+                        borderRadius: '6px',
+                        fontSize: '12px',
+                        color: '#fbbf24',
+                        lineHeight: 1.5,
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'flex-start', gap: '8px' }}>
+                        <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
+                        <div>
+                          <div style={{ fontWeight: 600 }}>
+                            {t.settings.aiLegacyLocalhostTitle}
+                          </div>
+                          <div>{t.settings.aiLegacyLocalhostDesc}</div>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={handleMigrateLocalhost}
+                        className="btn-secondary"
+                        style={{
+                          padding: '6px 10px',
+                          fontSize: '12px',
+                          whiteSpace: 'nowrap',
+                          flexShrink: 0,
+                        }}
+                      >
+                        <ArrowRight size={12} />
+                        <span>{t.settings.aiMigrateLocalhostBtn}</span>
+                      </button>
+                    </div>
+                  )}
+
+                  {/* Non-legacy invalid endpoint warning (policy enforcement D-C1 / D-P0-04) */}
+                  {!endpointValidation.valid && !endpointValidation.isLegacyLocalhost && (
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'flex-start',
+                        gap: '8px',
+                        padding: '8px 12px',
+                        marginTop: '-4px',
+                        marginBottom: '12px',
+                        background: 'rgba(244, 63, 94, 0.12)',
+                        border: '1px solid rgba(244, 63, 94, 0.35)',
+                        borderRadius: '6px',
+                        fontSize: '12px',
+                        color: '#fda4af',
+                        lineHeight: 1.5,
+                      }}
+                    >
+                      <ShieldAlert size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
+                      <div>
+                        <div>{t.settings.ollamaRemoteWarning}</div>
+                        {endpointValidation.error && (
+                          <div style={{ marginTop: '2px', opacity: 0.9 }}>
+                            {endpointValidation.error}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {aiSaveError && (
+                    <div
+                      style={{
+                        padding: '8px 12px',
+                        marginBottom: '12px',
+                        background: 'rgba(244, 63, 94, 0.15)',
+                        border: '1px solid rgba(244, 63, 94, 0.45)',
+                        borderRadius: '6px',
+                        fontSize: '12px',
+                        color: '#fecdd3',
+                      }}
+                    >
+                      {aiSaveError}
+                    </div>
+                  )}
+                </>
+              );
+            })()}
+
+            {/* Model Selector */}
+            {(() => {
+              const currentModel = getModelForBackend(formData.ai, activeBackend);
+              const modelLabel =
+                activeBackend === 'openai_compatible'
+                  ? t.settings.openAiCompatModelLabel
+                  : t.settings.ollamaModelLabel;
+              const modelList =
+                aiStatus?.state === 'connected' ? aiStatus.models : [];
+
+              return (
+                <div className="form-group">
+                  <label className="form-label" style={{ color: '#94a3b8' }}>
+                    {modelLabel}
+                  </label>
+                  {modelList.length > 0 ? (
+                    <select
+                      className="form-select"
+                      style={inputStyle}
+                      value={currentModel}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setFormData((prev) => ({
+                          ...prev,
+                          ai:
+                            activeBackend === 'openai_compatible'
+                              ? { ...prev.ai, openai_compat_model: val }
+                              : { ...prev.ai, ollama_model: val },
+                        }));
+                      }}
+                    >
+                      {modelList.map((model) => (
+                        <option
+                          key={model.id}
+                          value={model.id}
+                          style={{ background: '#181e2e', color: '#f8fafc' }}
+                        >
+                          {model.display_name || model.id}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <input
+                      type="text"
+                      className="form-input"
+                      style={inputStyle}
+                      placeholder={
+                        activeBackend === 'openai_compatible'
+                          ? 'model-id'
+                          : 'llama3.2 / deepseek-r1 / qwen2.5-coder'
+                      }
+                      value={currentModel}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setFormData((prev) => ({
+                          ...prev,
+                          ai:
+                            activeBackend === 'openai_compatible'
+                              ? { ...prev.ai, openai_compat_model: val }
+                              : { ...prev.ai, ollama_model: val },
+                        }));
+                      }}
+                    />
+                  )}
                 </div>
               );
             })()}
 
-            <div className="form-group">
-              <label className="form-label" style={{ color: '#94a3b8' }}>{t.settings.ollamaModelLabel}</label>
-              {ollamaStatus?.available && ollamaStatus.models.length > 0 ? (
-                <select
-                  className="form-select"
-                  style={inputStyle}
-                  value={formData.ai.ollama_model}
-                  onChange={(e) => {
-                    const val = e.target.value;
-                    setFormData((prev) => ({
-                      ...prev,
-                      ai: { ...prev.ai, ollama_model: val },
-                    }));
+            {/* API Authentication Card (2-A: Rust-only credential store) */}
+            {(() => {
+              const effectiveAuthStatus = authStatus ?? aiStatus?.auth_status ?? null;
+              const isAuthConfigured = effectiveAuthStatus?.status === 'configured';
+              return (
+                <div
+                  style={{
+                    marginTop: '12px',
+                    marginBottom: '14px',
+                    padding: '12px',
+                    background: 'rgba(15, 23, 42, 0.55)',
+                    border: '1px solid rgba(56, 189, 248, 0.2)',
+                    borderRadius: '8px',
                   }}
                 >
-                  {ollamaStatus.models.map((model) => (
-                    <option key={model} value={model} style={{ background: '#181e2e', color: '#f8fafc' }}>
-                      {model}
-                    </option>
-                  ))}
-                </select>
-              ) : (
-                <input
-                  type="text"
-                  className="form-input"
-                  style={inputStyle}
-                  placeholder="llama3.2 / deepseek-r1 / qwen2.5-coder"
-                  value={formData.ai.ollama_model}
-                  onChange={(e) => {
-                    const val = e.target.value;
-                    setFormData((prev) => ({
-                      ...prev,
-                      ai: { ...prev.ai, ollama_model: val },
-                    }));
-                  }}
-                />
-              )}
-            </div>
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      marginBottom: '8px',
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '6px',
+                        fontSize: '13px',
+                        fontWeight: 600,
+                        color: '#e2e8f0',
+                      }}
+                    >
+                      <Key size={14} style={{ color: '#38bdf8' }} />
+                      <span>{t.settings.aiAuthTitle}</span>
+                    </div>
+                    <span
+                      style={{
+                        fontSize: '11px',
+                        padding: '2px 8px',
+                        borderRadius: '9999px',
+                        background: isAuthConfigured
+                          ? 'rgba(16, 185, 129, 0.18)'
+                          : 'rgba(148, 163, 184, 0.15)',
+                        color: isAuthConfigured ? '#6ee7b7' : '#cbd5e1',
+                        border: `1px solid ${
+                          isAuthConfigured
+                            ? 'rgba(16, 185, 129, 0.4)'
+                            : 'rgba(148, 163, 184, 0.25)'
+                        }`,
+                      }}
+                    >
+                      {isAuthConfigured
+                        ? t.settings.aiAuthConfiguredBadge
+                        : t.settings.aiAuthNotRequiredBadge}
+                    </span>
+                  </div>
+
+                  <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                    <input
+                      type="password"
+                      autoComplete="off"
+                      className="form-input"
+                      style={{ ...inputStyle, flex: 1 }}
+                      placeholder={t.settings.aiAuthPlaceholder}
+                      value={bearerTokenInput}
+                      onChange={(e) => {
+                        setAuthFeedback(null);
+                        setBearerTokenInput(e.target.value);
+                      }}
+                    />
+                    <button
+                      type="button"
+                      onClick={handleSaveAuth}
+                      disabled={isSavingAuth || bearerTokenInput.trim() === ''}
+                      className="btn-secondary"
+                      style={{ padding: '7px 12px', fontSize: '12px', whiteSpace: 'nowrap' }}
+                    >
+                      {t.settings.aiAuthSaveBtn}
+                    </button>
+                    {isAuthConfigured && (
+                      <button
+                        type="button"
+                        onClick={handleClearAuth}
+                        disabled={isSavingAuth}
+                        className="btn-secondary"
+                        style={{ padding: '7px 12px', fontSize: '12px', whiteSpace: 'nowrap' }}
+                      >
+                        {t.settings.aiAuthClearBtn}
+                      </button>
+                    )}
+                  </div>
+
+                  <div
+                    style={{
+                      marginTop: '6px',
+                      fontSize: '11px',
+                      color: '#94a3b8',
+                      lineHeight: 1.5,
+                    }}
+                  >
+                    {t.settings.aiAuthHint}
+                  </div>
+                  {authFeedback && (
+                    <div style={{ marginTop: '4px', fontSize: '11px', color: '#7dd3fc' }}>
+                      {authFeedback}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
 
             <div className="form-group">
               <label className="form-label" style={{ color: '#94a3b8' }}>{t.settings.temperatureLabel(formData.ai.temperature)}</label>
@@ -1362,6 +1848,64 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </span>
               </label>
             </div>
+
+            {/* Shell Integration Mode Toggle (D-A1: default auto, D-C2: no user rc modification) */}
+            <div style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              padding: '12px 14px',
+              background: 'rgba(255, 255, 255, 0.02)',
+              border: '1px solid rgba(255, 255, 255, 0.06)',
+              borderRadius: '8px',
+              marginTop: '10px',
+            }}>
+              <div style={{ paddingRight: '16px' }}>
+                <div style={{ fontSize: '13px', fontWeight: 600, color: '#f8fafc', marginBottom: '4px' }}>
+                  {selectedLang === 'ja' ? 'Shell Integration (コマンド計測・CWD 同期)' : 'Shell Integration (auto / off)'}
+                </div>
+                <div style={{ fontSize: '12px', color: '#94a3b8', lineHeight: 1.5 }}>
+                  {selectedLang === 'ja'
+                    ? 'Bash / Zsh / Fish 起動時に専用統合スクリプトを注入し、.bashrc / .zshrc / config.fish は直接書き換えません（既定: auto、新規タブから適用）'
+                    : 'Injects Waddle scripts at shell startup without modifying .bashrc, .zshrc, or config.fish (default: auto, applies to new tabs/panes)'}
+                </div>
+              </div>
+              <label className="toggle-switch" style={{ position: 'relative', display: 'inline-block', width: '44px', height: '24px', flexShrink: 0 }}>
+                <input
+                  id="settings-shell-integration-toggle"
+                  data-testid="settings-shell-integration-toggle"
+                  type="checkbox"
+                  checked={(formData.terminal.shell_integration ?? 'auto') === 'auto'}
+                  onChange={(e) => {
+                    const nextMode = e.target.checked ? 'auto' : 'off';
+                    setFormData((prev) => ({
+                      ...prev,
+                      terminal: { ...prev.terminal, shell_integration: nextMode },
+                    }));
+                  }}
+                  style={{ opacity: 0, width: 0, height: 0 }}
+                />
+                <span style={{
+                  position: 'absolute',
+                  cursor: 'pointer',
+                  top: 0, left: 0, right: 0, bottom: 0,
+                  backgroundColor: (formData.terminal.shell_integration ?? 'auto') === 'auto' ? 'var(--accent)' : 'rgba(255, 255, 255, 0.2)',
+                  borderRadius: '24px',
+                  transition: '0.2s',
+                }}>
+                  <span style={{
+                    position: 'absolute',
+                    height: '18px',
+                    width: '18px',
+                    left: (formData.terminal.shell_integration ?? 'auto') === 'auto' ? '23px' : '3px',
+                    bottom: '3px',
+                    backgroundColor: '#fff',
+                    borderRadius: '50%',
+                    transition: '0.2s',
+                  }} />
+                </span>
+              </label>
+            </div>
           </div>
 
           {/* Git & GitHub Integration Section */}
@@ -1823,65 +2367,59 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           </div>
 
-          {/* Quality Assurance & Test Verification Section */}
-          {onOpenTestPlan && (
-            <div className="settings-section">
-              <div className="section-title">
-                <ClipboardCheck size={14} style={{ display: 'inline', marginRight: 6, color: '#00f0ff' }} />
-                {t.settings.testPlanSectionTitle}
+          {/* Command History Retention Section */}
+          <div className="settings-section">
+            <div className="section-title">
+              <HardDrive size={14} style={{ display: 'inline', marginRight: 6, color: '#38bdf8' }} />
+              {t.settings.historySectionTitle}
+            </div>
+
+            <div className="form-group">
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <label className="form-label" style={{ color: '#94a3b8' }}>
+                  {t.settings.historyRetentionLabel}
+                </label>
+                <span style={{ color: 'var(--accent-blue)', fontWeight: 600 }}>
+                  {formData.history?.retention_days ?? 30}d
+                </span>
               </div>
-
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  padding: '14px 16px',
-                  background: 'linear-gradient(135deg, rgba(0, 240, 255, 0.06), rgba(56, 189, 248, 0.04))',
-                  border: '1px solid rgba(0, 240, 255, 0.25)',
-                  borderRadius: '8px',
-                  marginTop: '6px',
+              <input
+                type="number"
+                className="form-input"
+                style={inputStyle}
+                min={7}
+                max={90}
+                value={formData.history?.retention_days ?? 30}
+                onChange={(e) => {
+                  const val = Number.parseInt(e.target.value, 10);
+                  setFormData((prev) => ({
+                    ...prev,
+                    history: {
+                      retention_days: Number.isFinite(val) ? val : 30,
+                      max_size_mb: prev.history?.max_size_mb ?? 50,
+                      max_records: prev.history?.max_records ?? 10000,
+                    },
+                  }));
                 }}
-              >
-                <div style={{ paddingRight: '16px' }}>
-                  <div style={{ fontSize: '13px', fontWeight: 600, color: '#f8fafc', marginBottom: '4px', display: 'flex', alignItems: 'center', gap: '8px' }}>
-                    <span>{t.settings.testPlanCardTitle}</span>
-                    <span style={{ fontSize: '10px', background: 'rgba(0, 240, 255, 0.2)', color: '#00f0ff', padding: '1px 6px', borderRadius: '4px', fontWeight: 700 }}>
-                      {TEST_CASES.length} Tests
-                    </span>
-                  </div>
-                  <div style={{ fontSize: '12px', color: '#94a3b8', lineHeight: 1.5 }}>
-                    {t.settings.testPlanCardDesc}
-                  </div>
-                </div>
-
-                <button
-                  type="button"
-                  id="btn-open-test-plan-from-settings"
-                  className="btn-secondary"
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: '6px',
-                    padding: '8px 14px',
-                    fontSize: '12px',
-                    fontWeight: 600,
-                    whiteSpace: 'nowrap',
-                    background: 'rgba(0, 240, 255, 0.12)',
-                    border: '1px solid rgba(0, 240, 255, 0.4)',
-                    color: '#00f0ff',
-                    cursor: 'pointer',
-                    borderRadius: '6px',
-                    transition: 'all 0.2s ease',
-                  }}
-                  onClick={onOpenTestPlan}
-                >
-                  <ClipboardCheck size={14} />
-                  <span>{t.settings.testPlanBtn}</span>
-                </button>
+                onBlur={() => {
+                  const clamped = Math.max(7, Math.min(90, Math.round(formData.history?.retention_days ?? 30)));
+                  setFormData((prev) => ({
+                    ...prev,
+                    history: {
+                      retention_days: clamped,
+                      max_size_mb: prev.history?.max_size_mb ?? 50,
+                      max_records: prev.history?.max_records ?? 10000,
+                    },
+                  }));
+                }}
+              />
+              <div style={{ fontSize: '12px', color: '#94a3b8', marginTop: '6px', lineHeight: 1.5 }}>
+                {t.settings.historyRetentionDesc}
+                <br />
+                {t.settings.historyLimitsInfo}
               </div>
             </div>
-          )}
+          </div>
 
           {/* About / Licenses Section */}
           <div className="settings-section" id="settings-about-licenses-section">
@@ -1919,7 +2457,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     }}
                   >
                     <img
-                      src={waddleIcon}
+                      src="/waddle-icon.svg"
                       alt="Waddle"
                       style={{
                         width: '28px',

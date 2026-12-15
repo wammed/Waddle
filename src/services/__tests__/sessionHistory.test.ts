@@ -8,6 +8,9 @@ const storageMock = (() => {
     setItem: vi.fn((key: string, val: string) => {
       store[key] = val;
     }),
+    removeItem: vi.fn((key: string) => {
+      delete store[key];
+    }),
     clear: () => {
       store = {};
     },
@@ -26,6 +29,7 @@ const storageMock = (() => {
     }
     storageMock.setItem(k, v);
   },
+  removeItem: (k: string) => storageMock.removeItem(k),
 };
 
 (globalThis as any).window = {
@@ -149,8 +153,24 @@ describe('sessionHistory', () => {
     const { sessionHistory } = await import('../sessionHistory');
     expect(sessionHistory.getRecords()).toBeDefined();
 
+    // Malformed JSON triggers catch branch (line 33) on load()
     storageMock.setItem('waddle_session_history_records', 'corrupted invalid json');
-    expect(sessionHistory.getRecords()).toBeDefined();
+    const corruptedInstance = new (sessionHistory.constructor as any)();
+    expect(corruptedInstance.getRecords()).toEqual([]);
+
+    // Save retries and catches double QuotaExceededError gracefully (line 49)
+    const retrySpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const setOrig = (globalThis.localStorage as any).setItem;
+    (globalThis.localStorage as any).setItem = () => {
+      throw new Error('Persistent quota failure');
+    };
+    try {
+      corruptedInstance.addRecord({ command: 'echo fail-twice', cwd: '/tmp' });
+      expect(retrySpy).toHaveBeenCalled();
+    } finally {
+      (globalThis.localStorage as any).setItem = setOrig;
+      retrySpy.mockRestore();
+    }
 
     // Valid array with records (one with snippet, one without, one with empty command)
     const validData = [
@@ -162,5 +182,112 @@ describe('sessionHistory', () => {
     expect(instance.getRecords().length).toBe(2);
     expect(instance.getRecords()[0].command).toBe('git status');
     expect(instance.getRecords()[1].command).toBe('');
+  });
+
+  it('migrates legacy localStorage records to SQLite via TauriApi and deletes the key on success only', async () => {
+    const { TauriApi } = await import('../tauriApi');
+    const { migrateLegacySessionHistoryToSqlite } = await import('../sessionHistory');
+
+    // Non-Tauri environment returns 0 without touching storage
+    delete (globalThis.window as any).__TAURI_INTERNALS__;
+    expect(await migrateLegacySessionHistoryToSqlite()).toBe(0);
+
+    (globalThis.window as any).__TAURI_INTERNALS__ = {};
+    const spy = vi.spyOn(TauriApi, 'historyMigrateLegacy');
+
+    try {
+      // Missing localStorage key -> returns 0 without calling IPC
+      expect(await migrateLegacySessionHistoryToSqlite()).toBe(0);
+      expect(spy).not.toHaveBeenCalled();
+
+      // getItem throwing -> returns 0 cleanly
+      const getOrig = (globalThis.localStorage as any).getItem;
+      (globalThis.localStorage as any).getItem = () => {
+        throw new Error('storage disabled');
+      };
+      expect(await migrateLegacySessionHistoryToSqlite()).toBe(0);
+      (globalThis.localStorage as any).getItem = getOrig;
+
+      // Corrupted JSON -> returns 0 without calling IPC
+      storageMock.setItem('waddle_session_history_records', '{not valid json');
+      expect(await migrateLegacySessionHistoryToSqlite()).toBe(0);
+
+      // Valid JSON but non-array -> returns 0 without calling IPC
+      storageMock.setItem('waddle_session_history_records', '{"not":"array"}');
+      expect(await migrateLegacySessionHistoryToSqlite()).toBe(0);
+      expect(spy).not.toHaveBeenCalled();
+
+      // Empty array -> invokes IPC with [] and clears key
+      storageMock.setItem('waddle_session_history_records', '[]');
+      spy.mockResolvedValueOnce(0);
+      expect(await migrateLegacySessionHistoryToSqlite()).toBe(0);
+      expect(spy).toHaveBeenCalledWith([]);
+      expect(storageMock.getItem('waddle_session_history_records')).toBeNull();
+
+      // Mixed valid + malformed entries exercise all normalization defaults/fallbacks
+      storageMock.setItem(
+        'waddle_session_history_records',
+        JSON.stringify([
+          null,
+          { id: 123, command: 'echo bad_id' },
+          { id: 'leg-empty', command: '   ', cwd: '/tmp', timestamp: 123457 },
+          {
+            id: 'leg-full',
+            command: 'echo hello',
+            cwd: '/tmp',
+            timestamp: 123456,
+            durationMs: 45,
+            exitCode: 0,
+            outputSnippet: 'hello',
+            paneId: 'p1',
+          },
+          {
+            id: 'leg-defaults',
+            command: 'pwd',
+            cwd: '',
+            timestamp: 'invalid',
+            durationMs: -5,
+            exitCode: 'bad',
+          },
+        ])
+      );
+      spy.mockResolvedValueOnce(2);
+      const migrated = await migrateLegacySessionHistoryToSqlite();
+      expect(migrated).toBe(2);
+      const sentEntries = spy.mock.calls[1][0];
+      expect(sentEntries).toHaveLength(2);
+      expect(sentEntries[0]).toMatchObject({
+        id: 'leg-full',
+        command: 'echo hello',
+        cwd: '/tmp',
+        timestamp: 123456,
+        duration_ms: 45,
+        exit_code: 0,
+        output_snippet: 'hello',
+        pane_id: 'p1',
+      });
+      expect(sentEntries[1]).toMatchObject({
+        id: 'leg-defaults',
+        command: 'pwd',
+        cwd: '~',
+        duration_ms: null,
+        exit_code: null,
+        output_snippet: null,
+        pane_id: null,
+      });
+      expect(storageMock.getItem('waddle_session_history_records')).toBeNull();
+
+      // If migration IPC fails, localStorage key must NOT be discarded
+      storageMock.setItem(
+        'waddle_session_history_records',
+        JSON.stringify([{ id: 'leg-2', command: 'ls', cwd: '/tmp', timestamp: 222 }])
+      );
+      spy.mockRejectedValueOnce(new Error('db busy'));
+      await expect(migrateLegacySessionHistoryToSqlite()).rejects.toThrow('db busy');
+      expect(storageMock.getItem('waddle_session_history_records')).not.toBeNull();
+    } finally {
+      spy.mockRestore();
+      delete (globalThis.window as any).__TAURI_INTERNALS__;
+    }
   });
 });

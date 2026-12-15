@@ -16,7 +16,7 @@ interface UseGlobalShortcutsOptions {
   setIsEditorOpen: React.Dispatch<React.SetStateAction<boolean>>;
   setIsFileTreeOpen: React.Dispatch<React.SetStateAction<boolean>>;
   setIsSettingsOpen: React.Dispatch<React.SetStateAction<boolean>>;
-  setIsTimelineOpen?: React.Dispatch<React.SetStateAction<boolean>>;
+  onOpenHistoryTab?: () => void;
   setIsPipelineBuilderOpen?: React.Dispatch<React.SetStateAction<boolean>>;
 }
 
@@ -35,7 +35,7 @@ export function useGlobalShortcuts({
   setIsEditorOpen,
   setIsFileTreeOpen,
   setIsSettingsOpen,
-  setIsTimelineOpen,
+  onOpenHistoryTab,
   setIsPipelineBuilderOpen,
 }: UseGlobalShortcutsOptions) {
   useEffect(() => {
@@ -64,13 +64,11 @@ export function useGlobalShortcuts({
         return;
       }
 
-      // Ctrl+Shift+H: Session Timeline
+      // Ctrl+Shift+H: Open Copilot History Tab (deep-link)
       if (isCtrlOrMeta && e.shiftKey && (keyLower === 'h' || code === 'KeyH')) {
         e.preventDefault();
         e.stopPropagation();
-        if (setIsTimelineOpen) {
-          setIsTimelineOpen((prev) => !prev);
-        }
+        onOpenHistoryTab?.();
         return;
       }
 
@@ -210,7 +208,7 @@ export function useGlobalShortcuts({
     setIsEditorOpen,
     setIsFileTreeOpen,
     setIsSettingsOpen,
-    setIsTimelineOpen,
+    onOpenHistoryTab,
     setIsPipelineBuilderOpen,
   ]);
 }

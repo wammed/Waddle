@@ -8,6 +8,7 @@ interface TerminalPaneProps {
   tab: TerminalTab;
   config: AppConfig;
   isActive: boolean;
+  localHostname?: string | null;
   onSelectPane: (tabId: string, paneId: string) => void;
   onClosePane: (tabId: string, paneId: string) => void;
   onToggleZoomPane: (tabId: string) => void;
@@ -20,6 +21,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   tab,
   config,
   isActive,
+  localHostname = null,
   onSelectPane,
   onClosePane,
   onToggleZoomPane,
@@ -446,6 +448,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
               isZoomed={Boolean(tab.isZoomed)}
               isResizing={Boolean(activeDrag !== null)}
               config={config}
+              localHostname={localHostname}
               slotClassName={`pane-slot-${index}`}
               onFocus={() => onSelectPane(tab.id, pane.id)}
               onClose={() => onClosePane(tab.id, pane.id)}

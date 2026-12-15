@@ -1,5 +1,6 @@
-import { SessionCommandRecord } from '../types';
+import { LegacySessionHistoryEntry, SessionCommandRecord } from '../types';
 import { maskSecrets } from './secretMasker';
+import { isTauri, TauriApi } from './tauriApi';
 
 const STORAGE_KEY = 'waddle_session_history_records';
 const MAX_RECORDS = 100;
@@ -98,6 +99,89 @@ class SessionHistoryManager {
     this.records = [];
     this.save();
   }
+
+  public clearLocalStateWithoutPersisting(): void {
+    this.records = [];
+    try {
+      const storage =
+        typeof localStorage !== 'undefined'
+          ? localStorage
+          : typeof window !== 'undefined'
+            ? window.localStorage
+            : undefined;
+      storage?.removeItem?.(STORAGE_KEY);
+      if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+        window.dispatchEvent(new CustomEvent('waddle-session-history-updated'));
+      }
+    } catch {
+      // ignore storage cleanup errors
+    }
+  }
 }
 
 export const sessionHistory = new SessionHistoryManager();
+
+/**
+ * One-shot migration from legacy `localStorage` session history (`D-P0-07` Step 2.5):
+ * sends entries to Rust `HistoryStore::migrate_legacy_records` for authoritative SecretMasker
+ * re-masking and removes the `localStorage` key only after Rust persistence succeeds.
+ */
+export async function migrateLegacySessionHistoryToSqlite(): Promise<number> {
+  const storage =
+    typeof localStorage !== 'undefined'
+      ? localStorage
+      : typeof window !== 'undefined'
+        ? window.localStorage
+        : undefined;
+  if (!isTauri() || !storage) {
+    return 0;
+  }
+
+  let raw: string | null = null;
+  try {
+    raw = storage.getItem(STORAGE_KEY);
+  } catch {
+    return 0;
+  }
+  if (!raw) {
+    return 0;
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return 0;
+  }
+  if (!Array.isArray(parsed)) {
+    return 0;
+  }
+
+  const entries: LegacySessionHistoryEntry[] = [];
+  for (const item of parsed) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Partial<SessionCommandRecord>;
+    if (typeof rec.id !== 'string' || typeof rec.command !== 'string') continue;
+    if (!rec.id.trim() || !rec.command.trim()) continue;
+    entries.push({
+      id: rec.id,
+      command: rec.command,
+      cwd: typeof rec.cwd === 'string' && rec.cwd ? rec.cwd : '~',
+      timestamp: typeof rec.timestamp === 'number' && Number.isFinite(rec.timestamp)
+        ? Math.trunc(rec.timestamp)
+        : Date.now(),
+      duration_ms: typeof rec.durationMs === 'number' && rec.durationMs >= 0
+        ? Math.trunc(rec.durationMs)
+        : null,
+      exit_code: typeof rec.exitCode === 'number' && Number.isFinite(rec.exitCode)
+        ? Math.trunc(rec.exitCode)
+        : null,
+      output_snippet: typeof rec.outputSnippet === 'string' ? rec.outputSnippet : null,
+      pane_id: typeof rec.paneId === 'string' ? rec.paneId : null,
+    });
+  }
+
+  const migrated = await TauriApi.historyMigrateLegacy(entries);
+  sessionHistory.clearLocalStateWithoutPersisting();
+  return migrated;
+}

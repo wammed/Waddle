@@ -17,7 +17,6 @@ import {
   SlidersHorizontal,
 } from 'lucide-react';
 import { PaneLayout, TerminalTab } from '../types';
-import waddleIcon from '../assets/waddle-icon.svg';
 import { useI18n } from '../i18n';
 import { LayoutSelectorPopover } from './LayoutSelectorPopover';
 import { RefreshConfirmModal } from './RefreshConfirmModal';
@@ -39,7 +38,7 @@ interface TitleBarProps {
   isFileTreeOpen: boolean;
   onToggleFileTree: () => void;
   onRefreshAll: () => void;
-  onOpenTimeline?: () => void;
+  onOpenHistory?: () => void;
   onOpenPipelineBuilder?: () => void;
 }
 
@@ -60,7 +59,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
   isFileTreeOpen,
   onToggleFileTree,
   onRefreshAll,
-  onOpenTimeline,
+  onOpenHistory,
   onOpenPipelineBuilder,
 }) => {
   const { t } = useI18n();
@@ -92,7 +91,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
       <div className="titlebar-left">
         <div className="app-brand">
           <img
-            src={waddleIcon}
+            src="/waddle-icon.svg"
             alt="Waddle"
             style={{
               width: '24px',
@@ -216,15 +215,15 @@ export const TitleBar: React.FC<TitleBarProps> = ({
           </button>
         )}
 
-        {onOpenTimeline && (
+        {onOpenHistory && (
           <button
-            id="btn-session-timeline"
+            id="btn-copilot-history"
             className="action-btn"
-            onClick={onOpenTimeline}
-            title={t.titleBar.timelineTooltip}
+            onClick={onOpenHistory}
+            title={t.titleBar.historyTooltip}
           >
             <History size={14} color="#89b4fa" />
-            <span>{t.titleBar.timeline}</span>
+            <span>{t.titleBar.history}</span>
           </button>
         )}
 

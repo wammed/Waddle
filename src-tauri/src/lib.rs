@@ -1,21 +1,37 @@
-pub mod ai;
+pub mod agent;
+pub mod ai_backend;
 pub mod clipboard_ops;
 pub mod command_policy;
 pub mod config;
 pub mod editor_ops;
+pub mod execution_types;
 pub mod fs_ops;
 pub mod git_ops;
+pub mod history_store;
 pub mod kitty;
+pub mod project_rules;
 pub mod pty;
+pub mod secret_masker;
+pub mod shell_integration;
 pub mod system;
 
-use ai::{
-    AiClient, ChatMessage, CommandSuggestion, ErrorExplanation, OllamaStatus, TerminalContext,
+use ai_backend::service::{
+    check_ollama_status_for_config, edit_code_with_backend, explain_error_with_backend,
+    generate_command_with_backend, resolve_configured_backend, resolve_effective_model,
+    stream_chat_with_backend, CommandSuggestion, ErrorExplanation, LegacyChatMessage, OllamaStatus,
+    TerminalContext,
 };
 use command_policy::{CommandPolicy, CommandPolicyEvaluation, PolicyAction};
 use config::ConfigManager;
-use pty::{PtyManager, PtySessionInfo};
-use tauri::{AppHandle, State};
+use execution_types::ExecutionRecord;
+use history_store::{
+    AgentAuditEntry, AiHistoryContext, HistoryQuery, HistoryQueryResult, HistoryStats,
+    HistoryStore, LegacySessionHistoryEntry, PruneReport,
+};
+use project_rules::{load_project_rules_info, ProjectRulesInfo};
+use pty::{PtyCreateOptions, PtyManager, PtySessionInfo};
+use shell_integration::{ShellIntegrationManager, ShellIntegrationStatus};
+use tauri::{AppHandle, Emitter, State};
 
 pub use clipboard_ops::*;
 pub use editor_ops::*;
@@ -30,7 +46,10 @@ pub use system::*;
 pub struct AppState {
     pub pty_manager: PtyManager,
     pub config_manager: ConfigManager,
-    pub ai_client: AiClient,
+    pub ai_credential_store: ai_backend::AiCredentialStore,
+    pub ai_capability_registry: ai_backend::CapabilityRegistry,
+    pub shell_integration_manager: ShellIntegrationManager,
+    pub history_store: HistoryStore,
 }
 
 // --- PTY Commands ---
@@ -44,9 +63,63 @@ async fn create_pty(
     cwd: Option<String>,
     shell: Option<String>,
 ) -> Result<PtySessionInfo, String> {
+    let mode = state.config_manager.load().terminal.shell_integration;
     state
         .pty_manager
-        .create_pty(app, rows, cols, cwd, shell)
+        .create_pty(
+            app,
+            PtyCreateOptions {
+                rows,
+                cols,
+                cwd,
+                shell,
+            },
+            &state.shell_integration_manager,
+            mode,
+        )
+        .await
+}
+
+#[tauri::command]
+async fn get_shell_integration_status(
+    state: State<'_, AppState>,
+    session_id: Option<String>,
+) -> Result<ShellIntegrationStatus, String> {
+    if let Some(sid) = session_id {
+        if let Ok(status) = state.pty_manager.get_shell_integration_status(&sid).await {
+            return Ok(status);
+        }
+    }
+    let terminal_cfg = state.config_manager.load().terminal;
+    let default_shell = terminal_cfg
+        .shell
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string()));
+    Ok(state
+        .shell_integration_manager
+        .effective_status(&default_shell, terminal_cfg.shell_integration))
+}
+
+#[tauri::command]
+async fn get_shell_integration_nonce(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<Option<String>, String> {
+    state
+        .pty_manager
+        .get_shell_integration_nonce(&session_id)
+        .await
+}
+
+#[tauri::command]
+async fn mark_shell_integration_fallback(
+    state: State<'_, AppState>,
+    session_id: String,
+    reason: String,
+) -> Result<ShellIntegrationStatus, String> {
+    state
+        .pty_manager
+        .mark_shell_integration_fallback(&session_id, reason)
         .await
 }
 
@@ -132,15 +205,100 @@ async fn get_session_cwd(state: State<'_, AppState>, session_id: String) -> Resu
     state.pty_manager.get_cwd(&session_id).await
 }
 
-// --- AI Commands (Ollama) ---
+#[tauri::command]
+async fn update_session_cwd(
+    state: State<'_, AppState>,
+    session_id: String,
+    cwd: String,
+) -> Result<String, String> {
+    state.pty_manager.update_cwd(&session_id, &cwd).await
+}
+
+// --- AI Commands (Unified on ai_backend Pipeline; Step 4.0) ---
+
+async fn resolve_active_ai_backend(
+    state: &AppState,
+    ai_cfg: &config::AiConfig,
+) -> Result<(Box<dyn ai_backend::AiBackend>, String), String> {
+    let (backend, configured_model) =
+        resolve_configured_backend(ai_cfg, &state.ai_credential_store)
+            .map_err(|err| ai_backend::to_user_error(&err).message)?;
+    let model = resolve_effective_model(backend.as_ref(), &configured_model)
+        .await
+        .map_err(|err| ai_backend::to_user_error(&err).message)?;
+    Ok((backend, model))
+}
 
 #[tauri::command]
 async fn check_ollama_status(
     state: State<'_, AppState>,
     endpoint: Option<String>,
 ) -> Result<OllamaStatus, String> {
-    let ep = endpoint.unwrap_or_else(|| "http://localhost:11434".to_string());
-    Ok(state.ai_client.check_ollama_status(&ep).await)
+    let config = state.config_manager.load();
+    Ok(
+        check_ollama_status_for_config(endpoint.as_deref(), &config.ai, &state.ai_credential_store)
+            .await,
+    )
+}
+
+// --- AI Backend Commands (Phase 3 Step 3.6) ---
+
+#[tauri::command]
+async fn ai_backend_check_connection(
+    state: State<'_, AppState>,
+    backend: ai_backend::BackendKind,
+    endpoint: String,
+) -> Result<ai_backend::AiBackendStatusPayload, String> {
+    Ok(ai_backend::check_backend_connection_for_settings(
+        backend,
+        &endpoint,
+        &state.ai_credential_store,
+    )
+    .await)
+}
+
+#[tauri::command]
+fn ai_backend_get_auth_status(
+    state: State<'_, AppState>,
+    backend: ai_backend::BackendKind,
+) -> ai_backend::AuthStatus {
+    state.ai_credential_store.auth_status(backend)
+}
+
+#[tauri::command]
+fn ai_backend_set_auth(
+    state: State<'_, AppState>,
+    backend: ai_backend::BackendKind,
+    token: String,
+) -> Result<ai_backend::AuthStatus, String> {
+    state
+        .ai_credential_store
+        .set_bearer_token(backend, ai_backend::SecretString::new(token))
+}
+
+#[tauri::command]
+fn ai_backend_clear_auth(
+    state: State<'_, AppState>,
+    backend: ai_backend::BackendKind,
+) -> Result<ai_backend::AuthStatus, String> {
+    state.ai_credential_store.clear_auth(backend)
+}
+
+#[tauri::command]
+fn ai_backend_migrate_localhost_endpoint(
+    backend: ai_backend::BackendKind,
+    endpoint: String,
+) -> Result<String, ai_backend::AiBackendErrorInfo> {
+    ai_backend::migrate_legacy_localhost_endpoint(&endpoint, backend)
+}
+
+#[tauri::command]
+fn ai_backend_validate_endpoint(
+    endpoint: String,
+) -> Result<String, ai_backend::AiBackendErrorInfo> {
+    ai_backend::LocalAiEndpoint::parse(&endpoint)
+        .map(|ep| ep.normalized_base_url())
+        .map_err(|err| ai_backend::to_user_error(&err))
 }
 
 #[tauri::command]
@@ -153,10 +311,17 @@ async fn generate_command(
     if context.language.is_none() {
         context.language = Some(config.general.language.clone());
     }
-    state
-        .ai_client
-        .generate_command(&prompt, &context, &config.ai)
-        .await
+    let (backend, model) = resolve_active_ai_backend(&state, &config.ai).await?;
+    generate_command_with_backend(
+        backend.as_ref(),
+        &state.ai_capability_registry,
+        &model,
+        &prompt,
+        &context,
+        &config.ai,
+    )
+    .await
+    .map_err(|err| ai_backend::to_user_error(&err).message)
 }
 
 #[tauri::command]
@@ -171,10 +336,19 @@ async fn explain_error(
     if context.language.is_none() {
         context.language = Some(config.general.language.clone());
     }
-    state
-        .ai_client
-        .explain_error(&command, &output, exit_code, &context, &config.ai)
-        .await
+    let (backend, model) = resolve_active_ai_backend(&state, &config.ai).await?;
+    explain_error_with_backend(
+        backend.as_ref(),
+        &state.ai_capability_registry,
+        &model,
+        &command,
+        &output,
+        exit_code,
+        &context,
+        &config.ai,
+    )
+    .await
+    .map_err(|err| ai_backend::to_user_error(&err).message)
 }
 
 #[tauri::command]
@@ -182,17 +356,32 @@ async fn stream_ai_chat(
     app: AppHandle,
     state: State<'_, AppState>,
     chat_id: String,
-    messages: Vec<ChatMessage>,
+    messages: Vec<LegacyChatMessage>,
     mut context: TerminalContext,
 ) -> Result<(), String> {
     let config = state.config_manager.load();
     if context.language.is_none() {
         context.language = Some(config.general.language.clone());
     }
-    state
-        .ai_client
-        .stream_chat(app, chat_id, messages, &context, &config.ai)
-        .await
+    let (backend, model) = resolve_active_ai_backend(&state, &config.ai).await?;
+    let chunk_event = format!("ai-chat-chunk-{chat_id}");
+    let done_event = format!("ai-chat-done-{chat_id}");
+    stream_chat_with_backend(
+        backend.as_ref(),
+        &state.ai_capability_registry,
+        &model,
+        &messages,
+        &context,
+        &config.ai,
+        |delta| {
+            let _ = app.emit(&chunk_event, delta);
+        },
+        || {
+            let _ = app.emit(&done_event, ());
+        },
+    )
+    .await
+    .map_err(|err| ai_backend::to_user_error(&err).message)
 }
 
 #[tauri::command]
@@ -207,16 +396,19 @@ async fn ai_edit_code(
     if context.language.is_none() {
         context.language = Some(config.general.language.clone());
     }
-    state
-        .ai_client
-        .edit_code(
-            &instruction,
-            &code,
-            file_name.as_deref(),
-            &context,
-            &config.ai,
-        )
-        .await
+    let (backend, model) = resolve_active_ai_backend(&state, &config.ai).await?;
+    edit_code_with_backend(
+        backend.as_ref(),
+        &state.ai_capability_registry,
+        &model,
+        &instruction,
+        &code,
+        file_name.as_deref(),
+        &context,
+        &config.ai,
+    )
+    .await
+    .map_err(|err| ai_backend::to_user_error(&err).message)
 }
 
 #[tauri::command]
@@ -224,12 +416,101 @@ fn get_project_rules(
     state: State<'_, AppState>,
     cwd: String,
     lang: Option<String>,
-) -> Result<Option<ai::ProjectRulesInfo>, String> {
+) -> Result<Option<ProjectRulesInfo>, String> {
     let effective_lang = lang.unwrap_or_else(|| {
         let config = state.config_manager.load();
         config.general.language
     });
-    Ok(ai::load_project_rules_info(&cwd, Some(&effective_lang)))
+    Ok(load_project_rules_info(&cwd, Some(&effective_lang)))
+}
+
+// --- Command History Commands ---
+
+#[tauri::command]
+fn history_upsert_record(
+    state: State<'_, AppState>,
+    record: ExecutionRecord,
+) -> Result<(), String> {
+    state.history_store.upsert_record(&record)
+}
+
+#[tauri::command]
+fn history_get_record(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<Option<ExecutionRecord>, String> {
+    state.history_store.get_record(&id)
+}
+
+#[tauri::command]
+fn history_query_records(
+    state: State<'_, AppState>,
+    query: HistoryQuery,
+) -> Result<HistoryQueryResult, String> {
+    state.history_store.query_records(&query)
+}
+
+#[tauri::command]
+fn history_delete_record(state: State<'_, AppState>, id: String) -> Result<bool, String> {
+    state.history_store.delete_record(&id)
+}
+
+#[tauri::command]
+fn history_delete_session_records(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<usize, String> {
+    state.history_store.delete_session_records(&session_id)
+}
+
+#[tauri::command]
+fn history_clear_records(state: State<'_, AppState>) -> Result<usize, String> {
+    state.history_store.clear_all_records()
+}
+
+#[tauri::command]
+fn history_get_stats(state: State<'_, AppState>) -> Result<HistoryStats, String> {
+    state.history_store.get_stats()
+}
+
+#[tauri::command]
+fn history_query_audit_log(
+    state: State<'_, AppState>,
+    run_id: Option<String>,
+    limit: Option<usize>,
+) -> Result<Vec<AgentAuditEntry>, String> {
+    state
+        .history_store
+        .query_audit_entries(run_id.as_deref(), limit)
+}
+
+#[tauri::command]
+fn history_delete_before(state: State<'_, AppState>, before_ms: i64) -> Result<usize, String> {
+    state.history_store.delete_records_before(before_ms)
+}
+
+#[tauri::command]
+fn history_prune_now(state: State<'_, AppState>) -> Result<PruneReport, String> {
+    state.history_store.prune_expired_and_oversized()
+}
+
+#[tauri::command]
+fn history_migrate_legacy(
+    state: State<'_, AppState>,
+    entries: Vec<LegacySessionHistoryEntry>,
+) -> Result<usize, String> {
+    state.history_store.migrate_legacy_records(entries)
+}
+
+#[tauri::command]
+fn history_query_ai_context(
+    state: State<'_, AppState>,
+    session_id: String,
+    pane_id: Option<String>,
+) -> Result<AiHistoryContext, String> {
+    state
+        .history_store
+        .query_ai_context(&session_id, pane_id.as_deref())
 }
 
 // --- Kitty Graphics Commands ---
@@ -257,7 +538,13 @@ fn kitty_read_file(
 pub fn run() {
     let pty_manager = PtyManager::new();
     let config_manager = ConfigManager::new();
-    let ai_client = AiClient::new();
+    let ai_credential_store = ai_backend::AiCredentialStore::new();
+    let ai_capability_registry = ai_backend::CapabilityRegistry::new();
+    let shell_integration_manager = ShellIntegrationManager::new();
+    let history_store = HistoryStore::open_default();
+    let startup_cfg = config_manager.load();
+    history_store.set_retention_policy((&startup_cfg.history).into());
+    let _ = history_store.prune_expired_and_oversized();
 
     // Clean up stale autosaves (> 7 days) on startup
     let _ = clean_stale_autosaves(AUTOSAVE_STALE_SECS);
@@ -265,7 +552,10 @@ pub fn run() {
     let state = AppState {
         pty_manager,
         config_manager,
-        ai_client,
+        ai_credential_store,
+        ai_capability_registry,
+        shell_integration_manager,
+        history_store,
     };
 
     tauri::Builder::default()
@@ -281,6 +571,10 @@ pub fn run() {
             resize_pty,
             close_pty,
             get_session_cwd,
+            update_session_cwd,
+            get_shell_integration_status,
+            get_shell_integration_nonce,
+            mark_shell_integration_fallback,
             get_git_status,
             git_stage_file,
             git_unstage_file,
@@ -305,6 +599,12 @@ pub fn run() {
             rename_file,
             reveal_in_file_manager,
             check_ollama_status,
+            ai_backend_check_connection,
+            ai_backend_get_auth_status,
+            ai_backend_set_auth,
+            ai_backend_clear_auth,
+            ai_backend_migrate_localhost_endpoint,
+            ai_backend_validate_endpoint,
             evaluate_command_policy,
             generate_command,
             explain_error,
@@ -319,6 +619,18 @@ pub fn run() {
             get_system_info,
             kitty_read_file,
             log_kitty_debug,
+            history_upsert_record,
+            history_get_record,
+            history_query_records,
+            history_delete_record,
+            history_delete_session_records,
+            history_clear_records,
+            history_get_stats,
+            history_query_audit_log,
+            history_delete_before,
+            history_prune_now,
+            history_migrate_legacy,
+            history_query_ai_context,
             editor_open_file,
             editor_save_file,
             editor_save_autosave,

@@ -1,4 +1,6 @@
+.DS_Store
 .aider*
+scratch/
 node_modules/
 dist/
 src-tauri/target/
@@ -12,4 +14,18 @@ playwright-report/
 # Documentation
 docs/TEST*
 docs/Waddle*
-docs.phase0/
+docs/phase0/
+docs/DECISIONS.md
+docs/SESSION_HANDOVER.md
+docs/WADDLE_AGENT_IMPLEMENTATION_PLAN_v2_0_4.md
+docs/SECURITY_STATUS.md
+docs/SECURITY_STATUS_ja.md
+
+# Agent rules
+.agents/rules/documentation.md
+.agents/rules/rust-verification.md
+
+# Local developer & verification tools
+generate_icons.py
+src/components/TestPlanModal.tsx
+src/data/testPlanData.ts

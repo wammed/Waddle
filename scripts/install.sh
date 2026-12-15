@@ -99,9 +99,9 @@ fi
 
 # Ensure scalable SVG icons
 mkdir -p "$ICONS_BASE/scalable/apps"
-if [[ -f "$ROOT_DIR/images/waddle-icon.svg" ]]; then
-    install -Dm644 "$ROOT_DIR/images/waddle-icon.svg" "$ICONS_BASE/scalable/apps/waddle.svg"
-    install -Dm644 "$ROOT_DIR/images/waddle-icon.svg" "$ICONS_BASE/scalable/apps/com.waddle.terminal.svg"
+if [[ -f "$ROOT_DIR/public/waddle-icon.svg" ]]; then
+    install -Dm644 "$ROOT_DIR/public/waddle-icon.svg" "$ICONS_BASE/scalable/apps/waddle.svg"
+    install -Dm644 "$ROOT_DIR/public/waddle-icon.svg" "$ICONS_BASE/scalable/apps/com.waddle.terminal.svg"
 fi
 
 # Ensure raster PNG icons for standard desktop launcher resolutions

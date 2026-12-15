@@ -1,0 +1,58 @@
+pub mod analysis;
+pub mod context;
+pub mod delegation;
+pub mod investigation;
+pub mod request_analysis;
+pub mod review;
+pub mod task_planner;
+pub mod types;
+
+#[cfg(test)]
+mod tests;
+
+pub use analysis::{
+    analysis_json_schema, clean_and_mask_terminal_output, compress_head_tail_for_budget,
+    run_analysis, serialize_untrusted_json_escaped, validate_analysis_output, AnalysisEvidenceItem,
+    AnalysisInput, AnalysisModelOutput, AnalysisResult, CompressedArtifactReport,
+    CompressionMetadata, TerminalOutputEntry,
+};
+
+pub use context::{
+    assemble_agent_context, load_history_context_for_agent, resolve_model_context_info_or_fallback,
+    AgentContextInput, AgentStepLogContext, AgentStepSummaryContext, AssembledAgentContext,
+    DEFAULT_AGENT_SAFETY_POLICY_PROMPT,
+};
+pub use delegation::{
+    run_delegation, AiBackendDelegationDriver, DelegatedStepRecord, DelegatedSubagentOutcome,
+    DelegationConfig, DelegationDriver, DelegationInput, DelegationResult, DelegationRunContext,
+    DEFAULT_MAX_REPLANS_PER_RUN, MAX_CONFIGURABLE_REPLANS_PER_RUN,
+    MAX_CONFIGURABLE_STEP_TIMEOUT_SECS,
+};
+pub use investigation::{
+    investigation_json_schema, run_investigation, validate_investigation_output,
+    AgentSafeCommandExecutor, CollectedReadOnlyArtifact, InvestigationEvidenceItem,
+    InvestigationInput, InvestigationModelOutput, InvestigationResult,
+    MAX_INVESTIGATION_DIR_ENTRIES, MAX_INVESTIGATION_EXCERPT_CHARS, MAX_INVESTIGATION_FILE_BYTES,
+};
+pub use request_analysis::{
+    analyze_request, request_analysis_json_schema, validate_request_analysis_output,
+    ExtractedRequestInfo, RequestAnalysisInput, RequestAnalysisOutput, RequestAnalysisResult,
+    RequestIntent, TaskComplexity,
+};
+pub use review::{
+    map_verdict_to_loop_decision, review_json_schema, run_review, validate_review_output,
+    DiscrepancyCategory, ReviewDiscrepancy, ReviewEvidenceItem, ReviewInput, ReviewModelOutput,
+    ReviewResult, ReviewVerdict,
+};
+pub use task_planner::{
+    create_task_plan, task_plan_json_schema, validate_task_plan_model_output, PlanLoopDecision,
+    PlanStatus, PlanStepStatus, PlanStopReason, PlannedStep, PlannedStepGate, StepLimitCheck,
+    TaskPlan, TaskPlanModelOutput, TaskPlanModelStep, TaskPlanResult, TaskPlannerInput,
+    MAX_CONFIGURABLE_STEPS_PER_RUN,
+};
+pub use types::{
+    evaluate_phase4_command_gate, AgentModelRouting, AgentSafeCommand, EvaluatedAgentCommand,
+    ModelTarget, OrchestratorStage, Phase4ExecutionGate, SubagentInput, SubagentModelOverrides,
+    SubagentOutput, SubagentRole, SubagentStatus, UntrustedDataEnvelope, UntrustedDataSource,
+    AGENT_SLIDING_WINDOW_RAW_STEPS, DEFAULT_MAX_STEPS_PER_RUN, DEFAULT_STEP_TIMEOUT_SECS,
+};

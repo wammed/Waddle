@@ -14,6 +14,9 @@ import {
   FileJson,
   AlertCircle,
   Sparkles,
+  MessageSquare,
+  History,
+  SlidersHorizontal,
 } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -22,13 +25,20 @@ import { TauriApi } from '../services/tauriApi';
 import { useI18n } from '../i18n';
 import { DangerousCommandModal, isDangerousCommand } from './DangerousCommandModal';
 import { maskSecrets } from '../services/secretMasker';
+import { HistoryPanelTab } from './HistoryPanelTab';
 
-interface AiSidebarProps {
+export type CopilotTab = 'chat' | 'agent' | 'history' | 'pipeline';
+
+export interface AiSidebarProps {
   isOpen: boolean;
   onClose: () => void;
   context: TerminalContext;
   onInsertCommand: (command: string) => void;
   onExecuteCommand: (command: string, confirmed?: boolean) => void;
+  activeTab?: CopilotTab;
+  onTabChange?: (tab: CopilotTab) => void;
+  activeSessionId?: string;
+  onOpenPipelineBuilder?: () => void;
 }
 
 export const AiSidebar: React.FC<AiSidebarProps> = ({
@@ -37,8 +47,18 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({
   context,
   onInsertCommand,
   onExecuteCommand,
+  activeTab,
+  onTabChange,
+  activeSessionId,
+  onOpenPipelineBuilder,
 }) => {
   const { t } = useI18n();
+  const [internalTab, setInternalTab] = useState<CopilotTab>('chat');
+  const currentTab = activeTab ?? internalTab;
+  const selectTab = (tab: CopilotTab) => {
+    setInternalTab(tab);
+    onTabChange?.(tab);
+  };
   const [messages, setMessages] = useState<ChatMessage[]>([
     {
       id: 'welcome',
@@ -210,14 +230,15 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({
   if (!isOpen) return null;
 
   return (
-    <aside className="ai-sidebar">
+    <aside className="ai-sidebar copilot-panel" data-active-tab={currentTab}>
       <div className="sidebar-header">
         <div className="sidebar-title">
           <Bot size={16} />
           <span>{t.copilot.title}</span>
         </div>
         <div style={{ display: 'flex', gap: '4px', position: 'relative' }}>
-          <div ref={exportMenuRef} style={{ position: 'relative' }}>
+          {currentTab === 'chat' && (
+            <div ref={exportMenuRef} style={{ position: 'relative' }}>
             <button
               className={`action-btn ${isExportMenuOpen ? 'active' : ''}`}
               onClick={() => setIsExportMenuOpen(!isExportMenuOpen)}
@@ -294,21 +315,70 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({
                 </button>
               </div>
             )}
-          </div>
-          <button
-            className="action-btn"
-            onClick={handleClearHistory}
-            title={t.common.clear}
-          >
-            <Trash2 size={13} />
-          </button>
+            </div>
+          )}
+          {currentTab === 'chat' && (
+            <button
+              className="action-btn"
+              onClick={handleClearHistory}
+              title={t.common.clear}
+            >
+              <Trash2 size={13} />
+            </button>
+          )}
           <button className="action-btn" onClick={onClose} title={t.common.close}>
             <X size={14} />
           </button>
         </div>
       </div>
 
-      <div className="chat-history">
+      {/* Copilot 4-tab switcher (D-A4: Chat / Agent / History / Pipeline) */}
+      <div className="copilot-tabs" role="tablist" aria-label={t.copilot.title}>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={currentTab === 'chat'}
+          className={`copilot-tab-btn ${currentTab === 'chat' ? 'active' : ''}`}
+          onClick={() => selectTab('chat')}
+        >
+          <MessageSquare size={13} />
+          <span>{t.copilot.tabs.chat}</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={currentTab === 'agent'}
+          className={`copilot-tab-btn ${currentTab === 'agent' ? 'active' : ''}`}
+          onClick={() => selectTab('agent')}
+        >
+          <Bot size={13} />
+          <span>{t.copilot.tabs.agent}</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={currentTab === 'history'}
+          className={`copilot-tab-btn ${currentTab === 'history' ? 'active' : ''}`}
+          onClick={() => selectTab('history')}
+        >
+          <History size={13} />
+          <span>{t.copilot.tabs.history}</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={currentTab === 'pipeline'}
+          className={`copilot-tab-btn ${currentTab === 'pipeline' ? 'active' : ''}`}
+          onClick={() => selectTab('pipeline')}
+        >
+          <SlidersHorizontal size={13} />
+          <span>{t.copilot.tabs.pipeline}</span>
+        </button>
+      </div>
+
+      {currentTab === 'chat' && (
+        <>
+          <div className="chat-history">
         {messages.map((msg, index) => (
           <div key={msg.id || index} className={`chat-bubble ${msg.role}`}>
             {msg.role === 'assistant' ? (
@@ -458,8 +528,44 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({
           </button>
         </div>
       </div>
+        </>
+      )}
 
-      {confirmCmd && (
+      {currentTab === 'history' && (
+        <HistoryPanelTab
+          activeSessionId={activeSessionId}
+          onInsertCommand={onInsertCommand}
+        />
+      )}
+
+      {currentTab === 'agent' && (
+        <div className="copilot-tab-placeholder">
+          <Bot size={28} color="var(--accent)" />
+          <h3>{t.copilot.agentTab.title}</h3>
+          <p>{t.copilot.agentTab.description}</p>
+          <span className="history-meta-chip">{t.copilot.agentTab.statusBadge}</span>
+        </div>
+      )}
+
+      {currentTab === 'pipeline' && (
+        <div className="copilot-tab-placeholder">
+          <SlidersHorizontal size={28} color="#a6e3a1" />
+          <h3>{t.copilot.pipelineTab.title}</h3>
+          <p>{t.copilot.pipelineTab.description}</p>
+          {onOpenPipelineBuilder && (
+            <button
+              type="button"
+              className="history-action-btn primary"
+              onClick={onOpenPipelineBuilder}
+            >
+              <SlidersHorizontal size={13} />
+              <span>{t.copilot.pipelineTab.openBuilderBtn}</span>
+            </button>
+          )}
+        </div>
+      )}
+
+      {currentTab === 'chat' && confirmCmd && (
         <DangerousCommandModal
           isOpen={true}
           command={confirmCmd}

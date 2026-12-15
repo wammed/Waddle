@@ -2,13 +2,19 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct AiConfig {
-    pub provider: String, // "ollama"
+    pub provider: String, // "ollama" | "openai_compatible"
     pub ollama_endpoint: String,
     pub ollama_model: String,
+    #[serde(default = "default_openai_compat_endpoint")]
+    pub openai_compat_endpoint: String,
+    #[serde(default)]
+    pub openai_compat_model: String,
     pub temperature: f32,
     pub custom_system_prompt: Option<String>,
     #[serde(default = "default_true")]
@@ -19,12 +25,41 @@ fn default_true() -> bool {
     true
 }
 
+fn default_openai_compat_endpoint() -> String {
+    "http://127.0.0.1:1234/v1".to_string()
+}
+
+impl AiConfig {
+    /// Validates `ollama_endpoint` against D-C1 (`127.0.0.1` only) and D-P0-04 (`1024..=65535`).
+    /// Never silently rewrites legacy `localhost` values (D-P0-05).
+    pub fn validate_endpoint(&self) -> Result<crate::ai_backend::LocalAiEndpoint, String> {
+        crate::ai_backend::LocalAiEndpoint::parse(&self.ollama_endpoint).map_err(|e| e.to_string())
+    }
+
+    /// Validates all AI backend settings (`provider`, `ollama_endpoint`, `openai_compat_endpoint`).
+    pub fn validate_all(&self) -> Result<(), String> {
+        if self.provider != "ollama" && self.provider != "openai_compatible" {
+            return Err(format!(
+                "Unsupported AI provider '{}': expected 'ollama' or 'openai_compatible'",
+                self.provider
+            ));
+        }
+        crate::ai_backend::LocalAiEndpoint::parse(&self.ollama_endpoint)
+            .map_err(|e| format!("Ollama endpoint invalid: {e}"))?;
+        crate::ai_backend::LocalAiEndpoint::parse(&self.openai_compat_endpoint)
+            .map_err(|e| format!("OpenAI-compatible endpoint invalid: {e}"))?;
+        Ok(())
+    }
+}
+
 impl Default for AiConfig {
     fn default() -> Self {
         Self {
             provider: "ollama".to_string(),
-            ollama_endpoint: "http://localhost:11434".to_string(),
+            ollama_endpoint: "http://127.0.0.1:11434".to_string(),
             ollama_model: "llama3.2".to_string(),
+            openai_compat_endpoint: default_openai_compat_endpoint(),
+            openai_compat_model: String::new(),
             temperature: 0.2,
             custom_system_prompt: None,
             enable_project_rules: true,
@@ -52,6 +87,8 @@ pub struct TerminalConfig {
     pub mask_secrets: bool,
     #[serde(default = "default_true")]
     pub watchdog_auto_analyze: bool,
+    #[serde(default)]
+    pub shell_integration: crate::shell_integration::ShellIntegrationMode,
 }
 
 fn default_background_image() -> Option<String> {
@@ -78,6 +115,7 @@ impl Default for TerminalConfig {
             background_blur: 0,
             mask_secrets: true,
             watchdog_auto_analyze: true,
+            shell_integration: crate::shell_integration::ShellIntegrationMode::Auto,
         }
     }
 }
@@ -189,6 +227,65 @@ impl Default for EditorConfig {
     }
 }
 
+pub const HISTORY_RETENTION_DAYS_DEFAULT: u32 = 30;
+pub const HISTORY_RETENTION_DAYS_MIN: u32 = 7;
+pub const HISTORY_RETENTION_DAYS_MAX: u32 = 90;
+pub const HISTORY_MAX_SIZE_MB_DEFAULT: u32 = 50;
+pub const HISTORY_MAX_SIZE_MB_MIN: u32 = 5;
+pub const HISTORY_MAX_SIZE_MB_MAX: u32 = 50;
+pub const HISTORY_MAX_RECORDS_DEFAULT: usize = 10_000;
+pub const HISTORY_MAX_RECORDS_MIN: usize = 100;
+pub const HISTORY_MAX_RECORDS_MAX: usize = 10_000;
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct HistoryConfig {
+    #[serde(default = "default_history_retention_days")]
+    pub retention_days: u32,
+    #[serde(default = "default_history_max_size_mb")]
+    pub max_size_mb: u32,
+    #[serde(default = "default_history_max_records")]
+    pub max_records: usize,
+}
+
+fn default_history_retention_days() -> u32 {
+    HISTORY_RETENTION_DAYS_DEFAULT
+}
+
+fn default_history_max_size_mb() -> u32 {
+    HISTORY_MAX_SIZE_MB_DEFAULT
+}
+
+fn default_history_max_records() -> usize {
+    HISTORY_MAX_RECORDS_DEFAULT
+}
+
+impl Default for HistoryConfig {
+    fn default() -> Self {
+        Self {
+            retention_days: HISTORY_RETENTION_DAYS_DEFAULT,
+            max_size_mb: HISTORY_MAX_SIZE_MB_DEFAULT,
+            max_records: HISTORY_MAX_RECORDS_DEFAULT,
+        }
+    }
+}
+
+impl HistoryConfig {
+    /// Clamps history retention and capacity limits to safe bounds (`D-P0-07`: unlimited disabled).
+    pub fn normalized(&self) -> Self {
+        Self {
+            retention_days: self
+                .retention_days
+                .clamp(HISTORY_RETENTION_DAYS_MIN, HISTORY_RETENTION_DAYS_MAX),
+            max_size_mb: self
+                .max_size_mb
+                .clamp(HISTORY_MAX_SIZE_MB_MIN, HISTORY_MAX_SIZE_MB_MAX),
+            max_records: self
+                .max_records
+                .clamp(HISTORY_MAX_RECORDS_MIN, HISTORY_MAX_RECORDS_MAX),
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
 pub struct AppConfig {
     #[serde(default)]
@@ -201,6 +298,8 @@ pub struct AppConfig {
     pub kitty_graphics: KittyGraphicsConfig,
     #[serde(default)]
     pub editor: EditorConfig,
+    #[serde(default)]
+    pub history: HistoryConfig,
 }
 
 pub struct ConfigManager {
@@ -271,7 +370,11 @@ impl ConfigManager {
             .unwrap_or_else(|| PathBuf::from("."))
             .join("waddle");
         let _ = fs::create_dir_all(&config_dir);
-        crate::ai::ensure_global_rules(&config_dir);
+        #[cfg(unix)]
+        {
+            let _ = fs::set_permissions(&config_dir, fs::Permissions::from_mode(0o700));
+        }
+        crate::project_rules::ensure_global_rules(&config_dir);
         Self {
             config_path: config_dir.join("config.json"),
             config_dir,
@@ -282,11 +385,20 @@ impl ConfigManager {
         let safe_name = validate_image_data_and_filename(file_name, data)?;
         let wallpapers_dir = self.config_dir.join("wallpapers");
         let _ = fs::create_dir_all(&wallpapers_dir);
+        #[cfg(unix)]
+        {
+            let _ = fs::set_permissions(&self.config_dir, fs::Permissions::from_mode(0o700));
+            let _ = fs::set_permissions(&wallpapers_dir, fs::Permissions::from_mode(0o700));
+        }
 
         let file_path = wallpapers_dir.join(safe_name);
 
         fs::write(&file_path, data)
             .map_err(|e| format!("Failed to save wallpaper image: {}", e))?;
+        #[cfg(unix)]
+        {
+            let _ = fs::set_permissions(&file_path, fs::Permissions::from_mode(0o600));
+        }
 
         Ok(file_path.to_string_lossy().to_string())
     }
@@ -322,10 +434,26 @@ impl ConfigManager {
     }
 
     pub fn load(&self) -> AppConfig {
+        #[cfg(unix)]
+        {
+            if self.config_dir.exists() {
+                let _ = fs::set_permissions(&self.config_dir, fs::Permissions::from_mode(0o700));
+            }
+        }
         if self.config_path.exists() {
+            #[cfg(unix)]
+            {
+                let _ = fs::set_permissions(&self.config_path, fs::Permissions::from_mode(0o600));
+            }
             if let Ok(content) = fs::read_to_string(&self.config_path) {
                 if let Ok(mut cfg) = serde_json::from_str::<AppConfig>(&content) {
-                    if self.migrate_base64_wallpaper(&mut cfg) {
+                    let mut needs_save = self.migrate_base64_wallpaper(&mut cfg);
+                    let normalized_history = cfg.history.normalized();
+                    if cfg.history != normalized_history {
+                        cfg.history = normalized_history;
+                        needs_save = true;
+                    }
+                    if needs_save {
                         let _ = self.save_internal(&cfg);
                     }
                     return cfg;
@@ -338,15 +466,28 @@ impl ConfigManager {
     }
 
     fn save_internal(&self, config: &AppConfig) -> Result<(), String> {
+        if !self.config_dir.exists() {
+            let _ = fs::create_dir_all(&self.config_dir);
+        }
+        #[cfg(unix)]
+        {
+            let _ = fs::set_permissions(&self.config_dir, fs::Permissions::from_mode(0o700));
+        }
         let json = serde_json::to_string_pretty(config)
             .map_err(|e| format!("Failed to serialize config: {}", e))?;
         fs::write(&self.config_path, json)
             .map_err(|e| format!("Failed to write config file: {}", e))?;
+        #[cfg(unix)]
+        {
+            let _ = fs::set_permissions(&self.config_path, fs::Permissions::from_mode(0o600));
+        }
         Ok(())
     }
 
     pub fn save(&self, config: &AppConfig) -> Result<(), String> {
         let mut cfg = config.clone();
+        cfg.ai.validate_all()?;
+        cfg.history = cfg.history.normalized();
         if let Some(ref bg) = cfg.terminal.background_image {
             validate_wallpaper_file_path(bg)?;
         }
@@ -564,6 +705,205 @@ mod tests {
         )
         .unwrap();
         assert!(validate_wallpaper_file_path(real_png_path.to_str().unwrap()).is_ok());
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_terminal_config_shell_integration_default_and_serde() {
+        use crate::shell_integration::ShellIntegrationMode;
+
+        let default_cfg = TerminalConfig::default();
+        assert_eq!(default_cfg.shell_integration, ShellIntegrationMode::Auto);
+
+        let json_missing_field = r#"{
+            "font_family": "monospace",
+            "font_size": 14,
+            "theme": "waddle_dark",
+            "cursor_style": "block",
+            "cursor_blink": true,
+            "opacity": 0.95,
+            "scrollback": 10000
+        }"#;
+        let parsed: TerminalConfig = serde_json::from_str(json_missing_field).unwrap();
+        assert_eq!(parsed.shell_integration, ShellIntegrationMode::Auto);
+
+        let off_cfg = TerminalConfig {
+            shell_integration: ShellIntegrationMode::Off,
+            ..Default::default()
+        };
+        let serialized = serde_json::to_string(&off_cfg).unwrap();
+        assert!(serialized.contains("\"shell_integration\":\"off\""));
+        let round_trip: TerminalConfig = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(round_trip.shell_integration, ShellIntegrationMode::Off);
+    }
+
+    #[test]
+    fn test_history_config_clamping_and_permissions() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("waddle_hist_cfg_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&temp_dir).unwrap();
+        let manager = ConfigManager {
+            config_path: temp_dir.join("config.json"),
+            config_dir: temp_dir.clone(),
+        };
+
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.history.retention_days, 30);
+        assert_eq!(cfg.history.max_size_mb, 50);
+        assert_eq!(cfg.history.max_records, 10_000);
+
+        // Out-of-range inputs (e.g., 0 or "unlimited" large numbers) must be clamped
+        cfg.history.retention_days = 0;
+        cfg.history.max_size_mb = 999;
+        cfg.history.max_records = 50_000;
+        manager.save(&cfg).unwrap();
+
+        let loaded = manager.load();
+        assert_eq!(loaded.history.retention_days, HISTORY_RETENTION_DAYS_MIN);
+        assert_eq!(loaded.history.max_size_mb, HISTORY_MAX_SIZE_MB_MAX);
+        assert_eq!(loaded.history.max_records, HISTORY_MAX_RECORDS_MAX);
+
+        cfg.history.retention_days = 365;
+        assert_eq!(
+            cfg.history.normalized().retention_days,
+            HISTORY_RETENTION_DAYS_MAX
+        );
+
+        #[cfg(unix)]
+        {
+            let dir_mode = fs::metadata(&temp_dir).unwrap().permissions().mode() & 0o777;
+            let file_mode = fs::metadata(&manager.config_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(file_mode, 0o600);
+        }
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_d_p0_05_legacy_localhost_config_not_silently_migrated_and_rejected_on_save() {
+        let temp_dir = std::env::temp_dir().join(format!("waddle_dp005_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&temp_dir).unwrap();
+        let manager = ConfigManager {
+            config_path: temp_dir.join("config.json"),
+            config_dir: temp_dir.clone(),
+        };
+
+        let legacy_json = r#"{
+            "ai": {
+                "provider": "ollama",
+                "ollama_endpoint": "http://localhost:11434",
+                "ollama_model": "llama3.2",
+                "temperature": 0.2
+            },
+            "terminal": {
+                "font_family": "monospace",
+                "font_size": 14,
+                "theme": "waddle_dark",
+                "cursor_style": "block",
+                "cursor_blink": true,
+                "opacity": 0.95,
+                "scrollback": 10000
+            }
+        }"#;
+        fs::write(&manager.config_path, legacy_json).unwrap();
+
+        // 1. Load must NOT silently rewrite localhost -> 127.0.0.1
+        let loaded = manager.load();
+        assert_eq!(loaded.ai.ollama_endpoint, "http://localhost:11434");
+
+        // 2. Explicit validation detects legacy localhost as an error
+        assert!(loaded.ai.validate_endpoint().is_err());
+
+        // 3. Saving legacy/invalid endpoint is explicitly rejected
+        assert!(manager.save(&loaded).is_err());
+
+        // 4. Default config uses 127.0.0.1 and passes validation & save
+        let default_cfg = AppConfig::default();
+        assert_eq!(default_cfg.ai.ollama_endpoint, "http://127.0.0.1:11434");
+        assert_eq!(
+            default_cfg.ai.openai_compat_endpoint,
+            "http://127.0.0.1:1234/v1"
+        );
+        assert!(default_cfg.ai.validate_all().is_ok());
+        assert!(manager.save(&default_cfg).is_ok());
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_step_3_6_ai_config_validates_openai_compat_and_provider() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("waddle_step36_cfg_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&temp_dir).unwrap();
+        let manager = ConfigManager {
+            config_path: temp_dir.join("config.json"),
+            config_dir: temp_dir.clone(),
+        };
+
+        // Unknown provider is rejected on save
+        let mut invalid_provider = AppConfig::default();
+        invalid_provider.ai.provider = "cloud_openai".to_string();
+        assert!(invalid_provider.ai.validate_all().is_err());
+        assert!(manager.save(&invalid_provider).is_err());
+
+        // Invalid openai_compat_endpoint (localhost / remote / missing port) is rejected on save
+        let mut invalid_compat = AppConfig::default();
+        invalid_compat.ai.openai_compat_endpoint = "http://localhost:1234/v1".to_string();
+        assert!(invalid_compat.ai.validate_all().is_err());
+        assert!(manager.save(&invalid_compat).is_err());
+
+        let mut remote_compat = AppConfig::default();
+        remote_compat.ai.openai_compat_endpoint = "https://api.example.com:443/v1".to_string();
+        assert!(remote_compat.ai.validate_all().is_err());
+
+        // Valid openai_compatible config with custom safe base path is persisted
+        let mut valid_compat = AppConfig::default();
+        valid_compat.ai.provider = "openai_compatible".to_string();
+        valid_compat.ai.openai_compat_endpoint = "http://127.0.0.1:9931/v1".to_string();
+        valid_compat.ai.openai_compat_model = "gemma-3-270m-it".to_string();
+        assert!(valid_compat.ai.validate_all().is_ok());
+        assert!(manager.save(&valid_compat).is_ok());
+
+        let reloaded = manager.load();
+        assert_eq!(reloaded.ai.provider, "openai_compatible");
+        assert_eq!(
+            reloaded.ai.openai_compat_endpoint,
+            "http://127.0.0.1:9931/v1"
+        );
+        assert_eq!(reloaded.ai.openai_compat_model, "gemma-3-270m-it");
+
+        // Legacy config.json without openai_compat_* fields deserializes cleanly with defaults
+        let partial_json = r#"{
+            "ai": {
+                "provider": "ollama",
+                "ollama_endpoint": "http://127.0.0.1:11434",
+                "ollama_model": "llama3.2",
+                "temperature": 0.2
+            },
+            "terminal": {
+                "font_family": "monospace",
+                "font_size": 14,
+                "theme": "waddle_dark",
+                "cursor_style": "block",
+                "cursor_blink": true,
+                "opacity": 0.95,
+                "scrollback": 10000
+            }
+        }"#;
+        fs::write(&manager.config_path, partial_json).unwrap();
+        let loaded_partial = manager.load();
+        assert_eq!(
+            loaded_partial.ai.openai_compat_endpoint,
+            "http://127.0.0.1:1234/v1"
+        );
+        assert_eq!(loaded_partial.ai.openai_compat_model, "");
+        assert!(loaded_partial.ai.validate_all().is_ok());
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { describe, it, expect } from 'vitest';
 import { maskSecrets, hasSecrets, findSecretRanges } from '../secretMasker';
 
@@ -238,6 +240,106 @@ MIIEowIBAAKCAQEA0Y...
     const complex = 'API_KEY="AIzaSyA1234567890abcdefghijklmnopqrstuvw"';
     const ranges = findSecretRanges(complex);
     expect(ranges.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('preserves OSC BEL and ST terminators when masking KeyValueSecret values (D-P0-03)', () => {
+    const osc633Bel = '\x1b]633;E;export API_KEY=supersecret1234\x07';
+    const resBel = maskSecrets(osc633Bel);
+    expect(resBel.count).toBe(1);
+    expect(resBel.maskedText.endsWith('\x07')).toBe(true);
+    expect(resBel.maskedText).not.toContain('supersecret1234');
+    expect(resBel.maskedText).toContain('••••••••[REDACTED]\x07');
+
+    const osc633St = '\x1b]633;E;export API_KEY=supersecret1234\x1b\\';
+    const resSt = maskSecrets(osc633St);
+    expect(resSt.count).toBe(1);
+    expect(resSt.maskedText.endsWith('\x1b\\')).toBe(true);
+    expect(resSt.maskedText).not.toContain('supersecret1234');
+    expect(resSt.maskedText).toContain('••••••••[REDACTED]\x1b\\');
+
+    const osc7Bel = '\x1b]7;file://localhost/home/user/token=abcdefghij\x07';
+    const resOsc7 = maskSecrets(osc7Bel);
+    expect(resOsc7.count).toBe(1);
+    expect(resOsc7.maskedText.endsWith('\x07')).toBe(true);
+    expect(resOsc7.maskedText).not.toContain('abcdefghij');
+  });
+
+  it('masks unclosed PEM blocks, HTTP Basic/Cookie headers, URL credentials, and developer tokens while preserving OSC terminators', () => {
+    const unclosedPem = '-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA0Y_truncated';
+    const pemRes = maskSecrets(unclosedPem);
+    expect(pemRes.count).toBe(1);
+    expect(pemRes.maskedText).toBe('[REDACTED_PRIVATE_KEY_BLOCK]');
+
+    // Unclosed PEM inside OSC 633;E preserves ST terminator
+    const oscUnclosed = '\x1b]633;E;-----BEGIN PRIVATE KEY-----abc123\x1b\\';
+    const oscPemRes = maskSecrets(oscUnclosed);
+    expect(oscPemRes.maskedText.endsWith('\x1b\\')).toBe(true);
+    expect(oscPemRes.maskedText).not.toContain('abc123');
+
+    const headers =
+      'Authorization: Basic dXNlcjpzZWNyZXRwYXNzd29yZA==\n' +
+      'Cookie: session_id=supersecretcookie123\n' +
+      'Set-Cookie: sid=anothersecretcookie456; HttpOnly';
+    const hdrRes = maskSecrets(headers);
+    expect(hdrRes.count).toBe(3);
+    expect(hdrRes.maskedText).toContain('Authorization: Basic [REDACTED_BASIC_AUTH]');
+    expect(hdrRes.maskedText).toContain('Cookie: [REDACTED_COOKIE]');
+    expect(hdrRes.maskedText).toContain('Set-Cookie: [REDACTED_COOKIE]');
+    expect(hdrRes.maskedText).not.toContain('dXNlcjpzZWNyZXRwYXNzd29yZA==');
+    expect(hdrRes.maskedText).not.toContain('supersecretcookie123');
+
+    const urls =
+      'postgres://admin:super_db_pw_123@db.local:5432/app\n' +
+      'redis://:redis_secret_999@127.0.0.1:6379/0\n' +
+      'https://alice:alice_pw_888@git.local/org/repo';
+    const urlRes = maskSecrets(urls);
+    expect(urlRes.count).toBe(3);
+    expect(urlRes.maskedText).not.toContain('super_db_pw_123');
+    expect(urlRes.maskedText).not.toContain('redis_secret_999');
+    expect(urlRes.maskedText).not.toContain('alice_pw_888');
+    expect(urlRes.maskedText).toContain('[REDACTED_URL_CREDENTIAL]@');
+
+    const devTokens = [
+      'npm_' + 'A1B2C3D4E5'.repeat(4),
+      'pypi-' + 'AgEIcHlwaS5vcmcC'.repeat(2),
+      'glpat-' + '12345abcde'.repeat(2),
+      'hf_' + 'abcdefghij'.repeat(3),
+      'sk_live_' + '1234567890abcdef'.repeat(2),
+      'sbp_' + '1234567890abcdef'.repeat(2),
+    ];
+    for (const tok of devTokens) {
+      const r = maskSecrets(`TOKEN=${tok}`);
+      expect(r.count).toBe(1);
+      expect(r.maskedText).toBe('TOKEN=[REDACTED_DEV_TOKEN]');
+    }
+  });
+
+  it('matches all shared canonical vectors in tests/fixtures/secret_masker_vectors.json', () => {
+    interface SharedVector {
+      id: string;
+      rule: string;
+      input: string;
+      expected_masked: string;
+      expected_count: number;
+    }
+
+    const fixturePath = path.resolve(
+      __dirname,
+      '../../../tests/fixtures/secret_masker_vectors.json'
+    );
+    const vectors: SharedVector[] = JSON.parse(fs.readFileSync(fixturePath, 'utf8'));
+    expect(vectors.length).toBeGreaterThanOrEqual(20);
+
+    for (const vec of vectors) {
+      const res = maskSecrets(vec.input);
+      expect(res.maskedText, `maskedText mismatch on ${vec.id} (${vec.rule})`).toBe(
+        vec.expected_masked
+      );
+      expect(res.count, `count mismatch on ${vec.id} (${vec.rule})`).toBe(vec.expected_count);
+      expect(hasSecrets(vec.input), `hasSecrets mismatch on ${vec.id} (${vec.rule})`).toBe(
+        vec.expected_count > 0
+      );
+    }
   });
 });
 

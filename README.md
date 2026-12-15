@@ -172,10 +172,9 @@ Detailed technical documentation and guides are organized under `docs/` and root
 - **[⌨️ Shortcuts Guide (docs/SHORTCUTS.md)](docs/SHORTCUTS.md)**: Complete keybinding reference and navigation guide
 - **[📐 Architecture Guide (docs/ARCHITECTURE.md)](docs/ARCHITECTURE.md)**: PTY engine, IPC boundaries, WebKitGTK optimization
 - **[🛡️ Security Policy (docs/SECURITY.md)](docs/SECURITY.md)**: Threat modeling, defense-in-depth, SSRF/DNS Pinning specs
-- **[🧪 Test Plan & QA (docs/TEST_PLAN.md)](docs/TEST_PLAN.md)**: Multi-layer testing suite, coverage dashboards, memory audit
 - **[📄 Licensing & Third-Party Notice (LICENSES.md)](LICENSES.md)**: Source distribution model, crate compliance (`cargo-deny`), font governance
 - **[🛡️ IP Compliance Due Diligence (IP_COMPLIANCE.md)](IP_COMPLIANCE.md)**: Icon provenance, similarity audit, and IP due-diligence record
-- **[🎨 Icon Design & IP Review History (ICON_DESIGN_HISTORY.md)](ICON_DESIGN_HISTORY.md)**: Cross-application AI generation logs and design iterations
+- **[🎨 Icon Design & IP Review History (ICON_DESIGN_HISTORY.md)](ICON_DESIGN_HISTORY.md)**: AI icon generation logs and design iterations for Waddle
 
 ---
 
@@ -191,8 +190,6 @@ npm run test:all
 npm run test:unit      # Vitest (V8 coverage) + Cargo test
 npm run test:security  # Gitleaks + Secretlint + cargo-audit + cargo-deny
 ```
-
-*See [Test Plan (docs/TEST_PLAN.md)](docs/TEST_PLAN.md) for full verification details.*
 
 ---
 
@@ -214,7 +211,7 @@ For detailed licensing policies, third-party dependency compliance, and asset pr
 
 * **[Licensing & Third-Party Notice (LICENSES.md)](LICENSES.md)**: Source-code-only distribution policy, third-party dependency compliance (`cargo-deny` permissive policy), dynamic linking of system libraries (GTK3, WebKitGTK), and guidance on extracting dependency notices for redistributable packaging.
 * **[Icon Design & IP Compliance Due Diligence Record (IP_COMPLIANCE.md)](IP_COMPLIANCE.md)**: Waddle icon provenance, similarity audit findings, and due diligence.
-* **[Icon Design & IP Review History (ICON_DESIGN_HISTORY.md)](ICON_DESIGN_HISTORY.md)**: Integrated chronological archive of AI icon generation and similarity reviews across the 4 applications.
+* **[Icon Design & IP Review History (ICON_DESIGN_HISTORY.md)](ICON_DESIGN_HISTORY.md)**: Chronological archive of AI icon generation and similarity reviews for Waddle.
 
 An in-app **About / Licenses** section is also available directly in the application Settings (`Ctrl + ,`).
 

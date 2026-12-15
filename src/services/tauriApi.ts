@@ -1,6 +1,10 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, UnlistenFn } from '@tauri-apps/api/event';
 import {
+  AiAuthStatus,
+  AiBackendErrorInfo,
+  AiBackendKind,
+  AiBackendStatusPayload,
   AppConfig,
   ChatMessage,
   CommandSuggestion,
@@ -10,12 +14,21 @@ import {
   GitStatus,
   OllamaStatus,
   PtySessionInfo,
+  ShellIntegrationStatus,
   SystemInfo,
   TerminalContext,
   ProjectRulesInfo,
   EditorOpenResult,
   EditorSaveResult,
   AutosaveEntry,
+  ExecutionRecord,
+  HistoryQuery,
+  HistoryQueryResult,
+  HistoryStats,
+  AgentAuditEntry,
+  PruneReport,
+  LegacySessionHistoryEntry,
+  AiHistoryContext,
 } from '../types';
 
 export const isTauri = () => {
@@ -42,6 +55,12 @@ export const TauriApi = {
         pid: 1234,
         shell: '/bin/bash',
         cwd: '/home/user/workspace',
+        shell_integration: {
+          mode: 'auto',
+          shell_kind: 'bash',
+          state: 'fallback',
+          reason: 'Browser fallback mock mode',
+        },
       };
     }
     return await invoke<PtySessionInfo>('create_pty', {
@@ -110,6 +129,51 @@ export const TauriApi = {
   async getSessionCwd(sessionId: string): Promise<string> {
     if (!isTauri()) return '/home/user/workspace';
     return await invoke<string>('get_session_cwd', { sessionId });
+  },
+
+  async updateSessionCwd(sessionId: string, cwd: string): Promise<string | null> {
+    if (!isTauri()) return cwd;
+    try {
+      return await invoke<string>('update_session_cwd', { sessionId, cwd });
+    } catch {
+      return null;
+    }
+  },
+
+  async getShellIntegrationStatus(sessionId?: string): Promise<ShellIntegrationStatus> {
+    if (!isTauri()) {
+      return {
+        mode: 'auto',
+        shell_kind: 'bash',
+        state: 'fallback',
+        reason: 'Browser fallback mock mode',
+      };
+    }
+    return await invoke<ShellIntegrationStatus>('get_shell_integration_status', { sessionId });
+  },
+
+  async getShellIntegrationNonce(sessionId: string): Promise<string | null> {
+    if (!isTauri()) return null;
+    try {
+      return await invoke<string | null>('get_shell_integration_nonce', { sessionId });
+    } catch {
+      return null;
+    }
+  },
+
+  async markShellIntegrationFallback(
+    sessionId: string,
+    reason: string
+  ): Promise<ShellIntegrationStatus | null> {
+    if (!isTauri()) return null;
+    try {
+      return await invoke<ShellIntegrationStatus>('mark_shell_integration_fallback', {
+        sessionId,
+        reason,
+      });
+    } catch {
+      return null;
+    }
   },
 
   async getGitStatus(path: string): Promise<GitStatus> {
@@ -481,8 +545,10 @@ export const TauriApi = {
       return {
         ai: {
           provider: 'ollama',
-          ollama_endpoint: 'http://localhost:11434',
+          ollama_endpoint: 'http://127.0.0.1:11434',
           ollama_model: 'llama3.2',
+          openai_compat_endpoint: 'http://127.0.0.1:1234/v1',
+          openai_compat_model: '',
           temperature: 0.2,
         },
         terminal: {
@@ -502,6 +568,90 @@ export const TauriApi = {
   async saveConfig(config: AppConfig): Promise<void> {
     if (!isTauri()) return;
     return await invoke('save_config', { config });
+  },
+
+  // AI Backend Settings & Connection Management (Phase 3 Step 3.6)
+  async aiBackendCheckConnection(
+    backend: AiBackendKind,
+    endpoint: string
+  ): Promise<AiBackendStatusPayload> {
+    if (!isTauri()) {
+      return {
+        backend,
+        endpoint,
+        state: 'disconnected',
+        latency_ms: null,
+        server_version: null,
+        models: [],
+        auth_status: { status: 'not_required' },
+        error: {
+          code: 'connection_failed',
+          message: 'Local AI check unavailable outside Tauri runtime',
+          retryable: true,
+        },
+        legacy_localhost_detected: /^https?:\/\/localhost(?::|\/|$)/i.test(endpoint.trim()),
+      };
+    }
+    return await invoke<AiBackendStatusPayload>('ai_backend_check_connection', {
+      backend,
+      endpoint,
+    });
+  },
+
+  async aiBackendGetAuthStatus(backend: AiBackendKind): Promise<AiAuthStatus> {
+    if (!isTauri()) {
+      return { status: 'not_required' };
+    }
+    return await invoke<AiAuthStatus>('ai_backend_get_auth_status', { backend });
+  },
+
+  async aiBackendSetAuth(backend: AiBackendKind, token: string): Promise<AiAuthStatus> {
+    if (!isTauri()) {
+      return { status: 'configured', scheme: 'bearer' };
+    }
+    return await invoke<AiAuthStatus>('ai_backend_set_auth', { backend, token });
+  },
+
+  async aiBackendClearAuth(backend: AiBackendKind): Promise<AiAuthStatus> {
+    if (!isTauri()) {
+      return { status: 'not_required' };
+    }
+    return await invoke<AiAuthStatus>('ai_backend_clear_auth', { backend });
+  },
+
+  async aiBackendMigrateLocalhostEndpoint(
+    backend: AiBackendKind,
+    endpoint: string
+  ): Promise<string> {
+    if (!isTauri()) {
+      const defaultPort = backend === 'ollama' ? 11434 : 1234;
+      const m = endpoint.trim().match(/^(https?:\/\/)localhost(?::(\d+))?(\/.*)?$/i);
+      if (!m) {
+        throw new Error('Only legacy localhost endpoints can be migrated');
+      }
+      return `${m[1].toLowerCase()}127.0.0.1:${m[2] || defaultPort}${m[3] || ''}`.replace(/\/+$/, '');
+    }
+    try {
+      return await invoke<string>('ai_backend_migrate_localhost_endpoint', {
+        backend,
+        endpoint,
+      });
+    } catch (err: unknown) {
+      const info = err as Partial<AiBackendErrorInfo>;
+      throw new Error(info?.message || String(err));
+    }
+  },
+
+  async aiBackendValidateEndpoint(endpoint: string): Promise<string> {
+    if (!isTauri()) {
+      return endpoint.trim();
+    }
+    try {
+      return await invoke<string>('ai_backend_validate_endpoint', { endpoint });
+    } catch (err: unknown) {
+      const info = err as Partial<AiBackendErrorInfo>;
+      throw new Error(info?.message || String(err));
+    }
   },
 
   async saveWallpaperFile(
@@ -539,7 +689,7 @@ export const TauriApi = {
         kernel: '7.2.0-cachyos',
         hostname: 'waddle-host',
         default_shell: '/bin/bash',
-        user: 'susie',
+        user: 'user',
       };
     }
     return await invoke<SystemInfo>('get_system_info');
@@ -575,6 +725,91 @@ export const TauriApi = {
     } catch {
       // ignore
     }
+  },
+
+  // Command History SQLite Store Operations (Phase 2 Step 2.3)
+  async historyUpsertRecord(record: ExecutionRecord): Promise<void> {
+    if (!isTauri()) return;
+    await invoke('history_upsert_record', { record });
+  },
+
+  async historyGetRecord(id: string): Promise<ExecutionRecord | null> {
+    if (!isTauri()) return null;
+    return await invoke<ExecutionRecord | null>('history_get_record', { id });
+  },
+
+  async historyQueryRecords(query: HistoryQuery = {}): Promise<HistoryQueryResult> {
+    if (!isTauri()) {
+      return { records: [], total_count: 0, has_more: false };
+    }
+    return await invoke<HistoryQueryResult>('history_query_records', { query });
+  },
+
+  async historyDeleteRecord(id: string): Promise<boolean> {
+    if (!isTauri()) return false;
+    return await invoke<boolean>('history_delete_record', { id });
+  },
+
+  async historyDeleteSessionRecords(sessionId: string): Promise<number> {
+    if (!isTauri()) return 0;
+    return await invoke<number>('history_delete_session_records', { sessionId });
+  },
+
+  async historyClearRecords(): Promise<number> {
+    if (!isTauri()) return 0;
+    return await invoke<number>('history_clear_records');
+  },
+
+  async historyGetStats(): Promise<HistoryStats> {
+    if (!isTauri()) {
+      return {
+        total_records: 0,
+        audit_records: 0,
+        db_size_bytes: 0,
+        recovered_from_corruption: false,
+      };
+    }
+    return await invoke<HistoryStats>('history_get_stats');
+  },
+
+  async historyQueryAuditLog(runId?: string, limit?: number): Promise<AgentAuditEntry[]> {
+    if (!isTauri()) return [];
+    return await invoke<AgentAuditEntry[]>('history_query_audit_log', {
+      runId: runId ?? null,
+      limit: limit ?? null,
+    });
+  },
+
+  async historyDeleteBefore(beforeMs: number): Promise<number> {
+    if (!isTauri()) return 0;
+    return await invoke<number>('history_delete_before', { beforeMs });
+  },
+
+  async historyPruneNow(): Promise<PruneReport> {
+    if (!isTauri()) {
+      return { expired_deleted: 0, fifo_deleted: 0, vacuumed: false };
+    }
+    return await invoke<PruneReport>('history_prune_now');
+  },
+
+  async historyMigrateLegacy(entries: LegacySessionHistoryEntry[]): Promise<number> {
+    if (!isTauri()) return 0;
+    return await invoke<number>('history_migrate_legacy', { entries });
+  },
+
+  async historyQueryAiContext(sessionId: string, paneId?: string): Promise<AiHistoryContext> {
+    if (!isTauri()) {
+      return {
+        session_id: sessionId,
+        pane_id: paneId ?? null,
+        recent_commands: [],
+        recent_outputs: [],
+      };
+    }
+    return await invoke<AiHistoryContext>('history_query_ai_context', {
+      sessionId,
+      paneId: paneId ?? null,
+    });
   },
 };
 

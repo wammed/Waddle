@@ -70,7 +70,7 @@ const mockConfig: AppConfig = {
   },
   ai: {
     provider: 'ollama',
-    ollama_endpoint: 'http://localhost:11434',
+    ollama_endpoint: 'http://127.0.0.1:11434',
     ollama_model: 'codellama',
     temperature: 0.7,
   },
