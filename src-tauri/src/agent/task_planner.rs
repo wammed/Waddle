@@ -67,6 +67,7 @@ pub enum PlanStopReason {
     StepTimeout { step_index: u32, timeout_secs: u64 },
     ApprovalRequired { step_index: u32 },
     BlockedByPolicy { step_index: u32, reason: String },
+    ReplanLimitExceeded { replans: u32, max_replans: u32 },
     Failed { reason: String },
     UserCancelled,
 }

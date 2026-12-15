@@ -1,5 +1,6 @@
 pub mod analysis;
 pub mod context;
+pub mod delegation;
 pub mod investigation;
 pub mod request_analysis;
 pub mod review;
@@ -20,6 +21,12 @@ pub use context::{
     assemble_agent_context, load_history_context_for_agent, resolve_model_context_info_or_fallback,
     AgentContextInput, AgentStepLogContext, AgentStepSummaryContext, AssembledAgentContext,
     DEFAULT_AGENT_SAFETY_POLICY_PROMPT,
+};
+pub use delegation::{
+    run_delegation, AiBackendDelegationDriver, DelegatedStepRecord, DelegatedSubagentOutcome,
+    DelegationConfig, DelegationDriver, DelegationInput, DelegationResult, DelegationRunContext,
+    DEFAULT_MAX_REPLANS_PER_RUN, MAX_CONFIGURABLE_REPLANS_PER_RUN,
+    MAX_CONFIGURABLE_STEP_TIMEOUT_SECS,
 };
 pub use investigation::{
     investigation_json_schema, run_investigation, validate_investigation_output,
