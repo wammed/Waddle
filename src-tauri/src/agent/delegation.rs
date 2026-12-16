@@ -333,6 +333,7 @@ pub struct DelegationResult {
     pub latest_analysis: Option<AnalysisResult>,
     pub latest_review: Option<ReviewResult>,
     pub step_logs_for_sliding_window: Vec<AgentStepLogContext>,
+    pub older_step_summaries: Vec<AgentStepSummaryContext>,
 }
 
 /// Input bundle for `run_delegation`.
@@ -748,6 +749,7 @@ pub async fn run_delegation(
         latest_analysis: ctx.latest_analysis,
         latest_review: ctx.latest_review,
         step_logs_for_sliding_window: ctx.recent_step_logs,
+        older_step_summaries: ctx.older_step_summaries,
     })
 }
 

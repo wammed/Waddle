@@ -3,6 +3,7 @@ pub mod context;
 pub mod delegation;
 pub mod investigation;
 pub mod request_analysis;
+pub mod result_aggregation;
 pub mod review;
 pub mod task_planner;
 pub mod types;
@@ -38,6 +39,15 @@ pub use request_analysis::{
     analyze_request, request_analysis_json_schema, validate_request_analysis_output,
     ExtractedRequestInfo, RequestAnalysisInput, RequestAnalysisOutput, RequestAnalysisResult,
     RequestIntent, TaskComplexity,
+};
+pub use result_aggregation::{
+    aggregate_delegation_result, AggregatedAnalysisSnapshot, AggregatedEvidenceItem,
+    AggregatedExecutionStatus, AggregatedInvestigationSnapshot, AggregatedOutcomeStatus,
+    AggregatedPlanRevision, AggregatedReviewSnapshot, AggregatedRunResult,
+    AggregatedSlidingWindowHistory, AggregatedStepRecord, AggregatedTruncationSummary,
+    AggregatedUncertaintyItem, SlidingWindowAuthorityRule, SlidingWindowCompressedSummaryEntry,
+    SlidingWindowRawLogEntry, SlidingWindowStepView, SlidingWindowSummaryOrigin,
+    TruncatedArtifactNotice, UNTRUSTED_TRUST_LEVEL,
 };
 pub use review::{
     map_verdict_to_loop_decision, review_json_schema, run_review, validate_review_output,
