@@ -38,6 +38,20 @@ import {
   migrateLocalhostEndpointLocally,
   validateLocalAiEndpoint,
 } from '../services/aiEndpointValidation';
+import {
+  applyFetchedModelSelection,
+  DEFAULT_OPENAI_COMPAT_ENDPOINT,
+  executeAiStatusCheck,
+  getEndpointForBackend,
+  getModelForBackend,
+  normalizeEndpointForMatch,
+  resolveEffectiveAiStatus,
+  resolveEffectiveAuthStatus,
+  resolveEffectiveModelList,
+  withBackendEndpoint,
+  withBackendModel,
+  withProviderSwitched,
+} from '../services/aiSettingsState';
 import { useI18n, translations } from '../i18n';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { openUrl } from '@tauri-apps/plugin-opener';
@@ -176,55 +190,67 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const prevIsOpenRef = useRef(false);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const latestAiConfigRef = useRef(formData.ai);
+  latestAiConfigRef.current = formData.ai;
+  const checkRequestSeqRef = useRef(0);
 
   const activeBackend: AiBackendKind =
     formData.ai.provider === 'openai_compatible' ? 'openai_compatible' : 'ollama';
 
-  const getEndpointForBackend = (ai: AppConfig['ai'], backend: AiBackendKind): string =>
-    backend === 'openai_compatible'
-      ? ai.openai_compat_endpoint ?? 'http://127.0.0.1:1234/v1'
-      : ai.ollama_endpoint;
-
-  const getModelForBackend = (ai: AppConfig['ai'], backend: AiBackendKind): string =>
-    backend === 'openai_compatible' ? ai.openai_compat_model ?? '' : ai.ollama_model;
-
   const fetchBackendStatus = async (backend?: AiBackendKind, endpointOverride?: string) => {
-    const targetBackend = backend ?? activeBackend;
-    const targetEndpoint = endpointOverride ?? getEndpointForBackend(formData.ai, targetBackend);
+    const targetBackend: AiBackendKind =
+      backend ??
+      (latestAiConfigRef.current.provider === 'openai_compatible' ? 'openai_compatible' : 'ollama');
+    const targetEndpoint =
+      endpointOverride ?? getEndpointForBackend(latestAiConfigRef.current, targetBackend);
+    const requestId = ++checkRequestSeqRef.current;
     setIsCheckingBackend(true);
-    try {
-      const [status, auth] = await Promise.all([
-        TauriApi.aiBackendCheckConnection(targetBackend, targetEndpoint),
-        TauriApi.aiBackendGetAuthStatus(targetBackend).catch(() => null),
-      ]);
-      setAiStatus(status);
-      if (auth) {
-        setAuthStatus(auth);
+
+    const isStillCurrent = () => {
+      if (checkRequestSeqRef.current !== requestId) {
+        return false;
       }
-      if (status.state === 'connected' && status.models.length > 0) {
-        const modelIds = status.models.map((m) => m.id);
-        setFormData((prev) => {
-          const currentModel = getModelForBackend(prev.ai, targetBackend);
-          if (!currentModel || !modelIds.includes(currentModel)) {
-            if (targetBackend === 'openai_compatible') {
-              return {
-                ...prev,
-                ai: { ...prev.ai, openai_compat_model: modelIds[0] },
-              };
-            }
-            return {
-              ...prev,
-              ai: { ...prev.ai, ollama_model: modelIds[0] },
-            };
-          }
-          return prev;
-        });
+      const currentBackend: AiBackendKind =
+        latestAiConfigRef.current.provider === 'openai_compatible'
+          ? 'openai_compatible'
+          : 'ollama';
+      if (currentBackend !== targetBackend) {
+        return false;
       }
-    } catch (err) {
-      console.warn('AI backend status check error:', err);
-    } finally {
-      setIsCheckingBackend(false);
-    }
+      return (
+        normalizeEndpointForMatch(getEndpointForBackend(latestAiConfigRef.current, targetBackend)) ===
+        normalizeEndpointForMatch(targetEndpoint)
+      );
+    };
+
+    await executeAiStatusCheck({
+      targetBackend,
+      targetEndpoint,
+      isStillCurrent,
+      client: {
+        checkConnection: (b, ep) => TauriApi.aiBackendCheckConnection(b, ep),
+        getAuthStatus: (b) => TauriApi.aiBackendGetAuthStatus(b),
+      },
+      onSuccess: (status, auth) => {
+        setAiStatus(status);
+        if (auth) {
+          setAuthStatus(auth);
+        }
+        setFormData((prev) => ({
+          ...prev,
+          ai: applyFetchedModelSelection(prev.ai, targetBackend, status),
+        }));
+      },
+      onFailure: (failureStatus) => {
+        setAiStatus(failureStatus);
+        setAuthStatus(failureStatus.auth_status);
+      },
+      onDone: () => {
+        if (checkRequestSeqRef.current === requestId) {
+          setIsCheckingBackend(false);
+        }
+      },
+    });
   };
 
   const handleMigrateLocalhost = async () => {
@@ -240,12 +266,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setAiSaveError('Failed to migrate legacy localhost endpoint.');
       return;
     }
+    latestAiConfigRef.current = withBackendEndpoint(
+      latestAiConfigRef.current,
+      activeBackend,
+      migrated
+    );
     setFormData((prev) => ({
       ...prev,
-      ai:
-        activeBackend === 'openai_compatible'
-          ? { ...prev.ai, openai_compat_endpoint: migrated! }
-          : { ...prev.ai, ollama_endpoint: migrated! },
+      ai: withBackendEndpoint(prev.ai, activeBackend, migrated!),
     }));
     await fetchBackendStatus(activeBackend, migrated);
   };
@@ -291,21 +319,26 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     if (isOpen && !prevIsOpenRef.current) {
       const initialBackend: AiBackendKind =
         config.ai.provider === 'openai_compatible' ? 'openai_compatible' : 'ollama';
+      const initialAi: AppConfig['ai'] = {
+        ...config.ai,
+        provider: initialBackend,
+        openai_compat_endpoint:
+          config.ai.openai_compat_endpoint ?? DEFAULT_OPENAI_COMPAT_ENDPOINT,
+        openai_compat_model: config.ai.openai_compat_model ?? '',
+      };
+      latestAiConfigRef.current = initialAi;
       setFormData({
         ...config,
-        ai: {
-          ...config.ai,
-          provider: initialBackend,
-          openai_compat_endpoint: config.ai.openai_compat_endpoint ?? 'http://127.0.0.1:1234/v1',
-          openai_compat_model: config.ai.openai_compat_model ?? '',
-        },
+        ai: initialAi,
       });
+      setAiStatus(initialAiStatus ?? null);
+      setAuthStatus(initialAuthStatus ?? null);
       setWallpaperError(null);
       setAiSaveError(null);
       setAuthFeedback(null);
       setBearerTokenInput('');
       setIsDraggingOver(false);
-      fetchBackendStatus(initialBackend, getEndpointForBackend(config.ai, initialBackend));
+      fetchBackendStatus(initialBackend, getEndpointForBackend(initialAi, initialBackend));
       const initialLang = config.general?.language || 'en-US';
       const isKnownPreset = getFontOptions(initialLang).some((f) => f.value === config.terminal.font_family);
       setIsCustomFont(!isKnownPreset && config.terminal.font_family !== 'custom');
@@ -750,16 +783,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 onChange={(e) => {
                   const nextBackend: AiBackendKind =
                     e.target.value === 'openai_compatible' ? 'openai_compatible' : 'ollama';
-                  const nextEndpoint = getEndpointForBackend(formData.ai, nextBackend);
+                  checkRequestSeqRef.current += 1;
+                  setIsCheckingBackend(false);
+                  setAiStatus(null);
+                  setAuthStatus(null);
                   setAiSaveError(null);
                   setAuthFeedback(null);
                   setBearerTokenInput('');
+                  const nextAi = withProviderSwitched(latestAiConfigRef.current, nextBackend);
+                  latestAiConfigRef.current = nextAi;
+                  const nextEndpoint = getEndpointForBackend(nextAi, nextBackend);
                   setFormData((prev) => ({
                     ...prev,
-                    ai: {
-                      ...prev.ai,
-                      provider: nextBackend,
-                    },
+                    ai: withProviderSwitched(prev.ai, nextBackend),
                   }));
                   fetchBackendStatus(nextBackend, nextEndpoint);
                 }}
@@ -778,7 +814,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
             {/* Connection Status Card */}
             {(() => {
-              const connState = aiStatus?.state ?? 'disconnected';
+              const currentEndpoint = getEndpointForBackend(formData.ai, activeBackend);
+              const effectiveAiStatus = resolveEffectiveAiStatus(
+                aiStatus,
+                activeBackend,
+                currentEndpoint
+              );
+              const connState = effectiveAiStatus?.state ?? 'disconnected';
               const isConnected = connState === 'connected';
               const isPolicyOrUnauthorized =
                 connState === 'policy_blocked' || connState === 'unauthorized';
@@ -799,12 +841,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   : 'rgba(244, 63, 94, 0.4)';
 
               let statusText = t.settings.aiStatusDisconnected;
-              if (connState === 'connected' && aiStatus) {
+              if (connState === 'connected' && effectiveAiStatus) {
                 statusText = t.settings.aiStatusConnected(
                   backendLabel,
-                  aiStatus.server_version || '-',
-                  aiStatus.models.length,
-                  aiStatus.latency_ms ?? 0
+                  effectiveAiStatus.server_version || '-',
+                  effectiveAiStatus.models.length,
+                  effectiveAiStatus.latency_ms ?? 0
                 );
               } else if (connState === 'unauthorized') {
                 statusText = t.settings.aiStatusUnauthorized;
@@ -848,7 +890,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
                     <button
                       type="button"
-                      onClick={() => fetchBackendStatus()}
+                      onClick={() => fetchBackendStatus(activeBackend, currentEndpoint)}
                       disabled={isCheckingBackend}
                       className="btn-secondary"
                       style={{ padding: '6px 10px', fontSize: '12px' }}
@@ -858,7 +900,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </button>
                   </div>
 
-                  {aiStatus?.error && (
+                  {effectiveAiStatus?.error && (
                     <div
                       style={{
                         marginTop: '10px',
@@ -872,13 +914,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       }}
                     >
                       <div style={{ fontWeight: 600, marginBottom: '2px' }}>
-                        [{aiStatus.error.code}]
+                        [{effectiveAiStatus.error.code}]
                       </div>
-                      <div>{aiStatus.error.message}</div>
+                      <div>{effectiveAiStatus.error.message}</div>
                     </div>
                   )}
 
-                  {isConnected && aiStatus && aiStatus.models.length === 0 && (
+                  {isConnected && effectiveAiStatus && effectiveAiStatus.models.length === 0 && (
                     <div
                       style={{
                         marginTop: '10px',
@@ -895,7 +937,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </div>
                   )}
 
-                  {!isConnected && !aiStatus?.error && activeBackend === 'ollama' && (
+                  {!isConnected && !effectiveAiStatus?.error && activeBackend === 'ollama' && (
                     <div
                       style={{
                         marginTop: '10px',
@@ -942,13 +984,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       value={currentEndpoint}
                       onChange={(e) => {
                         const val = e.target.value;
+                        checkRequestSeqRef.current += 1;
+                        setIsCheckingBackend(false);
+                        setAiStatus(null);
                         setAiSaveError(null);
+                        latestAiConfigRef.current = withBackendEndpoint(
+                          latestAiConfigRef.current,
+                          activeBackend,
+                          val
+                        );
                         setFormData((prev) => ({
                           ...prev,
-                          ai:
-                            activeBackend === 'openai_compatible'
-                              ? { ...prev.ai, openai_compat_endpoint: val }
-                              : { ...prev.ai, ollama_endpoint: val },
+                          ai: withBackendEndpoint(prev.ai, activeBackend, val),
                         }));
                       }}
                     />
@@ -1050,13 +1097,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
             {/* Model Selector */}
             {(() => {
+              const currentEndpoint = getEndpointForBackend(formData.ai, activeBackend);
+              const effectiveAiStatus = resolveEffectiveAiStatus(
+                aiStatus,
+                activeBackend,
+                currentEndpoint
+              );
               const currentModel = getModelForBackend(formData.ai, activeBackend);
               const modelLabel =
                 activeBackend === 'openai_compatible'
                   ? t.settings.openAiCompatModelLabel
                   : t.settings.ollamaModelLabel;
-              const modelList =
-                aiStatus?.state === 'connected' ? aiStatus.models : [];
+              const modelList = resolveEffectiveModelList(effectiveAiStatus);
+              const hasSelectedInList = modelList.some((m) => m.id === currentModel);
 
               return (
                 <div className="form-group">
@@ -1067,18 +1120,24 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <select
                       className="form-select"
                       style={inputStyle}
-                      value={currentModel}
+                      value={hasSelectedInList ? currentModel : ''}
                       onChange={(e) => {
                         const val = e.target.value;
                         setFormData((prev) => ({
                           ...prev,
-                          ai:
-                            activeBackend === 'openai_compatible'
-                              ? { ...prev.ai, openai_compat_model: val }
-                              : { ...prev.ai, ollama_model: val },
+                          ai: withBackendModel(prev.ai, activeBackend, val),
                         }));
                       }}
                     >
+                      {!hasSelectedInList && (
+                        <option
+                          value=""
+                          disabled
+                          style={{ background: '#181e2e', color: '#94a3b8' }}
+                        >
+                          -- Select model --
+                        </option>
+                      )}
                       {modelList.map((model) => (
                         <option
                           key={model.id}
@@ -1104,10 +1163,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         const val = e.target.value;
                         setFormData((prev) => ({
                           ...prev,
-                          ai:
-                            activeBackend === 'openai_compatible'
-                              ? { ...prev.ai, openai_compat_model: val }
-                              : { ...prev.ai, ollama_model: val },
+                          ai: withBackendModel(prev.ai, activeBackend, val),
                         }));
                       }}
                     />
@@ -1118,7 +1174,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
             {/* API Authentication Card (2-A: Rust-only credential store) */}
             {(() => {
-              const effectiveAuthStatus = authStatus ?? aiStatus?.auth_status ?? null;
+              const currentEndpoint = getEndpointForBackend(formData.ai, activeBackend);
+              const effectiveAiStatus = resolveEffectiveAiStatus(
+                aiStatus,
+                activeBackend,
+                currentEndpoint
+              );
+              const effectiveAuthStatus = resolveEffectiveAuthStatus(
+                authStatus,
+                effectiveAiStatus
+              );
               const isAuthConfigured = effectiveAuthStatus?.status === 'configured';
               return (
                 <div

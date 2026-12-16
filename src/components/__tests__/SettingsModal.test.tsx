@@ -1,8 +1,19 @@
 import { describe, it, expect, vi } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { SettingsModal } from '../SettingsModal';
-import { AppConfig } from '../../types';
+import { AppConfig, AiAuthStatus, AiBackendStatusPayload } from '../../types';
 import { translations } from '../../i18n';
+import {
+  applyFetchedModelSelection,
+  buildCheckFailureStatus,
+  executeAiStatusCheck,
+  getEndpointForBackend,
+  resolveEffectiveAiStatus,
+  resolveEffectiveModelList,
+  withBackendEndpoint,
+  withBackendModel,
+  withProviderSwitched,
+} from '../../services/aiSettingsState';
 
 vi.mock('@tauri-apps/api/webview', () => ({
   getCurrentWebview: vi.fn(() => ({
@@ -397,5 +408,276 @@ describe('SettingsModal - AI Backend Settings (Step 3.6)', () => {
     expect(html).toContain('value="http://localhost:11434"');
     expect(html).toContain(translations.ja.settings.aiLegacyLocalhostTitle.replace(/"/g, '&quot;'));
     expect(html).toContain(translations.ja.settings.aiMigrateLocalhostBtn);
+  });
+});
+
+describe('SettingsModal - OpenAI-Compatible Provider Switch & Form Check Fixes', () => {
+  const ollamaConnectedPayload: AiBackendStatusPayload = {
+    backend: 'ollama',
+    endpoint: 'http://127.0.0.1:11434',
+    state: 'connected',
+    server_version: '0.40.22',
+    latency_ms: 25,
+    models: [
+      { id: 'frob/ternary-bonsai-2.5:latest', display_name: 'frob/ternary-bonsai-2.5:latest' },
+      { id: 'llama3.2', display_name: 'llama3.2' },
+    ],
+    auth_status: { status: 'not_required' },
+    error: null,
+    legacy_localhost_detected: false,
+  };
+
+  it('never leaks Ollama status or model list into OpenAI-Compatible UI when provider or endpoint mismatches', () => {
+    const compatConfig: AppConfig = {
+      ...mockConfigEn,
+      ai: {
+        ...mockConfigEn.ai,
+        provider: 'openai_compatible',
+        openai_compat_endpoint: 'http://127.0.0.1:9931/v1',
+        openai_compat_model: '',
+      },
+    };
+
+    // 1. Stale Ollama initialAiStatus under openai_compatible provider must be ignored completely
+    const htmlProviderMismatch = renderToStaticMarkup(
+      <SettingsModal
+        isOpen={true}
+        onClose={() => {}}
+        config={compatConfig}
+        onSaveConfig={() => {}}
+        initialAiStatus={ollamaConnectedPayload}
+      />
+    );
+    expect(htmlProviderMismatch).toContain(translations['en-US'].settings.aiStatusDisconnected);
+    expect(htmlProviderMismatch).not.toContain('0.40.22');
+    expect(htmlProviderMismatch).not.toContain('frob/ternary-bonsai-2.5:latest');
+    expect(htmlProviderMismatch).toContain('placeholder="model-id"');
+
+    // 2. Stale Connected payload for 9931/v1 when endpoint input was edited to 19999 must be ignored
+    const editedPortConfig: AppConfig = {
+      ...mockConfigEn,
+      ai: {
+        ...mockConfigEn.ai,
+        provider: 'openai_compatible',
+        openai_compat_endpoint: 'http://127.0.0.1:19999',
+        openai_compat_model: '',
+      },
+    };
+    const staleCompatStatus: AiBackendStatusPayload = {
+      backend: 'openai_compatible',
+      endpoint: 'http://127.0.0.1:9931/v1',
+      state: 'connected',
+      server_version: null,
+      latency_ms: 8,
+      models: [{ id: 'ggml-org/gemma-3-270m-it-GGUF:Q8_0' }],
+      auth_status: { status: 'not_required' },
+      error: null,
+      legacy_localhost_detected: false,
+    };
+    const htmlEndpointMismatch = renderToStaticMarkup(
+      <SettingsModal
+        isOpen={true}
+        onClose={() => {}}
+        config={editedPortConfig}
+        onSaveConfig={() => {}}
+        initialAiStatus={staleCompatStatus}
+      />
+    );
+    expect(htmlEndpointMismatch).toContain(translations['en-US'].settings.aiStatusDisconnected);
+    expect(htmlEndpointMismatch).not.toContain('ggml-org/gemma-3-270m-it-GGUF:Q8_0');
+
+    // 3. Connected OpenAI-Compatible model list renders its own models (with empty placeholder if unselected)
+    const connectedCompatHtml = renderToStaticMarkup(
+      <SettingsModal
+        isOpen={true}
+        onClose={() => {}}
+        config={compatConfig}
+        onSaveConfig={() => {}}
+        initialAiStatus={staleCompatStatus}
+      />
+    );
+    expect(connectedCompatHtml).toContain('ggml-org/gemma-3-270m-it-GGUF:Q8_0');
+    expect(connectedCompatHtml).toContain('-- Select model --');
+    expect(connectedCompatHtml).not.toContain('frob/ternary-bonsai-2.5:latest');
+  });
+
+  it('switches providers without carrying over Ollama state, checks form endpoint, populates models from empty selection, and displays check failures', async () => {
+    let aiState = { ...mockConfigEn.ai };
+    let aiStatus: AiBackendStatusPayload | null = ollamaConnectedPayload;
+    let authStatus: AiAuthStatus | null = { status: 'not_required' };
+    let seq = 0;
+    let checking = false;
+
+    const checkedCalls: Array<{ backend: string; endpoint: string }> = [];
+    let releaseSlowOllama!: () => void;
+    const slowOllamaGate = new Promise<void>((resolve) => {
+      releaseSlowOllama = resolve;
+    });
+
+    // 1. Start slow Ollama check while on ollama
+    const req1 = ++seq;
+    const pSlowOllama = executeAiStatusCheck({
+      targetBackend: 'ollama',
+      targetEndpoint: getEndpointForBackend(aiState, 'ollama'),
+      isStillCurrent: () => seq === req1 && aiState.provider === 'ollama',
+      client: {
+        checkConnection: async (backend, endpoint) => {
+          checkedCalls.push({ backend, endpoint });
+          await slowOllamaGate;
+          return ollamaConnectedPayload;
+        },
+        getAuthStatus: async () => ({ status: 'not_required' }),
+      },
+      onSuccess: (s, a) => {
+        aiStatus = s;
+        authStatus = a;
+        aiState = applyFetchedModelSelection(aiState, 'ollama', s);
+      },
+      onFailure: (f) => {
+        aiStatus = f;
+      },
+      onDone: () => {
+        if (seq === req1) checking = false;
+      },
+    });
+
+    // 2. Switch provider to openai_compatible -> clears prior Ollama state immediately
+    seq += 1;
+    aiStatus = null;
+    authStatus = null;
+    aiState = withProviderSwitched(aiState, 'openai_compatible');
+    expect(resolveEffectiveAiStatus(aiStatus, 'openai_compatible')).toBeNull();
+    expect(resolveEffectiveModelList(resolveEffectiveAiStatus(aiStatus, 'openai_compatible'))).toEqual([]);
+
+    // Resolve slow Ollama request AFTER switch: must be discarded cleanly
+    releaseSlowOllama();
+    await pSlowOllama;
+    expect(aiStatus).toBeNull();
+
+    // 3. User edits endpoint in form to 9931/v1 with empty Model ID -> triggers Check Connection & Models
+    seq += 1;
+    aiStatus = null;
+    aiState = withBackendEndpoint(aiState, 'openai_compatible', 'http://127.0.0.1:9931/v1');
+    expect(aiState.openai_compat_model).toBe('');
+
+    const reqCompatOk = ++seq;
+    checking = true;
+    await executeAiStatusCheck({
+      targetBackend: 'openai_compatible',
+      targetEndpoint: getEndpointForBackend(aiState, 'openai_compatible'),
+      isStillCurrent: () =>
+        seq === reqCompatOk &&
+        aiState.provider === 'openai_compatible' &&
+        getEndpointForBackend(aiState, 'openai_compatible') === 'http://127.0.0.1:9931/v1',
+      client: {
+        checkConnection: async (backend, endpoint) => {
+          checkedCalls.push({ backend, endpoint });
+          return {
+            backend: 'openai_compatible',
+            endpoint,
+            state: 'connected',
+            latency_ms: 11,
+            server_version: null,
+            models: [
+              { id: 'ggml-org/gemma-3-270m-it-GGUF:Q8_0' },
+              { id: 'second-local-model' },
+            ],
+            auth_status: { status: 'not_required' },
+            error: null,
+            legacy_localhost_detected: false,
+          };
+        },
+        getAuthStatus: async () => ({ status: 'not_required' }),
+      },
+      onSuccess: (s, a) => {
+        aiStatus = s;
+        authStatus = a;
+        aiState = applyFetchedModelSelection(aiState, 'openai_compatible', s);
+      },
+      onFailure: (f) => {
+        aiStatus = f;
+      },
+      onDone: () => {
+        if (seq === reqCompatOk) checking = false;
+      },
+    });
+
+    expect(checking).toBe(false);
+    expect(checkedCalls[1]).toEqual({
+      backend: 'openai_compatible',
+      endpoint: 'http://127.0.0.1:9931/v1',
+    });
+    expect(resolveEffectiveModelList(aiStatus).map((m) => m.id)).toEqual([
+      'ggml-org/gemma-3-270m-it-GGUF:Q8_0',
+      'second-local-model',
+    ]);
+    // Auto-selected after listing, and user can select another listed model + Ollama remains intact
+    expect(aiState.openai_compat_model).toBe('ggml-org/gemma-3-270m-it-GGUF:Q8_0');
+    aiState = withBackendModel(aiState, 'openai_compatible', 'second-local-model');
+    expect(aiState.openai_compat_model).toBe('second-local-model');
+    expect(aiState.ollama_endpoint).toBe('http://127.0.0.1:11434');
+    expect(aiState.ollama_model).toBe('llama3.2');
+
+    // 4. User enters non-existent port 19999 -> check throws/fails -> sanitized error rendered instead of old status
+    seq += 1;
+    aiStatus = null;
+    aiState = withBackendEndpoint(aiState, 'openai_compatible', 'http://127.0.0.1:19999');
+    const reqBadPort = ++seq;
+    await executeAiStatusCheck({
+      targetBackend: 'openai_compatible',
+      targetEndpoint: getEndpointForBackend(aiState, 'openai_compatible'),
+      isStillCurrent: () => seq === reqBadPort && aiState.provider === 'openai_compatible',
+      client: {
+        checkConnection: async (backend, endpoint) => {
+          checkedCalls.push({ backend, endpoint });
+          throw new Error(
+            'Unable to connect to 127.0.0.1:19999 (header Bearer sample-bearer-token-redacted)'
+          );
+        },
+        getAuthStatus: async () => ({ status: 'not_required' }),
+      },
+      onSuccess: (s, a) => {
+        aiStatus = s;
+        authStatus = a;
+      },
+      onFailure: (f) => {
+        aiStatus = f;
+        authStatus = f.auth_status;
+      },
+      onDone: () => {
+        if (seq === reqBadPort) checking = false;
+      },
+    });
+
+    const failedStatus = aiStatus as AiBackendStatusPayload | null;
+    expect(failedStatus?.backend).toBe('openai_compatible');
+    expect(failedStatus?.state).toBe('error');
+    expect(failedStatus?.error?.code).toBe('connection_failed');
+    expect(failedStatus?.error?.message).not.toContain('sample-bearer-token-redacted');
+    expect(failedStatus?.error?.message).toContain('[REDACTED]');
+
+    const failedHtml = renderToStaticMarkup(
+      <SettingsModal
+        isOpen={true}
+        onClose={() => {}}
+        config={{ ...mockConfigEn, ai: aiState }}
+        onSaveConfig={() => {}}
+        initialAiStatus={failedStatus}
+        initialAuthStatus={authStatus}
+      />
+    );
+    expect(failedHtml).toContain(translations['en-US'].settings.aiStatusError);
+    expect(failedHtml).toContain('[connection_failed]');
+    expect(failedHtml).not.toContain('0.40.22');
+    expect(failedHtml).not.toContain('sample-bearer-token-redacted');
+
+    // Also verify buildCheckFailureStatus directly on string error
+    const directFailure = buildCheckFailureStatus(
+      'openai_compatible',
+      'http://127.0.0.1:19999',
+      'Connection refused'
+    );
+    expect(directFailure.state).toBe('error');
+    expect(directFailure.models).toEqual([]);
   });
 });
