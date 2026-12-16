@@ -7,6 +7,7 @@ use std::fmt;
 #[serde(rename_all = "snake_case")]
 pub enum BackendKind {
     Ollama,
+    #[serde(rename = "openai_compatible")]
     OpenAiCompatible,
 }
 

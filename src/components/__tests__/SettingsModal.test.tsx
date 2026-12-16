@@ -1,8 +1,12 @@
 import { describe, it, expect, vi } from 'vitest';
+import fs from 'node:fs';
+import path from 'node:path';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { SettingsModal } from '../SettingsModal';
-import { AppConfig, AiAuthStatus, AiBackendStatusPayload } from '../../types';
+import { AppConfig, AiAuthStatus, AiBackendKind, AiBackendStatusPayload } from '../../types';
 import { translations } from '../../i18n';
+import { TauriApi } from '../../services/tauriApi';
+import { invoke } from '@tauri-apps/api/core';
 import {
   applyFetchedModelSelection,
   buildCheckFailureStatus,
@@ -23,6 +27,11 @@ vi.mock('@tauri-apps/api/webview', () => ({
 
 vi.mock('@tauri-apps/plugin-opener', () => ({
   openUrl: vi.fn(),
+}));
+
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: vi.fn(),
+  convertFileSrc: vi.fn((s: string) => s),
 }));
 
 const mockConfigEn: AppConfig = {
@@ -679,5 +688,130 @@ describe('SettingsModal - OpenAI-Compatible Provider Switch & Form Check Fixes',
     );
     expect(directFailure.state).toBe('error');
     expect(directFailure.models).toEqual([]);
+  });
+
+  it('enforces exact Rust BackendKind serde variant names across all ai_backend_* Tauri IPC wrappers', async () => {
+    // Parse Rust enum BackendKind directly so mocks cannot hide serde snake_case drift
+    const errorRsPath = path.resolve(process.cwd(), 'src-tauri/src/ai_backend/error.rs');
+    const errorRs = fs.readFileSync(errorRsPath, 'utf8');
+    const enumMatch = errorRs.match(
+      /#\[serde\(rename_all\s*=\s*"snake_case"\)\][\s\S]*?pub enum BackendKind\s*\{([\s\S]*?)\}/
+    );
+    expect(enumMatch).not.toBeNull();
+
+    const enumBody = enumMatch![1];
+    const toSerdeSnakeCase = (ident: string): string =>
+      ident
+        .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+        .replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2')
+        .toLowerCase();
+
+    const rustVariants: string[] = [];
+    const lines = enumBody.split('\n');
+    let pendingRename: string | null = null;
+    for (const line of lines) {
+      const renameMatch = line.match(/#\[serde\([^\]]*rename\s*=\s*"([^"]+)"[^\]]*\)\]/);
+      if (renameMatch) {
+        pendingRename = renameMatch[1];
+        continue;
+      }
+      const variantMatch = line.match(/^\s*([A-Z][A-Za-z0-9_]*)\s*,?/);
+      if (variantMatch) {
+        rustVariants.push(pendingRename ?? toSerdeSnakeCase(variantMatch[1]));
+        pendingRename = null;
+      }
+    }
+
+    // Must match frontend AiBackendKind and config.json ("ollama" | "openai_compatible")
+    expect(rustVariants).toEqual(['ollama', 'openai_compatible']);
+
+    const configRsPath = path.resolve(process.cwd(), 'src-tauri/src/config.rs');
+    const configRs = fs.readFileSync(configRsPath, 'utf8');
+    expect(configRs).toContain('"ollama"');
+    expect(configRs).toContain('"openai_compatible"');
+
+    const invokeMock = vi.mocked(invoke);
+    invokeMock.mockReset();
+    invokeMock.mockImplementation(async (cmd: string, args?: unknown) => {
+      const payloadArgs = (args ?? {}) as Record<string, unknown>;
+      if (
+        [
+          'ai_backend_check_connection',
+          'ai_backend_get_auth_status',
+          'ai_backend_set_auth',
+          'ai_backend_clear_auth',
+          'ai_backend_migrate_localhost_endpoint',
+        ].includes(cmd)
+      ) {
+        const backendArg = String(payloadArgs.backend ?? '');
+        if (!rustVariants.includes(backendArg)) {
+          throw new Error(
+            `invalid args 'backend' for command '${cmd}': unknown variant '${backendArg}', expected ${rustVariants.map((v) => `'${v}'`).join(' or ')}`
+          );
+        }
+      }
+      if (cmd === 'ai_backend_check_connection') {
+        const backend = payloadArgs.backend as AiBackendKind;
+        return {
+          backend,
+          endpoint: String(payloadArgs.endpoint),
+          state: 'connected',
+          latency_ms: 5,
+          server_version: null,
+          models: [],
+          auth_status: { status: 'not_required' },
+          error: null,
+          legacy_localhost_detected: false,
+        } satisfies AiBackendStatusPayload;
+      }
+      if (
+        cmd === 'ai_backend_get_auth_status' ||
+        cmd === 'ai_backend_set_auth' ||
+        cmd === 'ai_backend_clear_auth'
+      ) {
+        return { status: 'not_required' } satisfies AiAuthStatus;
+      }
+      if (cmd === 'ai_backend_migrate_localhost_endpoint') {
+        return 'http://127.0.0.1:1234/v1';
+      }
+      if (cmd === 'ai_backend_validate_endpoint') {
+        return String(payloadArgs.endpoint).trim();
+      }
+      throw new Error(`Unexpected IPC command in test: ${cmd}`);
+    });
+
+    const hadWindow = 'window' in globalThis;
+    const prevWindow = (globalThis as Record<string, unknown>).window;
+    (globalThis as Record<string, unknown>).window = { __TAURI_INTERNALS__: {} };
+
+    try {
+      for (const backend of ['ollama', 'openai_compatible'] as const) {
+        const ep = backend === 'ollama' ? 'http://127.0.0.1:11434' : 'http://127.0.0.1:9931/v1';
+        const status = await TauriApi.aiBackendCheckConnection(backend, ep);
+        expect(status.backend).toBe(backend);
+        await expect(TauriApi.aiBackendGetAuthStatus(backend)).resolves.toEqual({
+          status: 'not_required',
+        });
+        await expect(TauriApi.aiBackendSetAuth(backend, 'test-token')).resolves.toBeDefined();
+        await expect(TauriApi.aiBackendClearAuth(backend)).resolves.toBeDefined();
+        await expect(
+          TauriApi.aiBackendMigrateLocalhostEndpoint(backend, 'http://localhost:1234/v1')
+        ).resolves.toBe('http://127.0.0.1:1234/v1');
+      }
+
+      // Regression guard: drifted 'open_ai_compatible' must fail strict Rust serde check
+      await expect(
+        TauriApi.aiBackendCheckConnection(
+          'open_ai_compatible' as unknown as AiBackendKind,
+          'http://127.0.0.1:9931/v1'
+        )
+      ).rejects.toThrow(/unknown variant 'open_ai_compatible'/);
+    } finally {
+      if (hadWindow) {
+        (globalThis as Record<string, unknown>).window = prevWindow;
+      } else {
+        delete (globalThis as Record<string, unknown>).window;
+      }
+    }
   });
 });

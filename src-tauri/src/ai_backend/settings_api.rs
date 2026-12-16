@@ -503,4 +503,49 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
+
+    #[test]
+    fn test_ipc_backend_kind_and_payload_serde_contract() {
+        // BackendKind wire names must match TypeScript AiBackendKind & config.json provider ("ollama" | "openai_compatible")
+        assert_eq!(
+            serde_json::to_string(&BackendKind::Ollama).unwrap(),
+            "\"ollama\""
+        );
+        assert_eq!(
+            serde_json::to_string(&BackendKind::OpenAiCompatible).unwrap(),
+            "\"openai_compatible\""
+        );
+        assert_eq!(
+            BackendKind::OpenAiCompatible.to_string(),
+            "openai_compatible"
+        );
+        assert_eq!(
+            serde_json::from_str::<BackendKind>("\"ollama\"").unwrap(),
+            BackendKind::Ollama
+        );
+        assert_eq!(
+            serde_json::from_str::<BackendKind>("\"openai_compatible\"").unwrap(),
+            BackendKind::OpenAiCompatible
+        );
+        assert!(serde_json::from_str::<BackendKind>("\"open_ai_compatible\"").is_err());
+
+        // ConnectionState & AuthStatus & AiBackendStatusPayload wire format round-trip
+        let payload = AiBackendStatusPayload {
+            backend: BackendKind::OpenAiCompatible,
+            endpoint: "http://127.0.0.1:9931/v1".to_string(),
+            state: ConnectionState::Connected,
+            latency_ms: Some(12),
+            server_version: None,
+            models: vec![],
+            auth_status: AuthStatus::NotRequired,
+            error: None,
+            legacy_localhost_detected: false,
+        };
+        let encoded = serde_json::to_value(&payload).unwrap();
+        assert_eq!(encoded["backend"], "openai_compatible");
+        assert_eq!(encoded["state"], "connected");
+        assert_eq!(encoded["auth_status"]["status"], "not_required");
+        let decoded: AiBackendStatusPayload = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, payload);
+    }
 }
