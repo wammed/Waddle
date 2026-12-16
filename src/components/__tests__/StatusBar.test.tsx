@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { StatusBar, getShellIntegrationBadgeInfo } from '../StatusBar';
+import { StatusBar, getAiProviderStatusLabel, getShellIntegrationBadgeInfo } from '../StatusBar';
 import { AppConfig, GitStatus, ShellIntegrationStatus } from '../../types';
 import { I18nProvider } from '../../i18n';
 
@@ -126,5 +126,78 @@ describe('StatusBar - Shell Integration Indicator', () => {
       color: '#94a3b8',
       tooltip: 'Shell Integration: Disabled (ZSH)',
     });
+  });
+});
+
+describe('StatusBar - AI Backend Indicator', () => {
+  it('renders Ollama provider and model and switches immediately to OpenAI-Compatible when config updates', () => {
+    const ollamaConfig: AppConfig = {
+      ...baseConfig,
+      ai: {
+        ...baseConfig.ai,
+        provider: 'ollama',
+        ollama_model: 'CyberTielCoder:35B-A3B',
+        openai_compat_endpoint: 'http://127.0.0.1:9931',
+        openai_compat_model: 'ggml-org/gemma-3-270m-it-GGUF:Q8_0',
+      },
+    };
+
+    const htmlOllama = renderToStaticMarkup(
+      <I18nProvider language="en-US">
+        <StatusBar
+          cwd="/home/user/project"
+          gitStatus={baseGitStatus}
+          config={ollamaConfig}
+          systemInfo={null}
+          onOpenAiCommand={vi.fn()}
+          onOpenSettings={vi.fn()}
+        />
+      </I18nProvider>
+    );
+    expect(htmlOllama).toContain('data-testid="statusbar-ai-provider"');
+    expect(htmlOllama).toContain('Ollama (CyberTielCoder:35B-A3B)');
+    expect(htmlOllama).not.toContain('OpenAI-Compatible');
+
+    // Simulate config update immediately after saving OpenAI-Compatible in SettingsModal (without restart)
+    const openAiCompatConfig: AppConfig = {
+      ...ollamaConfig,
+      ai: {
+        ...ollamaConfig.ai,
+        provider: 'openai_compatible',
+      },
+    };
+    const htmlCompat = renderToStaticMarkup(
+      <I18nProvider language="en-US">
+        <StatusBar
+          cwd="/home/user/project"
+          gitStatus={baseGitStatus}
+          config={openAiCompatConfig}
+          systemInfo={null}
+          onOpenAiCommand={vi.fn()}
+          onOpenSettings={vi.fn()}
+        />
+      </I18nProvider>
+    );
+    expect(htmlCompat).toContain('OpenAI-Compatible (ggml-org/gemma-3-270m-it-GGUF:Q8_0)');
+    expect(htmlCompat).not.toContain('Ollama (');
+    expect(htmlCompat).not.toContain('CyberTielCoder:35B-A3B');
+
+    // Empty OpenAI-Compatible model omits model name rather than falling back to Ollama model
+    const emptyCompatModelConfig: AppConfig = {
+      ...openAiCompatConfig,
+      ai: {
+        ...openAiCompatConfig.ai,
+        openai_compat_model: '',
+      },
+    };
+    expect(getAiProviderStatusLabel(emptyCompatModelConfig.ai)).toBe('OpenAI-Compatible');
+
+    // Empty Ollama model preserves existing default fallback
+    expect(
+      getAiProviderStatusLabel({
+        ...ollamaConfig.ai,
+        ollama_model: '',
+      })
+    ).toBe('Ollama (llama3.2)');
   });
 });

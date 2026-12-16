@@ -14,6 +14,7 @@ import {
 import { AppConfig, GitStatus, SystemInfo, ProjectRulesInfo, ShellIntegrationStatus } from '../types';
 import { useI18n } from '../i18n';
 import { TauriApi } from '../services/tauriApi';
+import { getModelForBackend } from '../services/aiSettingsState';
 
 interface StatusBarProps {
   cwd: string;
@@ -86,6 +87,15 @@ export function getShellIntegrationBadgeInfo(
   }
 }
 
+export function getAiProviderStatusLabel(ai: AppConfig['ai']): string {
+  if (ai.provider === 'openai_compatible') {
+    const model = getModelForBackend(ai, 'openai_compatible').trim();
+    return model ? `OpenAI-Compatible (${model})` : 'OpenAI-Compatible';
+  }
+  const ollamaModel = getModelForBackend(ai, 'ollama').trim() || 'llama3.2';
+  return `Ollama (${ollamaModel})`;
+}
+
 export const StatusBar: React.FC<StatusBarProps> = ({
   cwd,
   gitStatus,
@@ -123,9 +133,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
     }
   };
 
-  const getProviderName = () => {
-    return `Ollama (${config.ai.ollama_model || 'llama3.2'})`;
-  };
+  const getProviderName = () => getAiProviderStatusLabel(config.ai);
 
   const isGitEnabled = config.git?.enabled !== false;
 
@@ -299,6 +307,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
 
         <div
           className={`status-item ai-status-indicator ${isAiActive ? 'active' : ''}`}
+          data-testid="statusbar-ai-provider"
           onClick={onOpenSettings}
           title={t.statusBar.aiSettingsTooltip}
         >
