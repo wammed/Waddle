@@ -812,7 +812,8 @@ fn build_review_snapshot(rev: &ReviewResult) -> AggregatedReviewSnapshot {
             .map(|u| mask_text(u))
             .collect(),
         suggested_loop_decision: rev.suggested_loop_decision.clone(),
-        execution_authorized_by_review: rev.execution_authorized_by_review,
+        // Phase 4 invariant: Review never authorizes execution regardless of upstream flag/verdict.
+        execution_authorized_by_review: false,
         trust_level: UNTRUSTED_TRUST_LEVEL.to_string(),
     }
 }

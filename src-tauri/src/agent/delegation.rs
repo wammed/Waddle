@@ -10,16 +10,19 @@ use crate::agent::task_planner::{
     PlannedStepGate, TaskPlan, TaskPlannerInput, MAX_CONFIGURABLE_STEPS_PER_RUN,
 };
 use crate::agent::types::{
-    AgentModelRouting, AgentSafeCommand, Phase4ExecutionGate, SubagentInput, SubagentOutput,
-    SubagentRole, SubagentStatus, UntrustedDataEnvelope, UntrustedDataSource,
-    AGENT_SLIDING_WINDOW_RAW_STEPS, DEFAULT_MAX_STEPS_PER_RUN, DEFAULT_STEP_TIMEOUT_SECS,
+    evaluate_phase4_command_gate, AgentModelRouting, AgentSafeCommand, Phase4ExecutionGate,
+    SubagentInput, SubagentOutput, SubagentRole, SubagentStatus, UntrustedDataEnvelope,
+    UntrustedDataSource, AGENT_SLIDING_WINDOW_RAW_STEPS, DEFAULT_MAX_STEPS_PER_RUN,
+    DEFAULT_STEP_TIMEOUT_SECS,
 };
 use crate::ai_backend::error::{AiBackendError, AiResult};
 use crate::ai_backend::{AiBackend, CapabilityRegistry};
+use crate::command_policy::AgentPolicyAction;
 use crate::history_store::{AiHistoryContext, HistoryStore};
 use crate::secret_masker::mask_all;
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// Default maximum replanning cycles per Autopilot run (Option B decision: max_replans = 2).
@@ -434,8 +437,14 @@ pub async fn run_delegation(
             let subagent_input = build_step_subagent_input(&step_snapshot, &delegation_id, &ctx);
 
             // Step 1.8 / Step 4.2 safety gate enforcement BEFORE dispatching any step.
+            let workspace_path = ctx
+                .workspace_root
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(Path::new);
             if let Some((gate_status, stop_reason, blocking_msg)) =
-                check_step_policy_gate(&step_snapshot)
+                check_step_policy_gate(&step_snapshot, workspace_path)
             {
                 current_plan.steps[idx].status = PlanStepStatus::Stopped;
                 current_plan.mark_stopped(stop_reason.clone());
@@ -706,6 +715,7 @@ pub async fn run_delegation(
                     plan_revisions.push(current_plan.clone());
                     if next_plan.step_limit.exceeded
                         || next_plan.steps.len() > remaining_budget as usize
+                        || next_plan.step_limit.max_steps > remaining_budget
                     {
                         next_plan.step_limit.exceeded = true;
                         next_plan.mark_stopped(PlanStopReason::StepLimitExceeded {
@@ -753,24 +763,53 @@ pub async fn run_delegation(
     })
 }
 
-fn check_step_policy_gate(step: &PlannedStep) -> Option<(SubagentStatus, PlanStopReason, String)> {
-    if step.gate == PlannedStepGate::BlockedByPolicy
-        || step
-            .evaluated_commands
-            .iter()
-            .any(|c| c.gate == Phase4ExecutionGate::Blocked)
-    {
-        let reason = step
-            .evaluated_commands
-            .iter()
-            .find(|c| c.gate == Phase4ExecutionGate::Blocked)
-            .map(|c| {
-                format!(
-                    "AgentBlock command '{}': {}",
-                    c.raw_command, c.evaluation.reason
-                )
-            })
-            .unwrap_or_else(|| "Step blocked by AgentBlock safety policy".to_string());
+fn check_step_policy_gate(
+    step: &PlannedStep,
+    workspace_root: Option<&Path>,
+) -> Option<(SubagentStatus, PlanStopReason, String)> {
+    let mut review_reason: Option<String> = None;
+
+    for c in &step.evaluated_commands {
+        let live = evaluate_phase4_command_gate(&c.raw_command, workspace_root);
+        if c.gate == Phase4ExecutionGate::Blocked
+            || c.evaluation.action == AgentPolicyAction::AgentBlock
+            || live.gate == Phase4ExecutionGate::Blocked
+        {
+            let detail = if live.gate == Phase4ExecutionGate::Blocked {
+                &live.evaluation.reason
+            } else {
+                &c.evaluation.reason
+            };
+            let reason = format!("AgentBlock command '{}': {}", c.raw_command, detail);
+            return Some((
+                SubagentStatus::BlockedByPolicy,
+                PlanStopReason::BlockedByPolicy {
+                    step_index: step.step_index,
+                    reason: reason.clone(),
+                },
+                reason,
+            ));
+        }
+
+        if review_reason.is_none()
+            && (c.gate == Phase4ExecutionGate::RequiresApprovalNotExecuted
+                || c.evaluation.action == AgentPolicyAction::AgentReview
+                || live.gate != Phase4ExecutionGate::AllowedAgentSafe)
+        {
+            let detail = if live.gate != Phase4ExecutionGate::AllowedAgentSafe {
+                &live.evaluation.reason
+            } else {
+                &c.evaluation.reason
+            };
+            review_reason = Some(format!(
+                "Step {} awaits user approval (AgentReview; not executed before Phase 6): {} ({})",
+                step.step_index, c.raw_command, detail
+            ));
+        }
+    }
+
+    if step.gate == PlannedStepGate::BlockedByPolicy {
+        let reason = "Step blocked by AgentBlock safety policy".to_string();
         return Some((
             SubagentStatus::BlockedByPolicy,
             PlanStopReason::BlockedByPolicy {
@@ -781,28 +820,13 @@ fn check_step_policy_gate(step: &PlannedStep) -> Option<(SubagentStatus, PlanSto
         ));
     }
 
-    if step.gate == PlannedStepGate::RequiresApprovalNotExecuted
-        || step
-            .evaluated_commands
-            .iter()
-            .any(|c| c.gate == Phase4ExecutionGate::RequiresApprovalNotExecuted)
-    {
-        let reason = step
-            .evaluated_commands
-            .iter()
-            .find(|c| c.gate == Phase4ExecutionGate::RequiresApprovalNotExecuted)
-            .map(|c| {
-                format!(
-                    "Step {} awaits user approval (AgentReview; not executed before Phase 6): {}",
-                    step.step_index, c.raw_command
-                )
-            })
-            .unwrap_or_else(|| {
-                format!(
-                    "Step {} requires AgentReview user approval and cannot execute before Phase 6",
-                    step.step_index
-                )
-            });
+    if step.gate == PlannedStepGate::RequiresApprovalNotExecuted || review_reason.is_some() {
+        let reason = review_reason.unwrap_or_else(|| {
+            format!(
+                "Step {} requires AgentReview user approval and cannot execute before Phase 6",
+                step.step_index
+            )
+        });
         return Some((
             SubagentStatus::RequiresApprovalNotExecuted,
             PlanStopReason::ApprovalRequired {
@@ -944,7 +968,13 @@ async fn execute_agent_safe_execution_step(
     safe_executor: Option<&dyn AgentSafeCommandExecutor>,
     ctx: &DelegationRunContext,
 ) -> AiResult<SingleStepExecutionOutput> {
-    let safe_cmds: Vec<AgentSafeCommand> = step.agent_safe_commands();
+    let workspace_path = ctx
+        .workspace_root
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(Path::new);
+    let safe_cmds: Vec<AgentSafeCommand> = step.agent_safe_commands_for_workspace(workspace_path);
     if safe_cmds.is_empty() {
         return Ok(SingleStepExecutionOutput {
             subagent_output: SubagentOutput {

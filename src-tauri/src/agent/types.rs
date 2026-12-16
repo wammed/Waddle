@@ -161,8 +161,9 @@ pub enum Phase4ExecutionGate {
 
 /// Type-safe witness that a command passed Step 1.8 `CommandPolicy::evaluate_for_agent` as `AgentSafe`.
 ///
-/// Private fields guarantee that non-`AgentSafe` commands cannot be wrapped into `AgentSafeCommand`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Private fields and omission of `Deserialize` guarantee that non-`AgentSafe` commands or raw
+/// JSON payloads can never be forged into `AgentSafeCommand` without passing Step 1.8 verification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AgentSafeCommand {
     raw_command: String,
     parsed_argv: Vec<String>,
@@ -178,7 +179,7 @@ impl AgentSafeCommand {
         let evaluated = evaluate_phase4_command_gate(cmd, workspace_root);
         evaluated
             .clone()
-            .into_agent_safe()
+            .into_agent_safe_for_workspace(workspace_root)
             .ok_or_else(|| Box::new(evaluated))
     }
 
@@ -200,15 +201,22 @@ pub struct EvaluatedAgentCommand {
 }
 
 impl EvaluatedAgentCommand {
-    /// Returns `Some(AgentSafeCommand)` strictly when `gate == AllowedAgentSafe` and
-    /// `evaluation.action == AgentPolicyAction::AgentSafe` with parsed `argv`.
-    pub fn into_agent_safe(self) -> Option<AgentSafeCommand> {
+    /// Returns `Some(AgentSafeCommand)` strictly when BOTH stored gate/action AND a fresh
+    /// Step 1.8 `CommandPolicy::evaluate_for_agent` check pass with non-empty `parsed_argv`.
+    pub fn into_agent_safe_for_workspace(
+        self,
+        workspace_root: Option<&Path>,
+    ) -> Option<AgentSafeCommand> {
         if self.gate != Phase4ExecutionGate::AllowedAgentSafe
             || self.evaluation.action != AgentPolicyAction::AgentSafe
         {
             return None;
         }
-        let parsed_argv = self.evaluation.parsed_argv?;
+        let re_evaluated = CommandPolicy::evaluate_for_agent(&self.raw_command, workspace_root);
+        if re_evaluated.action != AgentPolicyAction::AgentSafe {
+            return None;
+        }
+        let parsed_argv = re_evaluated.parsed_argv?;
         if parsed_argv.is_empty() {
             return None;
         }
@@ -216,6 +224,11 @@ impl EvaluatedAgentCommand {
             raw_command: self.raw_command,
             parsed_argv,
         })
+    }
+
+    /// Returns `Some(AgentSafeCommand)` strictly when verified by Step 1.8 without a workspace exemption.
+    pub fn into_agent_safe(self) -> Option<AgentSafeCommand> {
+        self.into_agent_safe_for_workspace(None)
     }
 
     pub fn is_agent_safe(&self) -> bool {

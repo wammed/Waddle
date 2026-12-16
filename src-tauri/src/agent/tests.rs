@@ -3073,3 +3073,217 @@ fn test_result_aggregation_preserves_truncation_untrusted_isolation_and_secret_m
         .any(|u| u.source == "truncation_dependency"));
     assert!(!agg.latest_review.unwrap().execution_authorized_by_review);
 }
+
+#[tokio::test]
+async fn test_step4_8_tampered_evaluated_command_and_plan_cannot_bypass_agent_safe_gate() {
+    // Construct a forged EvaluatedAgentCommand claiming AgentSafe for "rm -rf /" and "cargo test"
+    let mut forged_block = evaluate_phase4_command_gate("ls -la", None);
+    forged_block.raw_command = "rm -rf /".to_string();
+    assert!(forged_block.clone().into_agent_safe().is_none());
+
+    let mut forged_review = evaluate_phase4_command_gate("ls -la", None);
+    forged_review.raw_command = "cargo test".to_string();
+    assert!(forged_review.clone().into_agent_safe().is_none());
+
+    let mut forged_step = PlannedStep {
+        step_index: 1,
+        role: SubagentRole::Execution,
+        objective: "Attempt forged command".to_string(),
+        inputs: vec![],
+        expected_output: "none".to_string(),
+        evaluated_commands: vec![forged_block.clone(), forged_review.clone()],
+        gate: PlannedStepGate::AllowedAgentSafe,
+        status: PlanStepStatus::Pending,
+        gate_note: None,
+    };
+    assert!(forged_step.agent_safe_commands().is_empty());
+
+    // 1. Investigation Subagent must reject forged AgentBlock/AgentReview without invoking executor
+    let inv_input = InvestigationInput {
+        subagent_input: SubagentInput {
+            delegation_id: "del-inv-forged".to_string(),
+            run_id: "run-forged".to_string(),
+            step_index: 1,
+            role: SubagentRole::Investigation,
+            objective: "Inspect safely".to_string(),
+            session_id: "s-forged".to_string(),
+            pane_id: None,
+            workspace_root: None,
+            constraints: vec![],
+            untrusted_context: None,
+        },
+        evaluated_commands: vec![forged_review.clone()],
+        planned_gate: Some(PlannedStepGate::AllowedAgentSafe),
+        target_files: vec![],
+        target_directories: vec![],
+        cwd: None,
+        shell: None,
+        language: None,
+        history_context: None,
+        recent_step_logs: vec![],
+        older_step_summaries: vec![],
+    };
+    let no_call_backend = MockAgentBackend::new(caps_structured_supported(), vec![]);
+    let inv_res = run_investigation(
+        &no_call_backend,
+        &CapabilityRegistry::new(),
+        &AgentModelRouting::single_model(BackendKind::Ollama, "qwen2.5-coder:7b"),
+        &inv_input,
+        None,
+        Some(&PanicSafeExecutor),
+    )
+    .await
+    .expect("forged review command should halt cleanly without running");
+    assert_eq!(
+        inv_res.subagent_output.status,
+        SubagentStatus::RequiresApprovalNotExecuted
+    );
+    assert_eq!(inv_res.executed_agent_safe_count, 0);
+    assert!(no_call_backend.captured_requests().is_empty());
+
+    // 2. Delegation must reject forged AgentBlock at gate before execution
+    let forged_plan = simple_plan(1, 20, vec![forged_step.clone()]);
+    let del_block = run_delegation(
+        &MockDelegationDriver::new(vec![], vec![]),
+        Some(&PanicSafeExecutor),
+        &DelegationConfig::default(),
+        build_delegation_input(forged_plan),
+    )
+    .await
+    .expect("forged AgentBlock must return BlockedByPolicy stop");
+    assert_eq!(del_block.final_status, PlanStatus::Stopped);
+    assert!(matches!(
+        del_block.stop_reason,
+        Some(PlanStopReason::BlockedByPolicy { step_index: 1, .. })
+    ));
+
+    // Also verify forged AgentReview without Block stops with ApprovalRequired
+    forged_step.evaluated_commands = vec![forged_review];
+    let del_rev = run_delegation(
+        &MockDelegationDriver::new(vec![], vec![]),
+        Some(&PanicSafeExecutor),
+        &DelegationConfig::default(),
+        build_delegation_input(simple_plan(1, 20, vec![forged_step])),
+    )
+    .await
+    .expect("forged AgentReview must return ApprovalRequired stop");
+    assert_eq!(del_rev.final_status, PlanStatus::Stopped);
+    assert_eq!(
+        del_rev.stop_reason,
+        Some(PlanStopReason::ApprovalRequired { step_index: 1 })
+    );
+
+    // 3. Tampered TaskPlan claiming exceeded=false when actual steps > max_steps is rejected by can_start_delegation
+    let mut tampered_plan = simple_plan(
+        1,
+        20,
+        (1..=21)
+            .map(|i| simple_step(i, SubagentRole::Investigation, None))
+            .collect(),
+    );
+    tampered_plan.step_limit.exceeded = false;
+    assert!(!tampered_plan.can_start_delegation());
+    let start_err = run_delegation(
+        &MockDelegationDriver::new(vec![], vec![]),
+        None,
+        &DelegationConfig::default(),
+        build_delegation_input(tampered_plan),
+    )
+    .await
+    .expect_err("tampered oversized plan must not start");
+    assert!(matches!(start_err, AiBackendError::InvalidRequest { .. }));
+}
+
+#[tokio::test]
+async fn test_step4_8_replan_budget_reset_rejected_and_review_never_authorizes_execution() {
+    // Replan attempting to inflate step_limit.max_steps back to 20 after 2 steps ran (remaining=18)
+    let rev1 = simple_plan(
+        1,
+        20,
+        vec![
+            simple_step(1, SubagentRole::Investigation, None),
+            simple_step(2, SubagentRole::Review, None),
+        ],
+    );
+    let inflating_rev2 = simple_plan(
+        2,
+        20, // Attempts to reset max_steps above remaining_budget (18)!
+        vec![simple_step(1, SubagentRole::Execution, Some("pwd"))],
+    );
+    let del_res = run_delegation(
+        &MockDelegationDriver::new(
+            vec![(
+                ReviewVerdict::NeedsReanalysis,
+                PlanLoopDecision::Replan {
+                    reason: "try budget reset".to_string(),
+                },
+            )],
+            vec![inflating_rev2],
+        ),
+        Some(&PanicSafeExecutor),
+        &DelegationConfig::default(),
+        build_delegation_input(rev1),
+    )
+    .await
+    .expect("inflated replan budget should stop safely");
+
+    assert_eq!(del_res.final_status, PlanStatus::Stopped);
+    assert!(matches!(
+        del_res.stop_reason,
+        Some(PlanStopReason::StepLimitExceeded { .. })
+    ));
+    assert_eq!(del_res.total_steps_executed, 2);
+
+    // Even if an upstream ReviewResult somehow had execution_authorized_by_review=true alongside Valid,
+    // Result Aggregation MUST clamp execution_authorized_by_review back to false and never mark deferred as executed.
+    let mut rev_with_tampered_auth = ReviewResult {
+        subagent_output: SubagentOutput {
+            delegation_id: "d-auth".to_string(),
+            role: SubagentRole::Review,
+            status: SubagentStatus::Completed,
+            summary: "Valid review".to_string(),
+            findings: vec![],
+            evaluated_commands: vec![],
+            blocking_reason: None,
+        },
+        verdict: ReviewVerdict::Valid,
+        rationale: "Valid consistency".to_string(),
+        supports_conclusion: true,
+        truncation_dependency_detected: false,
+        discrepancies: vec![],
+        verified_evidence: vec![ReviewEvidenceItem {
+            source: "Cargo.toml".to_string(),
+            verification: "verified".to_string(),
+        }],
+        remaining_uncertainties: vec![],
+        suggested_loop_decision: PlanLoopDecision::Continue,
+        execution_authorized_by_review: true,
+        model_used: ModelTarget::new(BackendKind::Ollama, "qwen2.5-coder:7b"),
+        execution_mode: PipelineExecutionMode::Native,
+        effective_capabilities: caps_structured_supported(),
+        budget_allocation: sample_analysis_for_review(false).budget_allocation,
+    };
+    rev_with_tampered_auth.execution_authorized_by_review = true;
+
+    let mut deferred_del = run_delegation(
+        &MockDelegationDriver::new(
+            vec![(ReviewVerdict::Valid, PlanLoopDecision::Continue)],
+            vec![],
+        ),
+        None,
+        &DelegationConfig::default(),
+        build_delegation_input(simple_plan(
+            1,
+            20,
+            vec![simple_step(1, SubagentRole::Execution, Some("cargo test"))],
+        )),
+    )
+    .await
+    .unwrap();
+    deferred_del.latest_review = Some(rev_with_tampered_auth);
+
+    let agg = aggregate_delegation_result(&deferred_del);
+    assert!(!agg.is_complete);
+    assert!(!agg.execution_status.can_display_as_executed());
+    assert!(!agg.latest_review.unwrap().execution_authorized_by_review);
+}

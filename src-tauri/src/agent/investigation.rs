@@ -5,9 +5,9 @@ use crate::agent::context::{
 };
 use crate::agent::task_planner::{PlannedStep, PlannedStepGate};
 use crate::agent::types::{
-    AgentModelRouting, AgentSafeCommand, EvaluatedAgentCommand, ModelTarget, Phase4ExecutionGate,
-    SubagentInput, SubagentOutput, SubagentRole, SubagentStatus, UntrustedDataEnvelope,
-    UntrustedDataSource,
+    evaluate_phase4_command_gate, AgentModelRouting, AgentSafeCommand, EvaluatedAgentCommand,
+    ModelTarget, Phase4ExecutionGate, SubagentInput, SubagentOutput, SubagentRole, SubagentStatus,
+    UntrustedDataEnvelope, UntrustedDataSource,
 };
 use crate::ai_backend::budget::BudgetAllocation;
 use crate::ai_backend::capabilities::{
@@ -16,6 +16,7 @@ use crate::ai_backend::capabilities::{
 use crate::ai_backend::error::{AiBackendError, AiResult};
 use crate::ai_backend::types::{BackendCapabilities, ChatCompletionRequest, ResponseFormat};
 use crate::ai_backend::{AiBackend, CapabilityRegistry};
+use crate::command_policy::AgentPolicyAction;
 use crate::execution_types::CommandResult;
 use crate::fs_ops::{read_directory, resolve_canonical_path, validate_safe_read};
 use crate::history_store::{AiHistoryContext, HistoryStore};
@@ -249,24 +250,61 @@ pub async fn run_investigation(
         });
     }
 
-    // Respect Step 4.2 pre-evaluation gates: never execute AgentBlock or AgentReview commands.
-    let has_blocked = input.planned_gate == Some(PlannedStepGate::BlockedByPolicy)
-        || input
-            .evaluated_commands
-            .iter()
-            .any(|c| c.gate == Phase4ExecutionGate::Blocked);
-    if has_blocked {
-        let reason = input
-            .evaluated_commands
-            .iter()
-            .find(|c| c.gate == Phase4ExecutionGate::Blocked)
-            .map(|c| {
-                format!(
-                    "Blocked command '{}': {}",
-                    c.raw_command, c.evaluation.reason
-                )
-            })
-            .unwrap_or_else(|| "Step blocked by AgentBlock safety policy".to_string());
+    let workspace_path = input
+        .subagent_input
+        .workspace_root
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+
+    // Enforce Step 1.8 & Step 4.2 pre-evaluation gates (both stored metadata and live re-check):
+    // never execute AgentBlock or AgentReview commands before Phase 6.
+    let mut blocked_reason: Option<String> =
+        if input.planned_gate == Some(PlannedStepGate::BlockedByPolicy) {
+            Some("Step blocked by AgentBlock safety policy".to_string())
+        } else {
+            None
+        };
+    let mut review_reason: Option<String> =
+        if input.planned_gate == Some(PlannedStepGate::RequiresApprovalNotExecuted) {
+            Some("Step requires AgentReview approval and cannot execute before Phase 6".to_string())
+        } else {
+            None
+        };
+
+    for c in &input.evaluated_commands {
+        let live = evaluate_phase4_command_gate(&c.raw_command, workspace_path.as_deref());
+        if c.gate == Phase4ExecutionGate::Blocked
+            || c.evaluation.action == AgentPolicyAction::AgentBlock
+            || live.gate == Phase4ExecutionGate::Blocked
+        {
+            let detail = if live.gate == Phase4ExecutionGate::Blocked {
+                &live.evaluation.reason
+            } else {
+                &c.evaluation.reason
+            };
+            blocked_reason = Some(format!("Blocked command '{}': {}", c.raw_command, detail));
+            break;
+        }
+        if review_reason.is_none()
+            && (c.gate == Phase4ExecutionGate::RequiresApprovalNotExecuted
+                || c.evaluation.action == AgentPolicyAction::AgentReview
+                || live.gate != Phase4ExecutionGate::AllowedAgentSafe)
+        {
+            let detail = if live.gate != Phase4ExecutionGate::AllowedAgentSafe {
+                &live.evaluation.reason
+            } else {
+                &c.evaluation.reason
+            };
+            review_reason = Some(format!(
+                "Command '{}' requires AgentReview user approval and cannot execute autonomously before Phase 6: {}",
+                c.raw_command, detail
+            ));
+        }
+    }
+
+    if let Some(reason) = blocked_reason {
         return Ok(InvestigationResult {
             subagent_output: SubagentOutput {
                 delegation_id: input.subagent_input.delegation_id.clone(),
@@ -290,26 +328,7 @@ pub async fn run_investigation(
         });
     }
 
-    let has_review_required = input.planned_gate
-        == Some(PlannedStepGate::RequiresApprovalNotExecuted)
-        || input
-            .evaluated_commands
-            .iter()
-            .any(|c| c.gate == Phase4ExecutionGate::RequiresApprovalNotExecuted);
-    if has_review_required {
-        let reason = input
-            .evaluated_commands
-            .iter()
-            .find(|c| c.gate == Phase4ExecutionGate::RequiresApprovalNotExecuted)
-            .map(|c| {
-                format!(
-                    "Command '{}' requires AgentReview user approval and cannot execute autonomously before Phase 6: {}",
-                    c.raw_command, c.evaluation.reason
-                )
-            })
-            .unwrap_or_else(|| {
-                "Step requires AgentReview approval and cannot execute before Phase 6".to_string()
-            });
+    if let Some(reason) = review_reason {
         return Ok(InvestigationResult {
             subagent_output: SubagentOutput {
                 delegation_id: input.subagent_input.delegation_id.clone(),
@@ -353,13 +372,6 @@ pub async fn run_investigation(
 
     // 1. Gather read-only evidence from Rust internal readers (files, dirs, history, rules)
     let mut artifacts: Vec<CollectedReadOnlyArtifact> = Vec::new();
-    let workspace_path = input
-        .subagent_input
-        .workspace_root
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
 
     for file_path in &input.target_files {
         artifacts.push(read_safe_investigation_file(
@@ -379,7 +391,10 @@ pub async fn run_investigation(
     let mut executed_agent_safe_count = 0usize;
     if let Some(executor) = safe_executor {
         for eval_cmd in &input.evaluated_commands {
-            if let Some(safe_cmd) = eval_cmd.clone().into_agent_safe() {
+            if let Some(safe_cmd) = eval_cmd
+                .clone()
+                .into_agent_safe_for_workspace(workspace_path.as_deref())
+            {
                 let effective_cwd = input
                     .cwd
                     .as_deref()

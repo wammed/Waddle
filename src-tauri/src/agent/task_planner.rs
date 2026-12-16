@@ -18,7 +18,7 @@ use crate::ai_backend::{AiBackend, CapabilityRegistry};
 use crate::history_store::AiHistoryContext;
 use crate::secret_masker::mask_all;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Hard upper bound for configurable per-run step limits (§7.3 forbids unlimited runs).
 pub const MAX_CONFIGURABLE_STEPS_PER_RUN: u32 = 50;
@@ -107,13 +107,25 @@ pub struct PlannedStep {
 }
 
 impl PlannedStep {
-    /// Returns only commands verified as `AgentSafe` by Step 1.8.
-    pub fn agent_safe_commands(&self) -> Vec<AgentSafeCommand> {
+    /// Returns only commands verified as `AgentSafe` by Step 1.8 for `workspace_root`, returning
+    /// empty if the step itself requires approval or is blocked.
+    pub fn agent_safe_commands_for_workspace(
+        &self,
+        workspace_root: Option<&Path>,
+    ) -> Vec<AgentSafeCommand> {
+        if self.requires_approval() || self.is_blocked() {
+            return Vec::new();
+        }
         self.evaluated_commands
             .iter()
             .cloned()
-            .filter_map(EvaluatedAgentCommand::into_agent_safe)
+            .filter_map(|cmd| cmd.into_agent_safe_for_workspace(workspace_root))
             .collect()
+    }
+
+    /// Returns only commands verified as `AgentSafe` by Step 1.8 without a workspace exemption.
+    pub fn agent_safe_commands(&self) -> Vec<AgentSafeCommand> {
+        self.agent_safe_commands_for_workspace(None)
     }
 
     pub fn requires_approval(&self) -> bool {
@@ -169,9 +181,14 @@ pub struct TaskPlan {
 }
 
 impl TaskPlan {
-    /// Returns true only if the plan is `Pending`, non-empty, and within the enforced step limit.
+    /// Returns true only if the plan is `Pending`, non-empty, and respects bounded step limits.
     pub fn can_start_delegation(&self) -> bool {
-        self.status == PlanStatus::Pending && !self.step_limit.exceeded && !self.steps.is_empty()
+        self.status == PlanStatus::Pending
+            && !self.step_limit.exceeded
+            && self.step_limit.max_steps > 0
+            && self.step_limit.max_steps <= MAX_CONFIGURABLE_STEPS_PER_RUN
+            && !self.steps.is_empty()
+            && self.steps.len() <= self.step_limit.max_steps as usize
     }
 
     pub fn has_review_required_steps(&self) -> bool {
