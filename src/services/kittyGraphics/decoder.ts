@@ -143,7 +143,7 @@ export class KittyDecoder {
     };
   }
 
-  private async decodePng(bytes: Uint8Array): Promise<DecodedImage> {
+  private async decodePng(bytes: Uint8Array<ArrayBuffer>): Promise<DecodedImage> {
     // Fast header check for PNG IHDR dimensions to prevent decompression bombs
     if (
       bytes.length >= 24 &&
@@ -182,7 +182,7 @@ export class KittyDecoder {
   }
 
   private async decodeRgba(
-    bytes: Uint8Array,
+    bytes: Uint8Array<ArrayBuffer>,
     width?: number,
     height?: number
   ): Promise<DecodedImage> {
@@ -310,8 +310,12 @@ export class KittyDecoder {
    * Decompresses zlib/deflate payload using Web Standard DecompressionStream.
    * Enforces decompression bomb limits to protect browser memory.
    */
-  private async decompressZlib(compressedBytes: Uint8Array): Promise<Uint8Array> {
-    const doDecompress = async (format: 'deflate' | 'deflate-raw'): Promise<Uint8Array> => {
+  private async decompressZlib(
+    compressedBytes: Uint8Array<ArrayBuffer>
+  ): Promise<Uint8Array<ArrayBuffer>> {
+    const doDecompress = async (
+      format: 'deflate' | 'deflate-raw'
+    ): Promise<Uint8Array<ArrayBuffer>> => {
       const ds = new DecompressionStream(format);
       const writer = ds.writable.getWriter();
       writer.write(compressedBytes as any).catch(() => {});
@@ -357,7 +361,7 @@ export class KittyDecoder {
     }
   }
 
-  private base64ToBytes(base64: string): Uint8Array {
+  private base64ToBytes(base64: string): Uint8Array<ArrayBuffer> {
     const clean = base64.replace(/\s/g, '');
     const binary = atob(clean);
     const len = binary.length;
