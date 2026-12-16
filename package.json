@@ -52,7 +52,7 @@
     "@vitest/coverage-v8": "^5.1.2",
     "istextorbinary": "^9.5.0",
     "lefthook": "^2.3.2",
-    "secretlint": "^13.0.5",
+    "secretlint": "^14.1.0",
     "typescript": "~7.0.2",
     "vite": "^7.3.8",
     "vitest": "^5.0.0"
