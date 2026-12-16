@@ -14,7 +14,8 @@ import {
 import { AppConfig, GitStatus, SystemInfo, ProjectRulesInfo, ShellIntegrationStatus } from '../types';
 import { useI18n } from '../i18n';
 import { TauriApi } from '../services/tauriApi';
-import { getModelForBackend } from '../services/aiSettingsState';
+import { getAiProviderStatusLabel } from '../services/aiSettingsState';
+export { getAiProviderStatusLabel };
 
 interface StatusBarProps {
   cwd: string;
@@ -85,15 +86,6 @@ export function getShellIntegrationBadgeInfo(
         tooltip: `Shell Integration: Fallback (${shellLabel})${reasonSuffix}`,
       };
   }
-}
-
-export function getAiProviderStatusLabel(ai: AppConfig['ai']): string {
-  if (ai.provider === 'openai_compatible') {
-    const model = getModelForBackend(ai, 'openai_compatible').trim();
-    return model ? `OpenAI-Compatible (${model})` : 'OpenAI-Compatible';
-  }
-  const ollamaModel = getModelForBackend(ai, 'ollama').trim() || 'llama3.2';
-  return `Ollama (${ollamaModel})`;
 }
 
 export const StatusBar: React.FC<StatusBarProps> = ({

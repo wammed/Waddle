@@ -119,6 +119,18 @@ export interface Translations {
     aiModalTitle: string;
     aiPromptPlaceholder: string;
     applyAiEdit: string;
+    aiGenerateProposal: string;
+    aiBackToPrompt: string;
+    aiProposalPreviewLabel: string;
+    aiGenerationModeLabel: string;
+    aiModeInsert: string;
+    aiModeFullFile: string;
+    aiTargetLabel: string;
+    aiTargetSelectionBadge: (chars: number) => string;
+    aiTargetCursor: string;
+    aiTargetAppend: string;
+    aiTargetFullFile: string;
+    aiReplaceFullFileWarning: string;
     readOnlyBadge: string;
     readOnlyTooltip: string;
     find: string;
@@ -577,9 +589,21 @@ export const translations: Record<Language, Translations> = {
       textareaPlaceholder: '# Enter script or code here... (Ctrl+S to save, Ctrl+Shift+K for AI edit)',
       reloadFilesTooltip: 'Reload directory files',
       openFailed: 'Failed to open file: ',
-      aiModalTitle: 'Ollama AI Code Assistant',
+      aiModalTitle: 'AI Code Assistant',
       aiPromptPlaceholder: 'Enter instructions for code (e.g., add error handling, refactor to async, add comments)',
       applyAiEdit: 'Apply AI Edit',
+      aiGenerateProposal: 'Generate Proposal',
+      aiBackToPrompt: 'Back',
+      aiProposalPreviewLabel: 'Proposed Code Preview',
+      aiGenerationModeLabel: 'Generation Mode',
+      aiModeInsert: 'Snippet (Insert / Append)',
+      aiModeFullFile: 'Full File Rewrite',
+      aiTargetLabel: 'Apply Target',
+      aiTargetSelectionBadge: (chars: number) => `Selected range only (${chars} chars)`,
+      aiTargetCursor: 'Insert at cursor',
+      aiTargetAppend: 'Append to end of file',
+      aiTargetFullFile: 'Replace entire file',
+      aiReplaceFullFileWarning: 'Caution: Replaces the entire editor buffer with the proposal above.',
       readOnlyBadge: 'Read-Only',
       readOnlyTooltip: 'This file is opened in Read-Only mode',
       find: 'Find',
@@ -1055,9 +1079,21 @@ export const translations: Record<Language, Translations> = {
       textareaPlaceholder: '# Enter script or code here... (Ctrl+S to save, Ctrl+Shift+K for AI edit)',
       reloadFilesTooltip: 'Reload directory files',
       openFailed: 'Failed to open file: ',
-      aiModalTitle: 'Ollama AI Code Assistant',
+      aiModalTitle: 'AI Code Assistant',
       aiPromptPlaceholder: 'Enter instructions for code (e.g. add error handling, refactor to async, add comments)',
       applyAiEdit: 'Apply AI Edit',
+      aiGenerateProposal: 'Generate Proposal',
+      aiBackToPrompt: 'Back',
+      aiProposalPreviewLabel: 'Proposed Code Preview',
+      aiGenerationModeLabel: 'Generation Mode',
+      aiModeInsert: 'Snippet (Insert / Append)',
+      aiModeFullFile: 'Full File Rewrite',
+      aiTargetLabel: 'Apply Target',
+      aiTargetSelectionBadge: (chars: number) => `Selected range only (${chars} chars)`,
+      aiTargetCursor: 'Insert at cursor',
+      aiTargetAppend: 'Append to end of file',
+      aiTargetFullFile: 'Replace entire file',
+      aiReplaceFullFileWarning: 'Caution: Replaces the entire editor buffer with the proposal above.',
       readOnlyBadge: 'Read-Only',
       readOnlyTooltip: 'This file is opened in Read-Only mode',
       find: 'Find',
@@ -1533,9 +1569,21 @@ export const translations: Record<Language, Translations> = {
       textareaPlaceholder: '# スクリプトやコードをここに入力... (Ctrl+Sで保存, Ctrl+Shift+KでAI編集)',
       reloadFilesTooltip: 'ディレクトリのファイルを再取得',
       openFailed: 'ファイルを開けませんでした: ',
-      aiModalTitle: 'Ollama AI Code Assistant',
+      aiModalTitle: 'AI Code Assistant',
       aiPromptPlaceholder: 'コードへの指示を入力 (例: エラーハンドリングを追加して, 非同期処理にリファクタリングして, コメントを追加して)',
       applyAiEdit: 'AIで編集を適用',
+      aiGenerateProposal: '提案を生成',
+      aiBackToPrompt: '戻る',
+      aiProposalPreviewLabel: '提案コードのプレビュー',
+      aiGenerationModeLabel: '生成モード',
+      aiModeInsert: 'スニペット生成（挿入 / 追記向け）',
+      aiModeFullFile: 'ファイル全体を編集',
+      aiTargetLabel: '適用範囲',
+      aiTargetSelectionBadge: (chars: number) => `選択範囲のみ置換 (${chars}文字)`,
+      aiTargetCursor: 'カーソル位置に挿入',
+      aiTargetAppend: 'ファイル末尾に追記',
+      aiTargetFullFile: 'ファイル全体を置換',
+      aiReplaceFullFileWarning: '注意: 現在のファイル全体を上記の提案内容で置き換えます。',
       readOnlyBadge: 'Read-Only',
       readOnlyTooltip: 'このファイルは閲覧専用（Read-Only）です',
       find: '検索',

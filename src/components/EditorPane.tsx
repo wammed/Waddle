@@ -6,7 +6,6 @@ import {
   Sparkles,
   FolderOpen,
   X,
-  Loader2,
   RefreshCw,
   Eye,
   Plus,
@@ -43,6 +42,16 @@ import {
   TextMatch,
 } from '../services/editorService';
 import { writeClipboardText, readClipboardText } from '../services/clipboardService';
+import { EditorAiEditModal } from './EditorAiEditModal';
+import {
+  AiEditApplyTarget,
+  AiEditGenerationMode,
+  EditorSelectionSnapshot,
+  applyAiProposalToContent,
+  captureEditorSelectionSnapshot,
+  getDefaultApplyTarget,
+  getDefaultGenerationMode,
+} from '../services/editorAiEdit';
 
 import Prism from 'prismjs';
 import 'prismjs/components/prism-typescript';
@@ -225,6 +234,15 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
   const [aiInstruction, setAiInstruction] = useState('');
   const [isAiEditing, setIsAiEditing] = useState(false);
   const [aiError, setAiError] = useState<string | null>(null);
+  const [aiSelectionSnapshot, setAiSelectionSnapshot] = useState<EditorSelectionSnapshot>({
+    start: 0,
+    end: 0,
+    hasSelection: false,
+    selectedText: '',
+  });
+  const [aiGenerationMode, setAiGenerationMode] = useState<AiEditGenerationMode>('insert');
+  const [aiProposal, setAiProposal] = useState<string | null>(null);
+  const [aiApplyTarget, setAiApplyTarget] = useState<AiEditApplyTarget>('cursor');
   const [confirmDangerousCmd, setConfirmDangerousCmd] = useState<string | null>(null);
 
   // DOM Refs
@@ -983,7 +1001,7 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
     if (isCtrlOrMeta && e.shiftKey && keyLower === 'k') {
       e.preventDefault();
       e.stopPropagation();
-      setIsAiModalOpen(true);
+      openAiEditModal();
       return;
     }
   };
@@ -1094,29 +1112,77 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
     }
   };
 
-  // AI Edit with Ollama
-  const handleAiEdit = async () => {
+  const openAiEditModal = () => {
+    if (!activeTab) return;
+    const el = textareaRef.current;
+    const snapshot = captureEditorSelectionSnapshot(
+      activeTab.content,
+      el?.selectionStart,
+      el?.selectionEnd
+    );
+    const defaultGenMode = getDefaultGenerationMode(snapshot);
+    setAiSelectionSnapshot(snapshot);
+    setAiGenerationMode(defaultGenMode);
+    setAiApplyTarget(getDefaultApplyTarget(snapshot, defaultGenMode));
+    setAiProposal(null);
+    setAiError(null);
+    setIsAiModalOpen(true);
+  };
+
+  const closeAiEditModal = () => {
+    setIsAiModalOpen(false);
+    setAiProposal(null);
+    setAiError(null);
+  };
+
+  // Step 1: Generate AI code proposal without mutating the editor buffer
+  const handleGenerateAiEdit = async () => {
     if (!aiInstruction.trim() || isAiEditing || !activeTab) return;
     setIsAiEditing(true);
     setAiError(null);
 
     try {
       const fileName = activeTab.fileName || 'script.sh';
-      const updatedCode = await TauriApi.aiEditCode(
+      const generatedCode = await TauriApi.aiEditCode(
         aiInstruction.trim(),
         activeTab.content,
         fileName,
-        context
+        context,
+        {
+          editMode: aiGenerationMode,
+          selectedCode: aiSelectionSnapshot.hasSelection
+            ? aiSelectionSnapshot.selectedText
+            : undefined,
+        }
       );
-      updateActiveTabContent(updatedCode);
-      pushImmediateHistory(activeTab.id, updatedCode);
-      setIsAiModalOpen(false);
-      setAiInstruction('');
+      setAiProposal(generatedCode);
+      setAiApplyTarget(getDefaultApplyTarget(aiSelectionSnapshot, aiGenerationMode));
     } catch (err: any) {
       setAiError(String(err));
     } finally {
       setIsAiEditing(false);
     }
+  };
+
+  // Step 2: Manually apply the reviewed proposal to the chosen target range
+  const handleApplyAiProposal = () => {
+    if (aiProposal === null || !activeTab || activeTab.isReadOnly) return;
+    const { nextContent, nextCursorPos } = applyAiProposalToContent(
+      activeTab.content,
+      aiProposal,
+      aiApplyTarget,
+      aiSelectionSnapshot
+    );
+    updateActiveTabContent(nextContent);
+    pushImmediateHistory(activeTab.id, nextContent);
+    closeAiEditModal();
+    setAiInstruction('');
+    requestAnimationFrame(() => {
+      if (textareaRef.current) {
+        textareaRef.current.focus();
+        textareaRef.current.setSelectionRange(nextCursorPos, nextCursorPos);
+      }
+    });
   };
 
   // Detected secrets in active tab
@@ -1595,7 +1661,8 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
           <button
             className="action-btn"
             style={{ padding: '3px 8px', fontSize: '11px' }}
-            onClick={() => setIsAiModalOpen(true)}
+            onClick={openAiEditModal}
+            disabled={activeTab?.isReadOnly}
             title={t.editor.aiEditTooltip}
           >
             <Sparkles size={13} color="#38bdf8" />
@@ -2446,115 +2513,28 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
       )}
 
       {/* AI Edit Modal Popup */}
-      {isAiModalOpen && (
-        <div
-          style={{
-            position: 'absolute',
-            inset: 0,
-            background: 'rgba(0, 0, 0, 0.7)',
-            backdropFilter: 'blur(6px)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            padding: '20px',
-            zIndex: 60,
-          }}
-        >
-          <div
-            style={{
-              width: '100%',
-              background: 'var(--bg-card)',
-              border: '1px solid var(--border-active)',
-              borderRadius: '10px',
-              padding: '16px',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: '12px',
-              boxShadow: 'var(--shadow-lg)',
-            }}
-          >
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-              }}
-            >
-              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', color: 'var(--accent)', fontWeight: 600, fontSize: '13px' }}>
-                <Sparkles size={15} />
-                <span>{t.editor.aiModalTitle}</span>
-              </div>
-              <button
-                className="action-btn"
-                style={{ padding: '2px 6px', border: 'none' }}
-                onClick={() => setIsAiModalOpen(false)}
-              >
-                <X size={14} />
-              </button>
-            </div>
-
-            <textarea
-              style={{
-                width: '100%',
-                minHeight: '80px',
-                background: 'rgba(0, 0, 0, 0.4)',
-                border: '1px solid var(--border)',
-                borderRadius: '6px',
-                padding: '8px 10px',
-                color: 'var(--fg-main)',
-                fontSize: '13px',
-                fontFamily: 'var(--font-sans)',
-                outline: 'none',
-                resize: 'none',
-              }}
-              placeholder={t.editor.aiPromptPlaceholder}
-              value={aiInstruction}
-              onChange={(e) => setAiInstruction(e.target.value)}
-              onKeyDown={(e) => {
-                const isEnter =
-                  e.key === 'Enter' ||
-                  e.key === '\n' ||
-                  e.code === 'Enter' ||
-                  e.code === 'NumpadEnter';
-                if (isEnter && (e.ctrlKey || e.metaKey)) {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  handleAiEdit();
-                } else if (e.key === 'Escape') {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  setIsAiModalOpen(false);
-                }
-              }}
-            />
-
-            {aiError && (
-              <div style={{ color: '#fda4af', fontSize: '12px' }}>{aiError}</div>
-            )}
-
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px' }}>
-              <button
-                className="btn-secondary"
-                onClick={() => setIsAiModalOpen(false)}
-              >
-                {t.common.cancel}
-              </button>
-              <button
-                className="btn-primary"
-                onClick={handleAiEdit}
-                disabled={isAiEditing || !aiInstruction.trim()}
-              >
-                {isAiEditing ? (
-                  <Loader2 size={13} className="animate-spin" />
-                ) : (
-                  <Sparkles size={13} />
-                )}
-                <span>{t.editor.applyAiEdit}</span>
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <EditorAiEditModal
+        isOpen={isAiModalOpen}
+        aiConfig={config.ai}
+        instruction={aiInstruction}
+        onInstructionChange={setAiInstruction}
+        isGenerating={isAiEditing}
+        error={aiError}
+        selectionSnapshot={aiSelectionSnapshot}
+        generationMode={aiGenerationMode}
+        onGenerationModeChange={setAiGenerationMode}
+        proposal={aiProposal}
+        applyTarget={aiApplyTarget}
+        onApplyTargetChange={setAiApplyTarget}
+        isReadOnly={activeTab?.isReadOnly}
+        onGenerate={handleGenerateAiEdit}
+        onBackToPrompt={() => {
+          setAiProposal(null);
+          setAiError(null);
+        }}
+        onApply={handleApplyAiProposal}
+        onClose={closeAiEditModal}
+      />
 
       {confirmDangerousCmd && (
         <DangerousCommandModal

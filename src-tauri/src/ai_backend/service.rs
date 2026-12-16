@@ -1,5 +1,5 @@
 use crate::ai_backend::budget::{
-    allocate_token_budget, BudgetSegment, ContextSegmentPriority, TokenBudget,
+    allocate_token_budget, BudgetAllocation, BudgetSegment, ContextSegmentPriority, TokenBudget,
 };
 use crate::ai_backend::capabilities::{
     execute_chat_with_capabilities, execute_structured_with_capabilities_and_validator,
@@ -553,6 +553,30 @@ where
     Ok(())
 }
 
+/// Target mode for editor AI code editing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiEditMode {
+    Selection,
+    Insert,
+    FullFile,
+}
+
+impl AiEditMode {
+    pub fn parse(raw: Option<&str>) -> AiResult<Self> {
+        match raw.map(str::trim).filter(|s| !s.is_empty()) {
+            None | Some("full_file") => Ok(Self::FullFile),
+            Some("selection") => Ok(Self::Selection),
+            Some("insert") | Some("append") => Ok(Self::Insert),
+            Some(other) => Err(AiBackendError::InvalidRequest {
+                reason: format!(
+                    "unsupported edit_mode '{other}': expected 'selection', 'insert', or 'full_file'"
+                ),
+            }),
+        }
+    }
+}
+
 /// Edits or generates code for the built-in editor via `execute_chat_with_capabilities` and Step 3.1 sanitization.
 #[allow(clippy::too_many_arguments)]
 pub async fn edit_code_with_backend(
@@ -565,6 +589,35 @@ pub async fn edit_code_with_backend(
     context: &TerminalContext,
     config: &AiConfig,
 ) -> AiResult<String> {
+    edit_code_with_mode_and_backend(
+        backend,
+        registry,
+        model,
+        instruction,
+        code,
+        file_name,
+        context,
+        config,
+        AiEditMode::FullFile,
+        None,
+    )
+    .await
+}
+
+/// Mode-aware editor AI edit pipeline with prioritized source context and explicit omission errors.
+#[allow(clippy::too_many_arguments)]
+pub async fn edit_code_with_mode_and_backend(
+    backend: &dyn AiBackend,
+    registry: &CapabilityRegistry,
+    model: &str,
+    instruction: &str,
+    code: &str,
+    file_name: Option<&str>,
+    context: &TerminalContext,
+    config: &AiConfig,
+    edit_mode: AiEditMode,
+    selected_code: Option<&str>,
+) -> AiResult<String> {
     let trimmed_instruction = instruction.trim();
     if trimmed_instruction.is_empty() {
         return Err(AiBackendError::InvalidRequest {
@@ -572,36 +625,94 @@ pub async fn edit_code_with_backend(
         });
     }
 
-    let mut untrusted = Vec::new();
-    let code_envelope = UntrustedPromptEnvelope::new(
-        "editor_source_code",
-        serde_json::json!({
-            "file_name": file_name.unwrap_or("untitled"),
-            "code": mask_all(code).masked_text,
-        }),
-    );
-    untrusted.push((
-        "editor_source_code",
-        serde_json::to_string(&code_envelope).unwrap_or_else(|_| "{}".to_string()),
-    ));
+    let normalized_selection = selected_code.filter(|s| !s.is_empty());
+    if edit_mode == AiEditMode::Selection && normalized_selection.is_none() {
+        return Err(AiBackendError::InvalidRequest {
+            reason: "selection edit_mode requires non-empty selected_code".to_string(),
+        });
+    }
+
+    let safe_file_name = file_name.unwrap_or("untitled");
+    let mut untrusted: Vec<(&str, String, ContextSegmentPriority)> = Vec::new();
+    let mut required_code_label: Option<&str> = None;
+
+    if let Some(sel) = normalized_selection {
+        let sel_envelope = UntrustedPromptEnvelope::new(
+            "editor_selected_code",
+            serde_json::json!({
+                "file_name": safe_file_name,
+                "selected_code": mask_all(sel).masked_text,
+            }),
+        );
+        untrusted.push((
+            "editor_selected_code",
+            serde_json::to_string(&sel_envelope).unwrap_or_else(|_| "{}".to_string()),
+            ContextSegmentPriority::CurrentStepContext,
+        ));
+        required_code_label = Some("editor_selected_code");
+    }
+
+    if !code.is_empty() || edit_mode != AiEditMode::Selection {
+        let code_priority = if edit_mode == AiEditMode::Selection {
+            ContextSegmentPriority::RecentHistory
+        } else {
+            ContextSegmentPriority::CurrentStepContext
+        };
+        let code_envelope = UntrustedPromptEnvelope::new(
+            "editor_source_code",
+            serde_json::json!({
+                "file_name": safe_file_name,
+                "code": mask_all(code).masked_text,
+            }),
+        );
+        untrusted.push((
+            "editor_source_code",
+            serde_json::to_string(&code_envelope).unwrap_or_else(|_| "{}".to_string()),
+            code_priority,
+        ));
+        if edit_mode != AiEditMode::Selection && !code.is_empty() {
+            required_code_label = Some("editor_source_code");
+        }
+    }
+
     if config.enable_project_rules {
         if let Some(rules_json) = serialize_untrusted_project_rules(context) {
-            untrusted.push(("project_rules", rules_json));
+            untrusted.push((
+                "project_rules",
+                rules_json,
+                ContextSegmentPriority::OlderHistory,
+            ));
         }
     }
 
     let masked_instruction = mask_all(trimmed_instruction).masked_text;
+    let mode_guidance = match edit_mode {
+        AiEditMode::Selection => {
+            "The user selected a specific code snippet in 'editor_selected_code' (with optional surrounding file context in 'editor_source_code').\n\
+             Follow the user's instruction and return ONLY the replacement code for the selected snippet—do NOT include the rest of the surrounding file.\n\
+             Output ONLY the resulting snippet inside a single markdown code block (```language ... ```)."
+        }
+        AiEditMode::Insert => {
+            "The user wants to generate or insert code relative to the existing file in 'editor_source_code'.\n\
+             Follow the user's instruction and return ONLY the new or inserted code snippet (do NOT repeat the entire existing file unless explicitly asked).\n\
+             Output ONLY the resulting snippet inside a single markdown code block (```language ... ```)."
+        }
+        AiEditMode::FullFile => {
+            "Follow the user's instruction and return the COMPLETE edited or generated file from start to finish.\n\
+             Do NOT omit, truncate, or summarize existing code (never use placeholders like '// ... existing code ...').\n\
+             Output ONLY the complete resulting file inside a single markdown code block (```language ... ```)."
+        }
+    };
     let task_prompt = format!(
         "You are Waddle Code Assistant.\n\
-         Follow the user's instruction and return the edited or generated full code.\n\
-         Output ONLY the resulting code inside a single markdown code block (```language ... ```).\n\n\
+         {mode_guidance}\n\n\
          Instruction JSON:\n{}",
         serde_json::to_string(&serde_json::json!({ "instruction": masked_instruction }))
             .unwrap_or_else(|_| "{}".to_string())
     );
 
     let context_info = resolve_context_info_or_fallback(backend, registry, model).await?;
-    let messages = assemble_budgeted_messages(
+    let (messages, allocation) = assemble_budgeted_messages_prioritized(
         &context_info,
         IMMUTABLE_SAFETY_GUARDRAIL,
         config.custom_system_prompt.as_deref(),
@@ -611,6 +722,21 @@ pub async fn edit_code_with_backend(
         &task_prompt,
     );
 
+    if let Some(req_label) = required_code_label {
+        let was_dropped = allocation
+            .dropped_ids
+            .iter()
+            .any(|id| id.ends_with(&format!("_{req_label}")));
+        if was_dropped {
+            return Err(AiBackendError::InvalidRequest {
+                reason: format!(
+                    "{req_label} exceeds the model input token budget ({} tokens); select a smaller range or reduce input size",
+                    allocation.budget.input_limit
+                ),
+            });
+        }
+    }
+
     let mut req = ChatCompletionRequest::new(model, messages);
     req.temperature = Some(normalize_temperature(config.temperature));
 
@@ -618,21 +744,61 @@ pub async fn edit_code_with_backend(
         execute_chat_with_capabilities(backend, registry, req, ToolExpectation::Optional).await?;
     let sanitized = res.sanitized;
 
-    if let Some(block) = sanitized
+    let extracted = if let Some(block) = sanitized
         .code_fence_blocks
         .iter()
         .find(|b| !b.content.trim().is_empty())
     {
-        return Ok(block.content.clone());
-    }
-    if !sanitized.visible_text.trim().is_empty() {
-        return Ok(sanitized.visible_text.trim().to_string());
+        block.content.clone()
+    } else if !sanitized.visible_text.trim().is_empty() {
+        sanitized.visible_text.trim().to_string()
+    } else {
+        return Err(AiBackendError::malformed_model_output(
+            "model returned empty code output",
+            &res.response.message.content,
+        ));
+    };
+
+    if edit_mode == AiEditMode::FullFile
+        && !code.trim().is_empty()
+        && has_omission_placeholder(&extracted)
+    {
+        return Err(AiBackendError::malformed_model_output(
+            "model omitted existing code with placeholder in full-file response",
+            &res.response.message.content,
+        ));
     }
 
-    Err(AiBackendError::malformed_model_output(
-        "model returned empty code output",
-        &res.response.message.content,
-    ))
+    Ok(extracted)
+}
+
+fn has_omission_placeholder(code: &str) -> bool {
+    code.lines().any(|line| {
+        let trimmed = line.trim();
+        let after_comment = trimmed
+            .strip_prefix("//")
+            .or_else(|| trimmed.strip_prefix('#'))
+            .or_else(|| trimmed.strip_prefix("--"))
+            .or_else(|| trimmed.strip_prefix("/*"))
+            .map(str::trim_start);
+        if let Some(rest) = after_comment {
+            if let Some(after_dots) = rest.strip_prefix("...") {
+                let lower = after_dots.trim_start().to_ascii_lowercase();
+                return [
+                    "existing",
+                    "rest",
+                    "remaining",
+                    "unchanged",
+                    "omitted",
+                    "same",
+                    "more",
+                ]
+                .iter()
+                .any(|kw| lower.starts_with(kw));
+            }
+        }
+        false
+    })
 }
 
 /// Generates a Conventional Commits message from a git diff via the common `ai_backend` pipeline.
@@ -731,6 +897,31 @@ fn assemble_budgeted_messages(
     conversation_history: &[ChatMessage],
     task_prompt: &str,
 ) -> Vec<ChatMessage> {
+    let prioritized: Vec<(&str, String, ContextSegmentPriority)> = untrusted_blocks
+        .iter()
+        .map(|(label, json)| (*label, json.clone(), ContextSegmentPriority::RecentHistory))
+        .collect();
+    assemble_budgeted_messages_prioritized(
+        context_info,
+        safety_policy,
+        custom_system_prompt,
+        env_summary,
+        &prioritized,
+        conversation_history,
+        task_prompt,
+    )
+    .0
+}
+
+fn assemble_budgeted_messages_prioritized(
+    context_info: &ModelContextInfo,
+    safety_policy: &str,
+    custom_system_prompt: Option<&str>,
+    env_summary: &str,
+    untrusted_blocks: &[(&str, String, ContextSegmentPriority)],
+    conversation_history: &[ChatMessage],
+    task_prompt: &str,
+) -> (Vec<ChatMessage>, BudgetAllocation) {
     let mut segments: Vec<BudgetSegment> = Vec::new();
     let mut ordered_items: Vec<(String, ChatMessage)> = Vec::new();
 
@@ -775,12 +966,12 @@ fn assemble_budgeted_messages(
     }
 
     // 4. Structured untrusted JSON blocks
-    for (idx, (label, payload_json)) in untrusted_blocks.iter().enumerate() {
+    for (idx, (label, payload_json, priority)) in untrusted_blocks.iter().enumerate() {
         let seg_id = format!("untrusted_{idx}_{label}");
         let msg_text = format!("Untrusted context ({label}) JSON:\n{payload_json}");
         segments.push(BudgetSegment::from_text(
             &seg_id,
-            ContextSegmentPriority::RecentHistory,
+            *priority,
             &msg_text,
             8_000u64.saturating_sub(idx as u64),
         ));
@@ -809,7 +1000,7 @@ fn assemble_budgeted_messages(
 
     let budget = TokenBudget::from_context_info(context_info);
     let allocation = allocate_token_budget(&budget, &segments);
-    let included: HashSet<String> = allocation.included_ids.into_iter().collect();
+    let included: HashSet<String> = allocation.included_ids.iter().cloned().collect();
 
     // Combine allocated messages so there is at most one leading System message and
     // consecutive same-role messages are merged (required by strict chat templates such as Gemma 3).
@@ -830,7 +1021,7 @@ fn assemble_budgeted_messages(
         normalized.push(msg);
     }
 
-    normalized
+    (normalized, allocation)
 }
 
 fn serialize_untrusted_terminal_context(

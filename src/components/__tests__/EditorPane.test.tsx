@@ -1,7 +1,9 @@
 import { describe, it, expect, vi } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { EditorPane } from '../EditorPane';
+import { EditorAiEditModal } from '../EditorAiEditModal';
 import { AppConfig, TerminalContext } from '../../types';
+import { captureEditorSelectionSnapshot } from '../../services/editorAiEdit';
 
 vi.mock('../../services/tauriApi', () => ({
   TauriApi: {
@@ -40,7 +42,21 @@ vi.mock('../../i18n', () => ({
         pathPlaceholder: 'Enter file path...',
         selectPlaceholder: 'Select file...',
         textareaPlaceholder: 'Write or paste code here...',
+        aiModalTitle: 'AI Code Assistant',
+        aiPromptPlaceholder: 'Enter instructions...',
         applyAiEdit: 'Apply',
+        aiGenerateProposal: 'Generate Proposal',
+        aiBackToPrompt: 'Back',
+        aiProposalPreviewLabel: 'Proposed Code Preview',
+        aiGenerationModeLabel: 'Generation Mode',
+        aiModeInsert: 'Snippet (Insert / Append)',
+        aiModeFullFile: 'Full File Rewrite',
+        aiTargetLabel: 'Apply Target',
+        aiTargetSelectionBadge: (chars: number) => `Selected range only (${chars} chars)`,
+        aiTargetCursor: 'Insert at cursor',
+        aiTargetAppend: 'Append to end of file',
+        aiTargetFullFile: 'Replace entire file',
+        aiReplaceFullFileWarning: 'Caution: Replaces the entire editor buffer with the proposal above.',
         openFile: 'Open',
         newFile: 'New File',
         wordWrap: 'Word Wrap',
@@ -112,5 +128,123 @@ describe('EditorPane', () => {
     );
 
     expect(html).toBe('');
+  });
+});
+
+describe('EditorAiEditModal', () => {
+  it('tracks saved AI provider and model in the modal title', () => {
+    const snapshot = captureEditorSelectionSnapshot('hello\nworld', 0, 0);
+
+    const ollamaHtml = renderToStaticMarkup(
+      <EditorAiEditModal
+        isOpen={true}
+        aiConfig={mockConfig.ai}
+        instruction=""
+        onInstructionChange={vi.fn()}
+        isGenerating={false}
+        error={null}
+        selectionSnapshot={snapshot}
+        generationMode="insert"
+        onGenerationModeChange={vi.fn()}
+        proposal={null}
+        applyTarget="cursor"
+        onApplyTargetChange={vi.fn()}
+        onGenerate={vi.fn()}
+        onBackToPrompt={vi.fn()}
+        onApply={vi.fn()}
+        onClose={vi.fn()}
+      />
+    );
+    expect(ollamaHtml).toContain('data-testid="editor-ai-modal-title"');
+    expect(ollamaHtml).toContain('AI Code Assistant — Ollama (codellama)');
+    expect(ollamaHtml).not.toContain('OpenAI-Compatible');
+
+    const openAiCompatConfig: AppConfig['ai'] = {
+      ...mockConfig.ai,
+      provider: 'openai_compatible',
+      openai_compat_endpoint: 'http://127.0.0.1:1234/v1',
+      openai_compat_model: 'lmstudio-community/qwen2.5-coder',
+    };
+    const compatHtml = renderToStaticMarkup(
+      <EditorAiEditModal
+        isOpen={true}
+        aiConfig={openAiCompatConfig}
+        instruction="add logging"
+        onInstructionChange={vi.fn()}
+        isGenerating={false}
+        error={null}
+        selectionSnapshot={snapshot}
+        generationMode="insert"
+        onGenerationModeChange={vi.fn()}
+        proposal={null}
+        applyTarget="cursor"
+        onApplyTargetChange={vi.fn()}
+        onGenerate={vi.fn()}
+        onBackToPrompt={vi.fn()}
+        onApply={vi.fn()}
+        onClose={vi.fn()}
+      />
+    );
+    expect(compatHtml).toContain(
+      'AI Code Assistant — OpenAI-Compatible (lmstudio-community/qwen2.5-coder)'
+    );
+    expect(compatHtml).not.toContain('Ollama');
+    expect(compatHtml).toContain('data-testid="editor-ai-generate-btn"');
+    expect(compatHtml).not.toContain('data-testid="editor-ai-apply-btn"');
+  });
+
+  it('renders 2-step preview with safe default cursor target when unselected and selection-only target when selected', () => {
+    const noSelection = captureEditorSelectionSnapshot('line1\nline2', 6, 6);
+    const previewNoSelHtml = renderToStaticMarkup(
+      <EditorAiEditModal
+        isOpen={true}
+        aiConfig={mockConfig.ai}
+        instruction="append helper"
+        onInstructionChange={vi.fn()}
+        isGenerating={false}
+        error={null}
+        selectionSnapshot={noSelection}
+        generationMode="insert"
+        onGenerationModeChange={vi.fn()}
+        proposal={'const helper = () => 1;'}
+        applyTarget="cursor"
+        onApplyTargetChange={vi.fn()}
+        onGenerate={vi.fn()}
+        onBackToPrompt={vi.fn()}
+        onApply={vi.fn()}
+        onClose={vi.fn()}
+      />
+    );
+    expect(previewNoSelHtml).toContain('data-testid="editor-ai-proposal-preview"');
+    expect(previewNoSelHtml).toContain('const helper = () =&gt; 1;');
+    expect(previewNoSelHtml).toContain('data-testid="editor-ai-target-cursor"');
+    expect(previewNoSelHtml).toContain('data-testid="editor-ai-target-append"');
+    expect(previewNoSelHtml).toContain('data-testid="editor-ai-target-full-file"');
+    expect(previewNoSelHtml).toContain('data-testid="editor-ai-apply-btn"');
+
+    const withSelection = captureEditorSelectionSnapshot('line1\nline2', 6, 11);
+    const previewSelHtml = renderToStaticMarkup(
+      <EditorAiEditModal
+        isOpen={true}
+        aiConfig={mockConfig.ai}
+        instruction="uppercase"
+        onInstructionChange={vi.fn()}
+        isGenerating={false}
+        error={null}
+        selectionSnapshot={withSelection}
+        generationMode="selection"
+        onGenerationModeChange={vi.fn()}
+        proposal={'LINE2'}
+        applyTarget="selection"
+        onApplyTargetChange={vi.fn()}
+        onGenerate={vi.fn()}
+        onBackToPrompt={vi.fn()}
+        onApply={vi.fn()}
+        onClose={vi.fn()}
+      />
+    );
+    expect(previewSelHtml).toContain('data-testid="editor-ai-apply-target-selection"');
+    expect(previewSelHtml).toContain('Selected range only (5 chars)');
+    expect(previewSelHtml).not.toContain('data-testid="editor-ai-target-full-file"');
   });
 });

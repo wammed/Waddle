@@ -16,10 +16,10 @@ pub mod shell_integration;
 pub mod system;
 
 use ai_backend::service::{
-    check_ollama_status_for_config, edit_code_with_backend, explain_error_with_backend,
+    check_ollama_status_for_config, edit_code_with_mode_and_backend, explain_error_with_backend,
     generate_command_with_backend, resolve_configured_backend, resolve_effective_model,
-    stream_chat_with_backend, CommandSuggestion, ErrorExplanation, LegacyChatMessage, OllamaStatus,
-    TerminalContext,
+    stream_chat_with_backend, AiEditMode, CommandSuggestion, ErrorExplanation, LegacyChatMessage,
+    OllamaStatus, TerminalContext,
 };
 use command_policy::{CommandPolicy, CommandPolicyEvaluation, PolicyAction};
 use config::ConfigManager;
@@ -391,13 +391,17 @@ async fn ai_edit_code(
     code: String,
     file_name: Option<String>,
     mut context: TerminalContext,
+    edit_mode: Option<String>,
+    selected_code: Option<String>,
 ) -> Result<String, String> {
+    let parsed_mode = AiEditMode::parse(edit_mode.as_deref())
+        .map_err(|err| ai_backend::to_user_error(&err).message)?;
     let config = state.config_manager.load();
     if context.language.is_none() {
         context.language = Some(config.general.language.clone());
     }
     let (backend, model) = resolve_active_ai_backend(&state, &config.ai).await?;
-    edit_code_with_backend(
+    edit_code_with_mode_and_backend(
         backend.as_ref(),
         &state.ai_capability_registry,
         &model,
@@ -406,6 +410,8 @@ async fn ai_edit_code(
         file_name.as_deref(),
         &context,
         &config.ai,
+        parsed_mode,
+        selected_code.as_deref(),
     )
     .await
     .map_err(|err| ai_backend::to_user_error(&err).message)

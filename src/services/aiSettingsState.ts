@@ -24,6 +24,15 @@ export function getModelForBackend(ai: AppConfig['ai'], backend: AiBackendKind):
   return backend === 'openai_compatible' ? ai.openai_compat_model ?? '' : ai.ollama_model;
 }
 
+export function getAiProviderStatusLabel(ai: AppConfig['ai']): string {
+  if (ai.provider === 'openai_compatible') {
+    const model = getModelForBackend(ai, 'openai_compatible').trim();
+    return model ? `OpenAI-Compatible (${model})` : 'OpenAI-Compatible';
+  }
+  const ollamaModel = getModelForBackend(ai, 'ollama').trim() || 'llama3.2';
+  return `Ollama (${ollamaModel})`;
+}
+
 export function withBackendEndpoint(
   ai: AppConfig['ai'],
   backend: AiBackendKind,

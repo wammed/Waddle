@@ -12,6 +12,7 @@ struct MockServiceBackend {
     kind: BackendKind,
     endpoint: LocalAiEndpoint,
     caps: BackendCapabilities,
+    context_length: Option<u32>,
     conn_result: Mutex<AiResult<ConnectionStatus>>,
     models_result: Mutex<AiResult<Vec<ModelInfo>>>,
     chat_responses: Mutex<VecDeque<AiResult<String>>>,
@@ -29,6 +30,7 @@ impl MockServiceBackend {
             kind,
             endpoint: endpoint.clone(),
             caps,
+            context_length: Some(16384),
             conn_result: Mutex::new(Ok(ConnectionStatus {
                 backend: kind,
                 endpoint,
@@ -51,6 +53,11 @@ impl MockServiceBackend {
             stream_batches: Mutex::new(VecDeque::new()),
             captured_requests: Mutex::new(Vec::new()),
         }
+    }
+
+    fn with_context_length(mut self, context_length: Option<u32>) -> Self {
+        self.context_length = context_length;
+        self
     }
 
     fn push_chat_ok(&self, content: impl Into<String>) {
@@ -106,10 +113,11 @@ impl AiBackend for MockServiceBackend {
         model: &'a str,
     ) -> BoxFuture<'a, AiResult<ModelContextInfo>> {
         let m = model.to_string();
+        let ctx_len = self.context_length;
         Box::pin(async move {
             Ok(ModelContextInfo {
                 model: m,
-                context_length: Some(16384),
+                context_length: ctx_len,
                 max_output_tokens: Some(2048),
                 source: ContextInfoSource::BackendApi,
             })
@@ -573,6 +581,118 @@ async fn test_edit_code_and_commit_message_with_backend_success_and_errors() {
         bad_edit,
         AiBackendError::MalformedModelOutput { .. }
     ));
+
+    // 1b. Selection mode requires selected_code and sends mode-specific snippet prompt
+    let missing_sel = edit_code_with_mode_and_backend(
+        &backend,
+        &registry,
+        "qwen2.5-coder:7b",
+        "refactor selection",
+        "fn a() {}\nfn b() {}",
+        Some("lib.rs"),
+        &ctx,
+        &cfg,
+        AiEditMode::Selection,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(missing_sel, AiBackendError::InvalidRequest { .. }));
+
+    backend.push_chat_ok("```rust\nfn b_updated() {}\n```");
+    let sel_edit = edit_code_with_mode_and_backend(
+        &backend,
+        &registry,
+        "qwen2.5-coder:7b",
+        "rename b",
+        "fn a() {}\nfn b() {}",
+        Some("lib.rs"),
+        &ctx,
+        &cfg,
+        AiEditMode::Selection,
+        Some("fn b() {}"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(sel_edit, "fn b_updated() {}");
+    let sel_req = backend.captured_requests().last().unwrap().clone();
+    let sel_joined = sel_req
+        .messages
+        .iter()
+        .map(|m| m.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(sel_joined.contains("editor_selected_code"));
+    assert!(sel_joined.contains("ONLY the replacement code for the selected snippet"));
+
+    // 1c. Insert mode sends snippet-only guidance
+    backend.push_chat_ok("```rust\nfn helper() {}\n```");
+    let ins_edit = edit_code_with_mode_and_backend(
+        &backend,
+        &registry,
+        "qwen2.5-coder:7b",
+        "add helper",
+        "fn main() {}",
+        Some("main.rs"),
+        &ctx,
+        &cfg,
+        AiEditMode::Insert,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ins_edit, "fn helper() {}");
+    let ins_req = backend.captured_requests().last().unwrap().clone();
+    let ins_joined = ins_req
+        .messages
+        .iter()
+        .map(|m| m.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(ins_joined.contains("ONLY the new or inserted code snippet"));
+
+    // 1d. FullFile mode rejects explicit omission placeholders from model
+    backend.push_chat_ok("```rust\n// ... existing code ...\nfn added() {}\n```");
+    let omitted_full = edit_code_with_mode_and_backend(
+        &backend,
+        &registry,
+        "qwen2.5-coder:7b",
+        "add fn",
+        "fn main() {}",
+        Some("main.rs"),
+        &ctx,
+        &cfg,
+        AiEditMode::FullFile,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        omitted_full,
+        AiBackendError::MalformedModelOutput { .. }
+    ));
+
+    // 1e. Budget overflow drops source code -> explicit InvalidRequest (never sends silent prompt)
+    let tiny_ctx_backend =
+        MockServiceBackend::new(BackendKind::OpenAiCompatible, caps_all_supported())
+            .with_context_length(Some(512));
+    let huge_code = "let x = 1;\n".repeat(400);
+    let budget_err = edit_code_with_mode_and_backend(
+        &tiny_ctx_backend,
+        &registry,
+        "lmstudio-model",
+        "add error handling",
+        &huge_code,
+        Some("big.rs"),
+        &ctx,
+        &cfg,
+        AiEditMode::FullFile,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(budget_err, AiBackendError::InvalidRequest { .. }));
+    assert!(tiny_ctx_backend.captured_requests().is_empty());
 
     // 2. commit message masks diff secrets, sanitizes <think>, and formats commitlint
     let fake_gh_secret = format!("ghp_{}", "AbCdEf123456".repeat(3));

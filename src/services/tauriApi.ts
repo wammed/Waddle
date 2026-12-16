@@ -413,16 +413,23 @@ export const TauriApi = {
     instruction: string,
     code: string,
     fileName?: string,
-    context?: TerminalContext
+    context?: TerminalContext,
+    options?: {
+      editMode?: 'selection' | 'insert' | 'full_file';
+      selectedCode?: string;
+    }
   ): Promise<string> {
     if (!isTauri()) {
-      return `# AI Refactored Code\necho "Modified according to: ${instruction}"\n${code}`;
+      const target = options?.selectedCode || code;
+      return `# AI Refactored Code\necho "Modified according to: ${instruction}"\n${target}`;
     }
     return await invoke<string>('ai_edit_code', {
       instruction,
       code,
       fileName,
       context,
+      editMode: options?.editMode,
+      selectedCode: options?.selectedCode,
     });
   },
 
