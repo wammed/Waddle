@@ -20,7 +20,7 @@ import {
 } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { ChatMessage, TerminalContext } from '../types';
+import { AppConfig, ChatMessage, TerminalContext } from '../types';
 import { TauriApi } from '../services/tauriApi';
 import { useI18n } from '../i18n';
 import { DangerousCommandModal, isDangerousCommand } from './DangerousCommandModal';
@@ -39,6 +39,7 @@ export interface AiSidebarProps {
   onTabChange?: (tab: CopilotTab) => void;
   activeSessionId?: string;
   onOpenPipelineBuilder?: () => void;
+  aiConfig?: AppConfig['ai'];
 }
 
 export const AiSidebar: React.FC<AiSidebarProps> = ({
@@ -51,6 +52,7 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({
   onTabChange,
   activeSessionId,
   onOpenPipelineBuilder,
+  aiConfig,
 }) => {
   const { t } = useI18n();
   const [internalTab, setInternalTab] = useState<CopilotTab>('chat');
@@ -201,7 +203,8 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({
       },
       () => {
         setIsStreaming(false);
-      }
+      },
+      aiConfig
     );
 
     activeStreamCleanupRef.current = cleanup;

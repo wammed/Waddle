@@ -493,6 +493,7 @@ export function App() {
             onTabChange={setCopilotTab}
             activeSessionId={(activePane || activeTab?.panes[0])?.sessionId}
             onOpenPipelineBuilder={() => setIsPipelineBuilderOpen(true)}
+            aiConfig={config.ai}
           />
         </main>
 

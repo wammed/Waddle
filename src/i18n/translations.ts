@@ -763,7 +763,7 @@ export const translations: Record<Language, Translations> = {
       insertFix: 'Insert',
       runFix: 'Run Fix',
       analysisFailed: 'Failed to analyze error',
-      checkConnection: 'Please check your Ollama API settings or network connection.',
+      checkConnection: 'Please check your AI API settings or network connection.',
     },
     statusBar: {
       copyPathTooltip: 'Click to copy path',
@@ -1253,7 +1253,7 @@ export const translations: Record<Language, Translations> = {
       insertFix: 'Insert',
       runFix: 'Run Fix',
       analysisFailed: 'Failed to analyse error',
-      checkConnection: 'Please check your Ollama API settings or network connection.',
+      checkConnection: 'Please check your AI API settings or network connection.',
     },
     statusBar: {
       copyPathTooltip: 'Click to copy path',

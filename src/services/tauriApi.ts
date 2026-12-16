@@ -30,6 +30,7 @@ import {
   LegacySessionHistoryEntry,
   AiHistoryContext,
 } from '../types';
+import { formatAiChatConnectionError } from './aiSettingsState';
 
 export const isTauri = () => {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -452,7 +453,7 @@ export const TauriApi = {
     if (!isTauri()) {
       return {
         command: `find . -name "*${prompt}*" -type f`,
-        explanation: 'Search command suggested by local Ollama model.',
+        explanation: 'Search command suggested by local AI model.',
         is_dangerous: false,
         alternatives: [`locate ${prompt}`, `fd ${prompt}`],
       };
@@ -490,10 +491,11 @@ export const TauriApi = {
     messages: ChatMessage[],
     context: TerminalContext,
     onChunk: (chunk: string) => void,
-    onDone: () => void
+    onDone: () => void,
+    aiConfig?: AppConfig['ai']
   ): Promise<() => void> {
     if (!isTauri()) {
-      const mockText = `Waddle (Local Ollama) Assistant!\nCurrent directory: \`${context.cwd}\`\n\n\`\`\`bash\nls -la\n\`\`\``;
+      const mockText = `Waddle (Local AI) Assistant!\nCurrent directory: \`${context.cwd}\`\n\n\`\`\`bash\nls -la\n\`\`\``;
       let i = 0;
       const interval = setInterval(() => {
         if (i < mockText.length) {
@@ -525,7 +527,15 @@ export const TauriApi = {
       });
     } catch (err) {
       console.error('stream_ai_chat error:', err);
-      onChunk(`\n\n**Ollama Connection Error:** ${err}\n\n💡 Please start Ollama with \`ollama serve\`.`);
+      let resolvedAi = aiConfig;
+      if (!resolvedAi) {
+        try {
+          resolvedAi = (await this.getConfig()).ai;
+        } catch {
+          resolvedAi = undefined;
+        }
+      }
+      onChunk(formatAiChatConnectionError(err, resolvedAi));
       onDone();
       unlistenChunk();
       unlistenDone();

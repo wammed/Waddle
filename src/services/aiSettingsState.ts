@@ -6,6 +6,7 @@ import {
   AppConfig,
 } from '../types';
 import { isLegacyLocalhostEndpoint } from './aiEndpointValidation';
+import { maskSecrets } from './secretMasker';
 
 export const DEFAULT_OPENAI_COMPAT_ENDPOINT = 'http://127.0.0.1:1234/v1';
 
@@ -123,7 +124,7 @@ export function applyFetchedModelSelection(
   return ai;
 }
 
-function sanitizeUiErrorMessage(err: unknown): string {
+export function sanitizeUiErrorMessage(err: unknown): string {
   let raw =
     typeof err === 'string'
       ? err
@@ -134,7 +135,31 @@ function sanitizeUiErrorMessage(err: unknown): string {
     .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
     .replace(/\bsk-[A-Za-z0-9_-]{8,}\b/g, '[REDACTED]')
     .trim();
+  raw = maskSecrets(raw).maskedText.trim();
   return raw || 'Unable to connect to local AI endpoint.';
+}
+
+/**
+ * Formats an AI chat connection error message tracked against the active provider, model, and endpoint.
+ * Guarantees sanitized error output with no raw HTTP bodies or credentials.
+ */
+export function formatAiChatConnectionError(err: unknown, ai?: AppConfig['ai']): string {
+  const sanitizedErr = sanitizeUiErrorMessage(err);
+  if (!ai) {
+    return `\n\n**AI Connection Error:** ${sanitizedErr}\n\n💡 Please check your AI provider settings and ensure your local AI server is running.`;
+  }
+
+  const providerLabel = getAiProviderStatusLabel(ai);
+  if (ai.provider === 'openai_compatible') {
+    const endpoint = getEndpointForBackend(ai, 'openai_compatible').trim() || DEFAULT_OPENAI_COMPAT_ENDPOINT;
+    const model = getModelForBackend(ai, 'openai_compatible').trim();
+    const modelSuffix = model ? ` / model: \`${model}\`` : '';
+    return `\n\n**${providerLabel} Connection Error:** ${sanitizedErr}\n\nEndpoint: \`${endpoint}\`${modelSuffix}\n\n💡 Please ensure your OpenAI-compatible local server (e.g., LM Studio or llama.cpp) is running and check AI settings.`;
+  }
+
+  const endpoint = getEndpointForBackend(ai, 'ollama').trim() || 'http://127.0.0.1:11434';
+  const model = getModelForBackend(ai, 'ollama').trim() || 'llama3.2';
+  return `\n\n**${providerLabel} Connection Error:** ${sanitizedErr}\n\nEndpoint: \`${endpoint}\` / model: \`${model}\`\n\n💡 Please start Ollama with \`ollama serve\`.`;
 }
 
 /**
