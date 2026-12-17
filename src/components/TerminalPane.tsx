@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { AppConfig, TerminalPaneInfo, TerminalTab } from '../types';
+import { AppConfig, TerminalPaneInfo, TerminalTab, WatchdogAlert } from '../types';
 import { SingleTerminalView } from './SingleTerminalView';
 import { Minimize2 } from 'lucide-react';
 import { useI18n } from '../i18n';
@@ -13,7 +13,7 @@ interface TerminalPaneProps {
   onClosePane: (tabId: string, paneId: string) => void;
   onToggleZoomPane: (tabId: string) => void;
   onUpdatePane: (tabId: string, paneId: string, updates: Partial<TerminalPaneInfo>) => void;
-  onErrorDetected: (command: string, output: string, exitCode: number) => void;
+  onWatchdogAlert: (alert: WatchdogAlert) => void;
   onUpdateSplitRatios?: (tabId: string, ratios: Record<string, number>) => void;
 }
 
@@ -26,7 +26,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   onClosePane,
   onToggleZoomPane,
   onUpdatePane,
-  onErrorDetected,
+  onWatchdogAlert,
   onUpdateSplitRatios,
 }) => {
   const { t } = useI18n();
@@ -454,7 +454,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
               onClose={() => onClosePane(tab.id, pane.id)}
               onToggleZoom={() => onToggleZoomPane(tab.id)}
               onUpdatePane={(updates) => onUpdatePane(tab.id, pane.id, updates)}
-              onErrorDetected={onErrorDetected}
+              onWatchdogAlert={onWatchdogAlert}
             />
           );
         })}

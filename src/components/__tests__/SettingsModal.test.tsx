@@ -815,3 +815,39 @@ describe('SettingsModal - OpenAI-Compatible Provider Switch & Form Check Fixes',
     }
   });
 });
+
+describe('SettingsModal - Watchdog ON/OFF & Auto-Analyze Toggles (Step 5.5)', () => {
+  it('renders both Watchdog master toggle and auto-analyze toggle, disabling auto-analyze when Watchdog is OFF', () => {
+    const htmlEnabled = renderToStaticMarkup(
+      <SettingsModal
+        isOpen={true}
+        onClose={() => {}}
+        config={mockConfigEn}
+        onSaveConfig={() => {}}
+      />
+    );
+    expect(htmlEnabled).toContain('aria-label="Watchdog enabled"');
+    expect(htmlEnabled).toContain('aria-label="Watchdog auto analyze"');
+    expect(htmlEnabled).toContain('Error Watchdog (Fatal Pattern Detection)');
+    expect(htmlEnabled).toContain('Watchdog Auto-Analyze');
+
+    const configWatchdogOff: AppConfig = {
+      ...mockConfigJa,
+      terminal: {
+        ...mockConfigJa.terminal,
+        watchdog_enabled: false,
+      },
+    };
+    const htmlDisabledJa = renderToStaticMarkup(
+      <SettingsModal
+        isOpen={true}
+        onClose={() => {}}
+        config={configWatchdogOff}
+        onSaveConfig={() => {}}
+      />
+    );
+    expect(htmlDisabledJa).toContain('Watchdog エラー監視 (Fatal Pattern Watchdog)');
+    expect(htmlDisabledJa).toContain('Watchdog 自動 AI 診断');
+    expect(htmlDisabledJa).toMatch(/aria-label="Watchdog auto analyze"[^>]*disabled/);
+  });
+});

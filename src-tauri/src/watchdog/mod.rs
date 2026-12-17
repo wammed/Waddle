@@ -14,6 +14,7 @@ pub mod corpus;
 pub mod correlation;
 pub mod diagnosis;
 pub mod events;
+pub mod runtime;
 
 pub use classifier::{
     classify_command_event, classify_command_event_default, is_fatal_signal,
@@ -46,3 +47,4 @@ pub use events::{
     WatchdogExclusionConfigSlot, WatchdogExclusionMode, WatchdogIngressStatus,
     WatchdogServerHealthEvidence, WatchdogTerminationKind,
 };
+pub use runtime::{WatchdogDiagnosisResult, WatchdogIngestResponse, WatchdogService};

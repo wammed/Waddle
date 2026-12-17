@@ -86,6 +86,8 @@ pub struct TerminalConfig {
     #[serde(default = "default_true")]
     pub mask_secrets: bool,
     #[serde(default = "default_true")]
+    pub watchdog_enabled: bool,
+    #[serde(default = "default_true")]
     pub watchdog_auto_analyze: bool,
     #[serde(default)]
     pub shell_integration: crate::shell_integration::ShellIntegrationMode,
@@ -114,6 +116,7 @@ impl Default for TerminalConfig {
             background_opacity: 0.85,
             background_blur: 0,
             mask_secrets: true,
+            watchdog_enabled: true,
             watchdog_auto_analyze: true,
             shell_integration: crate::shell_integration::ShellIntegrationMode::Auto,
         }
@@ -904,6 +907,32 @@ mod tests {
         );
         assert_eq!(loaded_partial.ai.openai_compat_model, "");
         assert!(loaded_partial.ai.validate_all().is_ok());
+        assert!(loaded_partial.terminal.watchdog_enabled);
+        assert!(loaded_partial.terminal.watchdog_auto_analyze);
+
+        // Legacy config with explicit watchdog_auto_analyze=false preserves it and defaults watchdog_enabled=true
+        let legacy_auto_off = r#"{
+            "ai": {
+                "provider": "ollama",
+                "ollama_endpoint": "http://127.0.0.1:11434",
+                "ollama_model": "llama3.2",
+                "temperature": 0.2
+            },
+            "terminal": {
+                "font_family": "monospace",
+                "font_size": 14,
+                "theme": "waddle_dark",
+                "cursor_style": "block",
+                "cursor_blink": true,
+                "opacity": 0.95,
+                "scrollback": 10000,
+                "watchdog_auto_analyze": false
+            }
+        }"#;
+        fs::write(&manager.config_path, legacy_auto_off).unwrap();
+        let loaded_legacy_off = manager.load();
+        assert!(loaded_legacy_off.terminal.watchdog_enabled);
+        assert!(!loaded_legacy_off.terminal.watchdog_auto_analyze);
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

@@ -29,6 +29,11 @@ import {
   PruneReport,
   LegacySessionHistoryEntry,
   AiHistoryContext,
+  TerminalEvent,
+  WatchdogDiagnosisResult,
+  WatchdogDiagnosisTrigger,
+  WatchdogIngestResponse,
+  WatchdogSuppressionMetrics,
 } from '../types';
 import { formatAiChatConnectionError } from './aiSettingsState';
 import { aiConnectionStore } from './aiConnectionStatus';
@@ -862,6 +867,96 @@ export const TauriApi = {
       sessionId,
       paneId: paneId ?? null,
     });
+  },
+
+  // Phase 5 (Step 5.5): Rust Watchdog pipeline & diagnosis IPC
+  async watchdogIngestExecutionRecord(
+    record: ExecutionRecord,
+    cwd?: string,
+    shell?: string
+  ): Promise<WatchdogIngestResponse> {
+    if (!isTauri()) {
+      return {
+        status: 'disabled',
+        should_notify: false,
+        outcome: null,
+        diagnosis_request: null,
+      };
+    }
+    return await invoke<WatchdogIngestResponse>('watchdog_ingest_execution_record', {
+      record,
+      cwd: cwd ?? null,
+      shell: shell ?? null,
+    });
+  },
+
+  async watchdogIngestTerminalEvent(
+    event: TerminalEvent,
+    cwd?: string,
+    shell?: string
+  ): Promise<WatchdogIngestResponse> {
+    if (!isTauri()) {
+      return {
+        status: 'disabled',
+        should_notify: false,
+        outcome: null,
+        diagnosis_request: null,
+      };
+    }
+    return await invoke<WatchdogIngestResponse>('watchdog_ingest_terminal_event', {
+      event,
+      cwd: cwd ?? null,
+      shell: shell ?? null,
+    });
+  },
+
+  async watchdogRunDiagnosis(params: {
+    clusterId?: string | null;
+    record?: ExecutionRecord | null;
+    trigger: WatchdogDiagnosisTrigger;
+    cwd?: string;
+    shell?: string;
+    userNote?: string;
+  }): Promise<WatchdogDiagnosisResult> {
+    if (!isTauri()) {
+      return {
+        status: 'failed',
+        failure: {
+          request_id: '',
+          cluster_id: params.clusterId ?? '',
+          kind: 'connection_failed',
+          message:
+            'AI diagnosis unavailable outside Tauri runtime (server status unasserted without connection check)',
+          claims_server_stopped: false,
+          server_stopped_claim_permitted: false,
+        },
+      };
+    }
+    return await invoke<WatchdogDiagnosisResult>('watchdog_run_diagnosis', {
+      clusterId: params.clusterId ?? null,
+      record: params.record ?? null,
+      trigger: params.trigger,
+      cwd: params.cwd ?? null,
+      shell: params.shell ?? null,
+      userNote: params.userNote ?? null,
+    });
+  },
+
+  async watchdogGetMetrics(): Promise<WatchdogSuppressionMetrics> {
+    if (!isTauri()) {
+      return {
+        total_events: 0,
+        record_only_events: 0,
+        explicit_diagnosis_events: 0,
+        fatal_events: 0,
+        unique_dedup_groups: 0,
+        suppressed_events_total: 0,
+        emitted_fatal_notifications: 0,
+        suppressed_fatal_notifications: 0,
+        duplicate_fatal_notifications_leaked: 0,
+      };
+    }
+    return await invoke<WatchdogSuppressionMetrics>('watchdog_get_metrics');
   },
 };
 

@@ -24,7 +24,7 @@ use ai_backend::service::{
 };
 use command_policy::{CommandPolicy, CommandPolicyEvaluation, PolicyAction};
 use config::ConfigManager;
-use execution_types::ExecutionRecord;
+use execution_types::{ExecutionRecord, TerminalEvent};
 use history_store::{
     AgentAuditEntry, AiHistoryContext, HistoryQuery, HistoryQueryResult, HistoryStats,
     HistoryStore, LegacySessionHistoryEntry, PruneReport,
@@ -33,6 +33,11 @@ use project_rules::{load_project_rules_info, ProjectRulesInfo};
 use pty::{PtyCreateOptions, PtyManager, PtySessionInfo};
 use shell_integration::{ShellIntegrationManager, ShellIntegrationStatus};
 use tauri::{AppHandle, Emitter, State};
+use watchdog::{
+    WatchdogDiagnosisFailure, WatchdogDiagnosisRequestOptions, WatchdogDiagnosisResult,
+    WatchdogDiagnosisTrigger, WatchdogIngestResponse, WatchdogServerHealthEvidence,
+    WatchdogService, WatchdogSuppressionMetrics,
+};
 
 pub use clipboard_ops::*;
 pub use editor_ops::*;
@@ -51,6 +56,7 @@ pub struct AppState {
     pub ai_capability_registry: ai_backend::CapabilityRegistry,
     pub shell_integration_manager: ShellIntegrationManager,
     pub history_store: HistoryStore,
+    pub watchdog_service: WatchdogService,
 }
 
 // --- PTY Commands ---
@@ -217,17 +223,23 @@ async fn update_session_cwd(
 
 // --- AI Commands (Unified on ai_backend Pipeline; Step 4.0) ---
 
+async fn resolve_active_ai_backend_raw(
+    state: &AppState,
+    ai_cfg: &config::AiConfig,
+) -> ai_backend::AiResult<(Box<dyn ai_backend::AiBackend>, String)> {
+    let (backend, configured_model) =
+        resolve_configured_backend(ai_cfg, &state.ai_credential_store)?;
+    let model = resolve_effective_model(backend.as_ref(), &configured_model).await?;
+    Ok((backend, model))
+}
+
 async fn resolve_active_ai_backend(
     state: &AppState,
     ai_cfg: &config::AiConfig,
 ) -> Result<(Box<dyn ai_backend::AiBackend>, String), String> {
-    let (backend, configured_model) =
-        resolve_configured_backend(ai_cfg, &state.ai_credential_store)
-            .map_err(|err| ai_backend::to_user_error(&err).message)?;
-    let model = resolve_effective_model(backend.as_ref(), &configured_model)
+    resolve_active_ai_backend_raw(state, ai_cfg)
         .await
-        .map_err(|err| ai_backend::to_user_error(&err).message)?;
-    Ok((backend, model))
+        .map_err(|err| ai_backend::to_user_error(&err).message)
 }
 
 #[tauri::command]
@@ -236,10 +248,20 @@ async fn check_ollama_status(
     endpoint: Option<String>,
 ) -> Result<OllamaStatus, String> {
     let config = state.config_manager.load();
-    Ok(
+    let status =
         check_ollama_status_for_config(endpoint.as_deref(), &config.ai, &state.ai_credential_store)
-            .await,
-    )
+            .await;
+    state.watchdog_service.record_server_health(
+        WatchdogServerHealthEvidence::VerifiedByConnectionCheck {
+            backend: ai_backend::BackendKind::Ollama,
+            state: if status.available {
+                ai_backend::ConnectionState::Connected
+            } else {
+                ai_backend::ConnectionState::Disconnected
+            },
+        },
+    );
+    Ok(status)
 }
 
 // --- AI Backend Commands (Phase 3 Step 3.6) ---
@@ -250,12 +272,19 @@ async fn ai_backend_check_connection(
     backend: ai_backend::BackendKind,
     endpoint: String,
 ) -> Result<ai_backend::AiBackendStatusPayload, String> {
-    Ok(ai_backend::check_backend_connection_for_settings(
+    let payload = ai_backend::check_backend_connection_for_settings(
         backend,
         &endpoint,
         &state.ai_credential_store,
     )
-    .await)
+    .await;
+    state.watchdog_service.record_server_health(
+        WatchdogServerHealthEvidence::VerifiedByConnectionCheck {
+            backend: payload.backend,
+            state: payload.state,
+        },
+    );
+    Ok(payload)
 }
 
 #[tauri::command]
@@ -520,6 +549,138 @@ fn history_query_ai_context(
         .query_ai_context(&session_id, pane_id.as_deref())
 }
 
+// --- Watchdog Commands (Phase 5 Step 5.5) ---
+
+fn current_epoch_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+#[tauri::command]
+fn watchdog_ingest_execution_record(
+    state: State<'_, AppState>,
+    record: ExecutionRecord,
+    cwd: Option<String>,
+    shell: Option<String>,
+) -> Result<WatchdogIngestResponse, String> {
+    let cfg = state.config_manager.load();
+    let enabled = cfg.terminal.watchdog_enabled;
+    if !enabled {
+        return Ok(WatchdogIngestResponse::disabled());
+    }
+    let occurred_at_ms = record.finished_at.unwrap_or_else(current_epoch_ms);
+    let history_context = state
+        .history_store
+        .query_ai_context(&record.session_id, Some(&record.pane_id))
+        .ok();
+    let options = WatchdogDiagnosisRequestOptions {
+        server_health: WatchdogServerHealthEvidence::Unverified,
+        history_context,
+        cwd: cwd.or_else(|| Some(record.cwd.clone())),
+        shell,
+        user_note: None,
+    };
+    Ok(state
+        .watchdog_service
+        .ingest_execution_record(true, &record, occurred_at_ms, options))
+}
+
+#[tauri::command]
+fn watchdog_ingest_terminal_event(
+    state: State<'_, AppState>,
+    event: TerminalEvent,
+    cwd: Option<String>,
+    shell: Option<String>,
+) -> Result<WatchdogIngestResponse, String> {
+    let cfg = state.config_manager.load();
+    if !cfg.terminal.watchdog_enabled {
+        return Ok(WatchdogIngestResponse::disabled());
+    }
+    let history_context = state
+        .history_store
+        .query_ai_context(&event.session_id, Some(&event.pane_id))
+        .ok();
+    let options = WatchdogDiagnosisRequestOptions {
+        server_health: WatchdogServerHealthEvidence::Unverified,
+        history_context,
+        cwd: cwd.or_else(|| event.cwd.clone()),
+        shell,
+        user_note: None,
+    };
+    Ok(state
+        .watchdog_service
+        .ingest_terminal_event(true, &event, options))
+}
+
+#[tauri::command]
+async fn watchdog_run_diagnosis(
+    state: State<'_, AppState>,
+    cluster_id: Option<String>,
+    record: Option<ExecutionRecord>,
+    trigger: WatchdogDiagnosisTrigger,
+    cwd: Option<String>,
+    shell: Option<String>,
+    user_note: Option<String>,
+) -> Result<WatchdogDiagnosisResult, String> {
+    let cfg = state.config_manager.load();
+    let enabled = cfg.terminal.watchdog_enabled;
+    let occurred_at_ms = record
+        .as_ref()
+        .and_then(|r| r.finished_at)
+        .unwrap_or_else(current_epoch_ms);
+    let history_context = record.as_ref().and_then(|r| {
+        state
+            .history_store
+            .query_ai_context(&r.session_id, Some(&r.pane_id))
+            .ok()
+    });
+    let options = WatchdogDiagnosisRequestOptions {
+        server_health: WatchdogServerHealthEvidence::Unverified,
+        history_context,
+        cwd: cwd.or_else(|| record.as_ref().map(|r| r.cwd.clone())),
+        shell,
+        user_note,
+    };
+
+    let req = match state.watchdog_service.prepare_diagnosis_request(
+        enabled,
+        cluster_id.as_deref(),
+        record.as_ref(),
+        occurred_at_ms,
+        trigger,
+        options,
+    ) {
+        Ok(req) => req,
+        Err(failure) => return Ok(WatchdogDiagnosisResult::Failed { failure }),
+    };
+
+    let (backend, model) = match resolve_active_ai_backend_raw(&state, &cfg.ai).await {
+        Ok(pair) => pair,
+        Err(ai_err) => {
+            return Ok(WatchdogDiagnosisResult::Failed {
+                failure: WatchdogDiagnosisFailure::from_ai_error(&req, ai_err),
+            });
+        }
+    };
+
+    Ok(state
+        .watchdog_service
+        .execute_diagnosis(
+            backend.as_ref(),
+            &state.ai_capability_registry,
+            &model,
+            &req,
+        )
+        .await)
+}
+
+#[tauri::command]
+fn watchdog_get_metrics(state: State<'_, AppState>) -> WatchdogSuppressionMetrics {
+    state.watchdog_service.metrics()
+}
+
 // --- Kitty Graphics Commands ---
 
 #[tauri::command]
@@ -549,6 +710,7 @@ pub fn run() {
     let ai_capability_registry = ai_backend::CapabilityRegistry::new();
     let shell_integration_manager = ShellIntegrationManager::new();
     let history_store = HistoryStore::open_default();
+    let watchdog_service = WatchdogService::new();
     let startup_cfg = config_manager.load();
     history_store.set_retention_policy((&startup_cfg.history).into());
     let _ = history_store.prune_expired_and_oversized();
@@ -563,6 +725,7 @@ pub fn run() {
         ai_capability_registry,
         shell_integration_manager,
         history_store,
+        watchdog_service,
     };
 
     tauri::Builder::default()
@@ -638,6 +801,10 @@ pub fn run() {
             history_prune_now,
             history_migrate_legacy,
             history_query_ai_context,
+            watchdog_ingest_execution_record,
+            watchdog_ingest_terminal_event,
+            watchdog_run_diagnosis,
+            watchdog_get_metrics,
             editor_open_file,
             editor_save_file,
             editor_save_autosave,

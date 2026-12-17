@@ -1861,7 +1861,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </label>
             </div>
 
-            {/* Autonomous Watchdog Toggle */}
+            {/* Watchdog Master Toggle (Phase 5 Step 5.5) */}
             <div style={{
               display: 'flex',
               alignItems: 'flex-start',
@@ -1874,17 +1874,77 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             }}>
               <div style={{ paddingRight: '16px' }}>
                 <div style={{ fontSize: '13px', fontWeight: 600, color: '#f8fafc', marginBottom: '4px' }}>
-                  {selectedLang === 'ja' ? '自律型エラー監視・修正提案 (Autonomous Watchdog)' : 'Autonomous Error Watchdog'}
+                  {selectedLang === 'ja' ? 'Watchdog エラー監視 (Fatal Pattern Watchdog)' : 'Error Watchdog (Fatal Pattern Detection)'}
                 </div>
                 <div style={{ fontSize: '12px', color: '#94a3b8', lineHeight: 1.5 }}>
                   {selectedLang === 'ja'
-                    ? 'コマンド失敗時にバックグラウンドで即座にAIエラー解析を実行し、1-Clickクイック修正ボタンを提示します'
-                    : 'Auto-analyze non-zero exit codes in background and provide 1-click quick fix actions'}
+                    ? '致命的な異常終了パターンを初回のみ検知・通知します（終了コード0・grep/diff・Ctrl+C・SIGPIPE は誤検知しません。OFF時は検知と通知を停止します）'
+                    : 'Detects and notifies on first-occurrence fatal patterns only (ignores exit 0, grep/diff, Ctrl+C, and SIGPIPE; disabling stops detection and banners)'}
                 </div>
               </div>
               <label className="toggle-switch" style={{ position: 'relative', display: 'inline-block', width: '44px', height: '24px', flexShrink: 0 }}>
                 <input
                   type="checkbox"
+                  aria-label="Watchdog enabled"
+                  checked={formData.terminal.watchdog_enabled ?? true}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setFormData((prev) => ({
+                      ...prev,
+                      terminal: { ...prev.terminal, watchdog_enabled: checked },
+                    }));
+                  }}
+                  style={{ opacity: 0, width: 0, height: 0 }}
+                />
+                <span style={{
+                  position: 'absolute',
+                  cursor: 'pointer',
+                  top: 0, left: 0, right: 0, bottom: 0,
+                  backgroundColor: (formData.terminal.watchdog_enabled ?? true) ? 'var(--accent)' : 'rgba(255, 255, 255, 0.2)',
+                  borderRadius: '24px',
+                  transition: '0.2s',
+                }}>
+                  <span style={{
+                    position: 'absolute',
+                    height: '18px',
+                    width: '18px',
+                    left: (formData.terminal.watchdog_enabled ?? true) ? '23px' : '3px',
+                    bottom: '3px',
+                    backgroundColor: '#fff',
+                    borderRadius: '50%',
+                    transition: '0.2s',
+                  }} />
+                </span>
+              </label>
+            </div>
+
+            {/* Watchdog Auto-Analyze Sub-Toggle */}
+            <div style={{
+              display: 'flex',
+              alignItems: 'flex-start',
+              justifyContent: 'space-between',
+              padding: '12px 14px',
+              background: 'rgba(255, 255, 255, 0.02)',
+              border: '1px solid rgba(255, 255, 255, 0.06)',
+              borderRadius: '8px',
+              marginTop: '10px',
+              opacity: (formData.terminal.watchdog_enabled ?? true) ? 1 : 0.5,
+            }}>
+              <div style={{ paddingRight: '16px' }}>
+                <div style={{ fontSize: '13px', fontWeight: 600, color: '#f8fafc', marginBottom: '4px' }}>
+                  {selectedLang === 'ja' ? 'Watchdog 自動 AI 診断 (Auto-Analyze Fatal Errors)' : 'Watchdog Auto-Analyze'}
+                </div>
+                <div style={{ fontSize: '12px', color: '#94a3b8', lineHeight: 1.5 }}>
+                  {selectedLang === 'ja'
+                    ? '致命パターンの初回通知時に自動で AI 診断を実行します（OFF の場合は通知バナーの明示ボタン押下時のみ診断します）'
+                    : 'Automatically run AI diagnosis on first fatal alert (when off, AI runs only on explicit user click)'}
+                </div>
+              </div>
+              <label className="toggle-switch" style={{ position: 'relative', display: 'inline-block', width: '44px', height: '24px', flexShrink: 0 }}>
+                <input
+                  type="checkbox"
+                  aria-label="Watchdog auto analyze"
+                  disabled={!(formData.terminal.watchdog_enabled ?? true)}
                   checked={formData.terminal.watchdog_auto_analyze ?? true}
                   onChange={(e) => {
                     const checked = e.target.checked;
@@ -1897,9 +1957,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 />
                 <span style={{
                   position: 'absolute',
-                  cursor: 'pointer',
+                  cursor: (formData.terminal.watchdog_enabled ?? true) ? 'pointer' : 'not-allowed',
                   top: 0, left: 0, right: 0, bottom: 0,
-                  backgroundColor: (formData.terminal.watchdog_auto_analyze ?? true) ? 'var(--accent)' : 'rgba(255, 255, 255, 0.2)',
+                  backgroundColor: (formData.terminal.watchdog_enabled ?? true) && (formData.terminal.watchdog_auto_analyze ?? true) ? 'var(--accent)' : 'rgba(255, 255, 255, 0.2)',
                   borderRadius: '24px',
                   transition: '0.2s',
                 }}>

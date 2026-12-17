@@ -20,13 +20,24 @@ import {
   Trash2,
 } from 'lucide-react';
 import { THEMES } from '../theme';
-import { AppConfig, ExecutionRecord, ShellIntegrationStatus, TerminalPaneInfo } from '../types';
+import {
+  AppConfig,
+  ExecutionRecord,
+  ShellIntegrationStatus,
+  TerminalPaneInfo,
+  WatchdogAlert,
+} from '../types';
 import { TauriApi } from '../services/tauriApi';
 import { useI18n } from '../i18n';
 import { KittyGraphicsManager } from '../services/kittyGraphics';
 import { maskSecrets } from '../services/secretMasker';
 import { attachOscHandlers, OscExecutionTracker } from '../services/oscParser';
 import { ExecutionTracker } from '../services/executionTracker';
+import {
+  isWatchdogEnabled,
+  processCompletedRecordForWatchdog,
+  processTerminalEventForWatchdog,
+} from '../services/watchdogService';
 import { TerminalOverlayScrollbar } from './TerminalOverlayScrollbar';
 import { writeClipboardText, readClipboardText } from '../services/clipboardService';
 
@@ -45,7 +56,7 @@ interface SingleTerminalViewProps {
   onClose: () => void;
   onToggleZoom: () => void;
   onUpdatePane: (updates: Partial<TerminalPaneInfo>) => void;
-  onErrorDetected: (command: string, output: string, exitCode: number) => void;
+  onWatchdogAlert: (alert: WatchdogAlert) => void;
 }
 
 export const SingleTerminalView: React.FC<SingleTerminalViewProps> = ({
@@ -63,7 +74,7 @@ export const SingleTerminalView: React.FC<SingleTerminalViewProps> = ({
   onClose,
   onToggleZoom,
   onUpdatePane,
-  onErrorDetected,
+  onWatchdogAlert,
 }) => {
   const { t } = useI18n();
   const containerRef = useRef<HTMLDivElement>(null);
@@ -72,9 +83,6 @@ export const SingleTerminalView: React.FC<SingleTerminalViewProps> = ({
   const searchAddonRef = useRef<SearchAddon | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const outputBufferRef = useRef<string>('');
-  const lastCommandRef = useRef<string>('');
-  const lastReportedCommandRef = useRef<string>('');
-  const commandOutputStartIndexRef = useRef<number>(0);
 
   const [isSearchOpen, setIsSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
@@ -128,8 +136,10 @@ export const SingleTerminalView: React.FC<SingleTerminalViewProps> = ({
   // Refs for callbacks to prevent re-triggering terminal recreation
   const onUpdatePaneRef = useRef(onUpdatePane);
   onUpdatePaneRef.current = onUpdatePane;
-  const onErrorDetectedRef = useRef(onErrorDetected);
-  onErrorDetectedRef.current = onErrorDetected;
+  const onWatchdogAlertRef = useRef(onWatchdogAlert);
+  onWatchdogAlertRef.current = onWatchdogAlert;
+  const watchdogEnabledRef = useRef<boolean>(isWatchdogEnabled(config.terminal));
+  watchdogEnabledRef.current = isWatchdogEnabled(config.terminal);
   const isTabActiveRef = useRef(isTabActive);
   isTabActiveRef.current = isTabActive;
   const isActivePaneRef = useRef(isActivePane);
@@ -442,7 +452,6 @@ export const SingleTerminalView: React.FC<SingleTerminalViewProps> = ({
         },
         onExecutionStart: (record) => {
           if (record.masked_command) {
-            lastCommandRef.current = record.masked_command;
             onUpdatePaneRef.current({ lastCommand: record.masked_command });
           }
           persistExecutionRecord(record);
@@ -455,6 +464,26 @@ export const SingleTerminalView: React.FC<SingleTerminalViewProps> = ({
             onUpdatePaneRef.current({ lastExitCode: record.exit_code ?? undefined });
           }
           persistExecutionRecord(record);
+          void processCompletedRecordForWatchdog(
+            record,
+            watchdogEnabledRef.current,
+            (rec) => TauriApi.watchdogIngestExecutionRecord(rec, paneCwdRef.current),
+            (alert) => onWatchdogAlertRef.current(alert)
+          ).catch(() => {
+            // Non-fatal: Watchdog IPC failure must never break terminal execution
+          });
+        },
+        onTerminalEvent: (event) => {
+          if (event.kind === 'process_exit') {
+            void processTerminalEventForWatchdog(
+              event,
+              watchdogEnabledRef.current,
+              (ev) => TauriApi.watchdogIngestTerminalEvent(ev, paneCwdRef.current),
+              (alert) => onWatchdogAlertRef.current(alert)
+            ).catch(() => {
+              // Non-fatal
+            });
+          }
         },
       },
     });
@@ -684,8 +713,6 @@ export const SingleTerminalView: React.FC<SingleTerminalViewProps> = ({
       if (data === '\r' || data === '\n') {
         if (inputLine.trim().length > 0) {
           const executedCmd = inputLine.trim();
-          lastCommandRef.current = executedCmd;
-          commandOutputStartIndexRef.current = outputBufferRef.current.length;
           executionTracker.noteManualCommandInput(executedCmd);
           onUpdatePaneRef.current({ lastCommand: executedCmd });
         }
@@ -773,7 +800,6 @@ export const SingleTerminalView: React.FC<SingleTerminalViewProps> = ({
         if (outputBufferRef.current.length > 10000) {
           outputBufferRef.current = outputBufferRef.current.slice(-10000);
         }
-        detectErrorPatterns(textToWrite);
 
         // Event-driven: refresh Git & CWD and sync pane's lastOutput when output settles,
         // preventing React event loop starvation and high-throughput freezes
@@ -925,51 +951,6 @@ export const SingleTerminalView: React.FC<SingleTerminalViewProps> = ({
     }
     prevIsResizingRef.current = isResizing;
   }, [isResizing, fitTerminal]);
-
-  const detectErrorPatterns = (chunk: string) => {
-    const cmd = lastCommandRef.current;
-    if (!cmd) return;
-
-    // Ignore benign commands where error words are common and harmless
-    const benignCommands = ['grep', 'find', 'cat', 'echo', 'diff', 'git log', 'less', 'more', 'rg', 'ag'];
-    const cmdBase = cmd.split(' ')[0];
-    if (benignCommands.includes(cmdBase)) {
-      return;
-    }
-
-    // Do not trigger multiple times for the same command
-    if (lastReportedCommandRef.current === cmd) {
-      return;
-    }
-
-    // Specific error signatures that indicate real execution failure
-    const errorSignatures = [
-      'command not found',
-      ': No such file or directory',
-      'No such file or directory',
-      ': Permission denied',
-      'Permission denied',
-      'Segmentation fault (core dumped)',
-      'fatal:',
-      'error:',
-      'failed to push some refs',
-      'Traceback (most recent call last):',
-      'SyntaxError:',
-      'ReferenceError:',
-      'TypeError:',
-      'ModuleNotFoundError:',
-      'ImportError:',
-      'panic: runtime error:',
-    ];
-
-    const chunkToScan = chunk.length > 4000 ? chunk.slice(-4000) : chunk;
-    const hasError = errorSignatures.some((sig) => chunkToScan.includes(sig));
-    if (hasError) {
-      lastReportedCommandRef.current = cmd;
-      const cmdOutput = outputBufferRef.current.slice(commandOutputStartIndexRef.current).trim();
-      onErrorDetectedRef.current(cmd, cmdOutput || chunkToScan, 1);
-    }
-  };
 
   const isSingle = totalPanes === 1 || isZoomed;
 

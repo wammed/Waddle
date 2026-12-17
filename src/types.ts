@@ -78,6 +78,7 @@ export interface TerminalConfig {
   background_opacity?: number;
   background_blur?: number;
   mask_secrets?: boolean;
+  watchdog_enabled?: boolean;
   watchdog_auto_analyze?: boolean;
   shell_integration?: ShellIntegrationMode;
 }
@@ -517,5 +518,167 @@ export interface AiHistoryContext {
   pane_id?: string | null;
   recent_commands: AiHistoryMetadataItem[];
   recent_outputs: AiHistoryOutputItem[];
+}
+
+// Phase 5 (Step 5.5): Watchdog types matching Rust watchdog module serde contracts
+export type WatchdogIngressStatus = 'accepted' | 'disabled';
+
+export type WatchdogClassificationTier =
+  | 'record_only'
+  | 'explicit_diagnosis'
+  | 'fatal_pattern';
+
+export type WatchdogNotificationDecision =
+  | 'none'
+  | 'initial_alert'
+  | 'suppressed_duplicate';
+
+export type WatchdogDiagnosisTrigger = 'fatal_pattern' | 'explicit_user_request';
+
+export type WatchdogDiagnosisFailureKind =
+  | 'invalid_request'
+  | 'connection_failed'
+  | 'timeout'
+  | 'model_not_found'
+  | 'authentication_failed'
+  | 'unsupported_feature'
+  | 'malformed_model_output'
+  | 'cancelled'
+  | 'backend_error';
+
+export interface WatchdogFatalPattern {
+  kind:
+    | 'fatal_signal'
+    | 'process_crash_signature'
+    | 'out_of_memory'
+    | 'disk_full'
+    | 'runtime_fatal_panic'
+    | 'ai_server_stopped';
+  signal?: number;
+}
+
+export interface WatchdogClassification {
+  tier: WatchdogClassificationTier;
+  reason: { kind: string; [key: string]: unknown };
+  fatal_pattern?: WatchdogFatalPattern | null;
+  matched_signature?: string | null;
+  excluded_command?: string | null;
+  server_stopped_claim_permitted: boolean;
+}
+
+export interface WatchdogCorrelationCluster {
+  cluster_id: string;
+  session_id: string;
+  primary_pane_id: string;
+  run_id?: string | null;
+  highest_tier: WatchdogClassificationTier;
+  primary_group_id: string;
+  group_ids: string[];
+  event_ids: string[];
+  total_event_count: number;
+  suppressed_event_count: number;
+  first_seen_at_ms: number;
+  last_seen_at_ms: number;
+  distinct_commands: string[];
+  fatal_patterns: WatchdogFatalPattern[];
+  representative_outputs_masked: string[];
+  diagnosis_eligible: boolean;
+}
+
+export interface WatchdogPipelineOutcome {
+  event_id: string;
+  session_id: string;
+  classification: WatchdogClassification;
+  is_duplicate_suppressed: boolean;
+  notification_decision: WatchdogNotificationDecision;
+  correlation_cluster?: WatchdogCorrelationCluster | null;
+}
+
+export interface WatchdogDiagnosisRequest {
+  request_id: string;
+  session_id: string;
+  primary_pane_id: string;
+  run_id?: string | null;
+  cluster_id: string;
+  trigger: WatchdogDiagnosisTrigger;
+  highest_tier: WatchdogClassificationTier;
+  total_event_count: number;
+  suppressed_event_count: number;
+  first_seen_at_ms: number;
+  last_seen_at_ms: number;
+  distinct_commands_masked: string[];
+  fatal_patterns: WatchdogFatalPattern[];
+  cwd?: string | null;
+  shell?: string | null;
+  user_note_masked?: string | null;
+  server_stopped_claim_permitted: boolean;
+  execution_authorized: boolean;
+}
+
+export interface WatchdogIngestResponse {
+  status: WatchdogIngressStatus;
+  should_notify: boolean;
+  outcome?: WatchdogPipelineOutcome | null;
+  diagnosis_request?: WatchdogDiagnosisRequest | null;
+}
+
+export interface WatchdogSuggestedAction {
+  title: string;
+  command_suggestion?: string | null;
+  rationale: string;
+  requires_user_execution: boolean;
+}
+
+export interface WatchdogDiagnosisReport {
+  request_id: string;
+  cluster_id: string;
+  session_id: string;
+  trigger: WatchdogDiagnosisTrigger;
+  model_used: string;
+  backend_kind: AiBackendKind;
+  any_truncated: boolean;
+  probable_cause: string;
+  evidence_facts: string[];
+  suggested_actions: WatchdogSuggestedAction[];
+  uncertainties: string[];
+  confidence_sufficient: boolean;
+  claims_server_stopped: boolean;
+  server_stopped_claim_permitted: boolean;
+  grants_execution_authority: boolean;
+}
+
+export interface WatchdogDiagnosisFailure {
+  request_id: string;
+  cluster_id: string;
+  kind: WatchdogDiagnosisFailureKind;
+  message: string;
+  claims_server_stopped: boolean;
+  server_stopped_claim_permitted: boolean;
+}
+
+export type WatchdogDiagnosisResult =
+  | { status: 'succeeded'; report: WatchdogDiagnosisReport }
+  | { status: 'failed'; failure: WatchdogDiagnosisFailure };
+
+export interface WatchdogSuppressionMetrics {
+  total_events: number;
+  record_only_events: number;
+  explicit_diagnosis_events: number;
+  fatal_events: number;
+  unique_dedup_groups: number;
+  suppressed_events_total: number;
+  emitted_fatal_notifications: number;
+  suppressed_fatal_notifications: number;
+  duplicate_fatal_notifications_leaked: number;
+}
+
+export interface WatchdogAlert {
+  clusterId: string | null;
+  command: string;
+  output: string;
+  exitCode: number | null;
+  trigger: WatchdogDiagnosisTrigger;
+  record?: ExecutionRecord | null;
+  initialResult?: WatchdogDiagnosisResult | null;
 }
 

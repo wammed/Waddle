@@ -13,8 +13,9 @@ import { SettingsModal } from './components/SettingsModal';
 import { PipelineBuilderModal } from './components/PipelineBuilderModal';
 import { RichPreviewModal } from './components/RichPreviewModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
-import { AppConfig, SystemInfo, TerminalContext } from './types';
+import { AppConfig, ExecutionRecord, SystemInfo, TerminalContext, WatchdogAlert } from './types';
 import { TauriApi } from './services/tauriApi';
+import { isWatchdogAutoAnalyzeEnabled, isWatchdogEnabled } from './services/watchdogService';
 import { aiConnectionStore, useAiConnectionStatus } from './services/aiConnectionStatus';
 import { migrateLegacySessionHistoryToSqlite } from './services/sessionHistory';
 import { THEMES, hexToRgbString } from './theme';
@@ -47,6 +48,8 @@ const DEFAULT_CONFIG: AppConfig = {
     background_image: 'preset_cyberpunk',
     background_opacity: 0.85,
     background_blur: 0,
+    watchdog_enabled: true,
+    watchdog_auto_analyze: true,
     shell_integration: 'auto',
   },
   git: {
@@ -162,12 +165,8 @@ export function App() {
     isStaged: false,
   });
 
-  // Active error alert
-  const [errorAlert, setErrorAlert] = useState<{
-    command: string;
-    output: string;
-    exitCode: number;
-  } | null>(null);
+  // Active Watchdog fatal alert
+  const [watchdogAlert, setWatchdogAlert] = useState<WatchdogAlert | null>(null);
 
   const isConfigInitRef = useRef(false);
 
@@ -209,7 +208,7 @@ export function App() {
       filePath: '',
       isStaged: false,
     });
-    setErrorAlert(null);
+    setWatchdogAlert(null);
 
     // 3. Increment workspaceKey to re-mount and reset FileTreeSidebar cache & state
     setWorkspaceKey((prev) => prev + 1);
@@ -323,13 +322,59 @@ export function App() {
     }
   };
 
-  const handleErrorDetected = (
-    command: string,
-    output: string,
-    exitCode: number
-  ) => {
-    setErrorAlert({ command, output, exitCode });
-  };
+  // Clear active Watchdog banner immediately if Watchdog is disabled in settings
+  useEffect(() => {
+    if (!isWatchdogEnabled(config.terminal)) {
+      setWatchdogAlert(null);
+    }
+  }, [config.terminal]);
+
+  const handleWatchdogAlert = useCallback(
+    (alert: WatchdogAlert) => {
+      if (!isWatchdogEnabled(config.terminal)) {
+        return;
+      }
+      setWatchdogAlert(alert);
+    },
+    [config.terminal]
+  );
+
+  // Explicit user-triggered Watchdog diagnosis entrypoint (Step 5.5 / Phase 8 hook)
+  const handleExplicitWatchdogDiagnose = useCallback(
+    async (record: ExecutionRecord, userNote?: string) => {
+      if (!isWatchdogEnabled(config.terminal)) {
+        return;
+      }
+      const res = await TauriApi.watchdogRunDiagnosis({
+        record,
+        trigger: 'explicit_user_request',
+        cwd: record.cwd || currentAiContext.cwd,
+        shell: currentAiContext.shell,
+        userNote,
+      });
+      setWatchdogAlert({
+        clusterId: res.status === 'succeeded' ? res.report.cluster_id : res.failure.cluster_id,
+        command: record.masked_command || record.command || 'command',
+        output: record.output,
+        exitCode: record.exit_code ?? null,
+        trigger: 'explicit_user_request',
+        record,
+        initialResult: res,
+      });
+    },
+    [config.terminal, currentAiContext.cwd, currentAiContext.shell]
+  );
+
+  useEffect(() => {
+    const handler = (event: Event) => {
+      const detail = (event as CustomEvent<{ record?: ExecutionRecord; userNote?: string }>).detail;
+      if (detail?.record) {
+        void handleExplicitWatchdogDiagnose(detail.record, detail.userNote);
+      }
+    };
+    window.addEventListener('waddle-watchdog-diagnose', handler);
+    return () => window.removeEventListener('waddle-watchdog-diagnose', handler);
+  }, [handleExplicitWatchdogDiagnose]);
 
   const wallpaperUrl = React.useMemo(() => {
     const bgImage = config.terminal.background_image;
@@ -445,14 +490,12 @@ export function App() {
               />
             )}
 
-            {errorAlert && (
+            {watchdogAlert && isWatchdogEnabled(config.terminal) && (
               <AiErrorBanner
-                command={errorAlert.command}
-                output={errorAlert.output}
-                exitCode={errorAlert.exitCode}
+                alert={watchdogAlert}
                 context={currentAiContext}
-                autoAnalyze={config.terminal.watchdog_auto_analyze !== false}
-                onDismiss={() => setErrorAlert(null)}
+                autoAnalyze={isWatchdogAutoAnalyzeEnabled(config.terminal)}
+                onDismiss={() => setWatchdogAlert(null)}
                 onInsertCommand={handleInsertCommand}
                 onExecuteCommand={handleExecuteCommand}
               />
@@ -469,7 +512,7 @@ export function App() {
                   onClosePane={handleClosePane}
                   onToggleZoomPane={handleToggleZoomPane}
                   onUpdatePane={updatePane}
-                  onErrorDetected={handleErrorDetected}
+                  onWatchdogAlert={handleWatchdogAlert}
                   onUpdateSplitRatios={handleUpdateSplitRatios}
                 />
               </ErrorBoundary>

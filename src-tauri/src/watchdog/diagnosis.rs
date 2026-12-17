@@ -337,7 +337,7 @@ impl WatchdogDiagnosisFailure {
         }
     }
 
-    fn from_ai_error(request: &WatchdogDiagnosisRequest, err: AiBackendError) -> Self {
+    pub fn from_ai_error(request: &WatchdogDiagnosisRequest, err: AiBackendError) -> Self {
         let (kind, message) = match &err {
             AiBackendError::ConnectionFailed { reason } => (
                 WatchdogDiagnosisFailureKind::ConnectionFailed,
