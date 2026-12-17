@@ -1370,4 +1370,108 @@ mod tests {
         let m_back: WatchdogSuppressionMetrics = serde_json::from_str(&m_json).unwrap();
         assert_eq!(&m_back, pipeline.metrics());
     }
+
+    #[test]
+    fn test_step5_7_corpus_evaluation_metrics_and_explicit_diagnosis_coverage() {
+        use crate::watchdog::diagnosis::{
+            build_diagnosis_request_from_outcome, WatchdogDiagnosisRequestError,
+            WatchdogDiagnosisRequestOptions, WatchdogDiagnosisTrigger,
+        };
+
+        let mut pipeline = WatchdogPipeline::default();
+        let corpus = build_false_positive_regression_corpus();
+        assert_eq!(corpus.len(), 44);
+
+        let mut normal_cases = 0usize;
+        let mut normal_false_alerts = 0usize;
+        let mut explicit_cases = 0usize;
+        let mut explicit_auto_alerts = 0usize;
+        let mut explicit_requests_built = 0usize;
+        let mut fatal_cases = 0usize;
+
+        for case in &corpus {
+            let repeats: i64 = match case.expected_tier {
+                WatchdogClassificationTier::RecordOnly => {
+                    normal_cases += 1;
+                    3
+                }
+                WatchdogClassificationTier::ExplicitDiagnosis => {
+                    explicit_cases += 1;
+                    2
+                }
+                WatchdogClassificationTier::FatalPattern => {
+                    fatal_cases += 1;
+                    3
+                }
+            };
+
+            for r in 0..repeats {
+                let mut ev = case.event.clone();
+                ev.event_id = format!("{}_eval_r{}", ev.event_id, r);
+                ev.session_id = format!("eval_sess_{}", case.id);
+                ev.occurred_at_ms += r * 60_000;
+                let out = pipeline.process(&ev, &case.context);
+
+                match case.expected_tier {
+                    WatchdogClassificationTier::RecordOnly => {
+                        if out.notification_decision != WatchdogNotificationDecision::None {
+                            normal_false_alerts += 1;
+                        }
+                    }
+                    WatchdogClassificationTier::ExplicitDiagnosis => {
+                        if out.notification_decision != WatchdogNotificationDecision::None {
+                            explicit_auto_alerts += 1;
+                        }
+                        if r == 0 {
+                            let opts = WatchdogDiagnosisRequestOptions {
+                                server_health: case.context.server_health.clone(),
+                                ..Default::default()
+                            };
+                            assert!(matches!(
+                                build_diagnosis_request_from_outcome(
+                                    &out,
+                                    WatchdogDiagnosisTrigger::FatalPattern,
+                                    &opts,
+                                ),
+                                Err(WatchdogDiagnosisRequestError::TriggerTierMismatch { .. })
+                            ));
+                            let req = build_diagnosis_request_from_outcome(
+                                &out,
+                                WatchdogDiagnosisTrigger::ExplicitUserRequest,
+                                &opts,
+                            )
+                            .expect("explicit diagnosis request must build for ExplicitDiagnosis");
+                            assert!(!req.execution_authorized);
+                            explicit_requests_built += 1;
+                        }
+                    }
+                    WatchdogClassificationTier::FatalPattern => {
+                        let expected_decision = if r == 0 {
+                            WatchdogNotificationDecision::InitialAlert
+                        } else {
+                            WatchdogNotificationDecision::SuppressedDuplicate
+                        };
+                        assert_eq!(out.notification_decision, expected_decision);
+                    }
+                }
+            }
+        }
+
+        let m = pipeline.metrics();
+        assert_eq!(normal_cases, 16);
+        assert_eq!(explicit_cases, 8);
+        assert_eq!(fatal_cases, 20);
+        assert_eq!(explicit_requests_built, 8);
+        assert_eq!(normal_false_alerts, 0);
+        assert_eq!(explicit_auto_alerts, 0);
+        assert_eq!(m.total_events, 124);
+        assert_eq!(m.record_only_events, 48);
+        assert_eq!(m.explicit_diagnosis_events, 16);
+        assert_eq!(m.fatal_events, 60);
+        assert_eq!(m.emitted_fatal_notifications, 20);
+        assert_eq!(m.suppressed_fatal_notifications, 40);
+        assert_eq!(m.duplicate_fatal_notifications_leaked, 0);
+        assert_eq!(m.duplicate_notification_rate(), 0.0);
+        assert!((m.fatal_suppression_rate() - (40.0 / 60.0)).abs() < 1e-12);
+    }
 }

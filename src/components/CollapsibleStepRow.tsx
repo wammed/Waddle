@@ -10,6 +10,7 @@ import {
   ShieldAlert,
   ShieldBan,
   AlertTriangle,
+  Sparkles,
 } from 'lucide-react';
 import type { ExecutionRecord } from '../types';
 import type { CommandPolicyEvaluation } from '../services/tauriApi';
@@ -39,6 +40,7 @@ export interface CollapsibleStepRowLabels {
   relatedEvents: string;
   redactedInsertHint: string;
   noCommandText: string;
+  diagnoseLabel?: string;
 }
 
 export interface CollapsibleStepRowProps {
@@ -50,8 +52,16 @@ export interface CollapsibleStepRowProps {
   onInsertCommand?: (command: string, record: ExecutionRecord) => void;
   onCopyCommand?: (command: string) => void;
   onDeleteRecord?: (id: string) => void;
+  onDiagnoseRecord?: (record: ExecutionRecord) => void;
   relatedContext?: ExecutionRecord[];
   labels: CollapsibleStepRowLabels;
+}
+
+/** Returns true for non-zero failed/interrupted records eligible for explicit user diagnosis. */
+export function isWatchdogDiagnosableRecord(record: ExecutionRecord): boolean {
+  if (record.inconsistent) return false;
+  if (record.status !== 'failed' && record.status !== 'interrupted') return false;
+  return record.exit_code !== 0;
 }
 
 const OUTPUT_PREVIEW_CHARS = 1200;
@@ -135,6 +145,7 @@ export const CollapsibleStepRow: React.FC<CollapsibleStepRowProps> = ({
   onInsertCommand,
   onCopyCommand,
   onDeleteRecord,
+  onDiagnoseRecord,
   relatedContext = [],
   labels,
 }) => {
@@ -375,6 +386,19 @@ export const CollapsibleStepRow: React.FC<CollapsibleStepRowProps> = ({
               {copied ? <Check size={12} /> : <Copy size={12} />}
               <span>{copied ? labels.copied : labels.copy}</span>
             </button>
+
+            {onDiagnoseRecord && isWatchdogDiagnosableRecord(record) && (
+              <button
+                type="button"
+                className="history-action-btn"
+                data-testid="history-explicit-diagnose-btn"
+                onClick={() => onDiagnoseRecord(record)}
+                title={labels.diagnoseLabel ?? 'Watchdog'}
+              >
+                <Sparkles size={12} />
+                <span>{labels.diagnoseLabel ?? 'Watchdog'}</span>
+              </button>
+            )}
 
             {onDeleteRecord && (
               <button

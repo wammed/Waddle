@@ -319,4 +319,53 @@ describe('HistoryPanelTab SSR rendering', () => {
     expect(blockHtml).toContain('data-policy-action="block"');
     expect(blockHtml).toContain('lucide-shield-ban');
   });
+
+  it('renders explicit Watchdog diagnose button on failed/interrupted rows only, never on completed or inconsistent rows (Step 5.6)', () => {
+    const failed127 = makeRecord({
+      id: 'rec-127',
+      command: 'cargoo build',
+      masked_command: 'cargoo build',
+      status: 'failed',
+      exit_code: 127,
+      output: 'bash: cargoo: command not found',
+    });
+    const failedHtml = renderToStaticMarkup(
+      <CollapsibleStepRow
+        record={failed127}
+        isExpanded={true}
+        onToggleExpand={vi.fn()}
+        onDiagnoseRecord={vi.fn()}
+        labels={{ ...defaultLabels, diagnoseLabel: 'Diagnose with Watchdog' }}
+      />
+    );
+    expect(failedHtml).toContain('data-testid="history-explicit-diagnose-btn"');
+    expect(failedHtml).toContain('Diagnose with Watchdog');
+
+    const completedHtml = renderToStaticMarkup(
+      <CollapsibleStepRow
+        record={makeRecord({ id: 'rec-0', status: 'completed', exit_code: 0 })}
+        isExpanded={true}
+        onToggleExpand={vi.fn()}
+        onDiagnoseRecord={vi.fn()}
+        labels={{ ...defaultLabels, diagnoseLabel: 'Diagnose with Watchdog' }}
+      />
+    );
+    expect(completedHtml).not.toContain('history-explicit-diagnose-btn');
+
+    const inconsistentHtml = renderToStaticMarkup(
+      <CollapsibleStepRow
+        record={makeRecord({
+          id: 'rec-inc',
+          status: 'failed',
+          exit_code: 1,
+          inconsistent: true,
+        })}
+        isExpanded={true}
+        onToggleExpand={vi.fn()}
+        onDiagnoseRecord={vi.fn()}
+        labels={{ ...defaultLabels, diagnoseLabel: 'Diagnose with Watchdog' }}
+      />
+    );
+    expect(inconsistentHtml).not.toContain('history-explicit-diagnose-btn');
+  });
 });

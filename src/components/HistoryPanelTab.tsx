@@ -31,6 +31,7 @@ export const HISTORY_PAGE_SIZE = 50;
 export interface HistoryPanelTabProps {
   activeSessionId?: string;
   onInsertCommand: (command: string) => void;
+  onDiagnoseRecord?: (record: ExecutionRecord) => void;
 }
 
 type ConfirmAction =
@@ -159,6 +160,7 @@ export async function evaluateBeforeInsert(
 export const HistoryPanelTab: React.FC<HistoryPanelTabProps> = ({
   activeSessionId,
   onInsertCommand,
+  onDiagnoseRecord,
 }) => {
   const { t } = useI18n();
   const h = t.copilot.history;
@@ -358,6 +360,21 @@ export const HistoryPanelTab: React.FC<HistoryPanelTabProps> = ({
     [loadCommandHistory]
   );
 
+  const handleDiagnoseRecord = useCallback(
+    (record: ExecutionRecord) => {
+      if (onDiagnoseRecord) {
+        onDiagnoseRecord(record);
+        return;
+      }
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('waddle-watchdog-diagnose', { detail: { record } })
+        );
+      }
+    },
+    [onDiagnoseRecord]
+  );
+
   const requestDeleteBefore = () => {
     const presetMap = {
       '24h': { ageMs: 24 * 60 * 60 * 1000, label: h.age24h },
@@ -410,8 +427,9 @@ export const HistoryPanelTab: React.FC<HistoryPanelTabProps> = ({
       relatedEvents: h.relatedEvents,
       redactedInsertHint: h.redactedInsertHint,
       noCommandText: h.noCommandText,
+      diagnoseLabel: t.errorBanner.investigateBtn,
     }),
-    [h]
+    [h, t.errorBanner.investigateBtn]
   );
 
   const startIndex = totalCount === 0 ? 0 : page * HISTORY_PAGE_SIZE + 1;
@@ -606,6 +624,7 @@ export const HistoryPanelTab: React.FC<HistoryPanelTabProps> = ({
                   onInsertCommand={handleInsert}
                   onCopyCommand={handleCopy}
                   onDeleteRecord={handleDeleteRecord}
+                  onDiagnoseRecord={handleDiagnoseRecord}
                   relatedContext={
                     expandedIds[rec.id] ? getIntraSessionRelated(rec, records) : []
                   }

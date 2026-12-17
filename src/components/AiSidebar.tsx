@@ -20,7 +20,7 @@ import {
 } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { AppConfig, ChatMessage, TerminalContext } from '../types';
+import { AppConfig, ChatMessage, ExecutionRecord, TerminalContext } from '../types';
 import { TauriApi } from '../services/tauriApi';
 import { useI18n } from '../i18n';
 import { DangerousCommandModal, isDangerousCommand } from './DangerousCommandModal';
@@ -39,6 +39,7 @@ export interface AiSidebarProps {
   onTabChange?: (tab: CopilotTab) => void;
   activeSessionId?: string;
   onOpenPipelineBuilder?: () => void;
+  onDiagnoseRecord?: (record: ExecutionRecord) => void;
   aiConfig?: AppConfig['ai'];
 }
 
@@ -52,6 +53,7 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({
   onTabChange,
   activeSessionId,
   onOpenPipelineBuilder,
+  onDiagnoseRecord,
   aiConfig,
 }) => {
   const { t } = useI18n();
@@ -538,6 +540,7 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({
         <HistoryPanelTab
           activeSessionId={activeSessionId}
           onInsertCommand={onInsertCommand}
+          onDiagnoseRecord={onDiagnoseRecord}
         />
       )}
 
