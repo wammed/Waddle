@@ -355,49 +355,130 @@ fn check_integrity_inner(conn: &Connection) -> Result<bool, String> {
 }
 
 fn init_schema(conn: &Connection) -> Result<(), String> {
-    conn.execute_batch(
+    let user_version: i64 = conn
+        .query_row("PRAGMA user_version;", [], |row| row.get(0))
+        .map_err(|e| format!("Failed to read SQLite user_version: {}", e))?;
+    let has_audit_table: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'agent_audit_log'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("Failed to inspect SQLite tables: {}", e))?;
+
+    if has_audit_table == 0 {
+        conn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS command_history (
+                id TEXT PRIMARY KEY,
+                pane_id TEXT NOT NULL,
+                terminal_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                source TEXT NOT NULL CHECK (source IN ('user', 'pipeline', 'agent')),
+                agent_run_id TEXT,
+                command_masked TEXT NOT NULL,
+                command_origin TEXT NOT NULL CHECK (
+                    command_origin IN ('osc633', 'osc133_cmdline_url', 'input_tracking', 'agent')
+                ),
+                status TEXT NOT NULL CHECK (
+                    status IN ('pending', 'running', 'completed', 'failed', 'interrupted', 'unknown')
+                ),
+                trust TEXT NOT NULL CHECK (trust IN ('confirmed', 'inferred', 'unknown')),
+                related_events_json TEXT NOT NULL DEFAULT '[]',
+                cwd TEXT NOT NULL,
+                started_at INTEGER,
+                finished_at INTEGER,
+                duration_ms INTEGER,
+                exit_code INTEGER,
+                output_masked TEXT NOT NULL DEFAULT '',
+                output_truncated INTEGER NOT NULL DEFAULT 0,
+                osc133 INTEGER NOT NULL DEFAULT 0,
+                inconsistent INTEGER NOT NULL DEFAULT 0,
+                inconsistency_reason TEXT,
+                redaction_count INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_command_history_started
+                ON command_history (started_at DESC, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_command_history_session
+                ON command_history (session_id, started_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_command_history_status
+                ON command_history (status);
+            CREATE INDEX IF NOT EXISTS idx_command_history_source
+                ON command_history (source);
+
+            CREATE TABLE IF NOT EXISTS agent_audit_log (
+                id TEXT PRIMARY KEY,
+                run_id TEXT NOT NULL,
+                step_index INTEGER NOT NULL,
+                command_masked TEXT NOT NULL,
+                policy_action TEXT NOT NULL CHECK (
+                    policy_action IN ('AgentSafe', 'AgentReview', 'AgentBlock')
+                ),
+                policy_reason TEXT NOT NULL,
+                approval_status TEXT NOT NULL CHECK (
+                    approval_status IN (
+                        'auto',
+                        'awaiting_approval',
+                        'approved',
+                        'denied',
+                        'timeout',
+                        'blocked',
+                        'deferred',
+                        'limit_stopped'
+                    )
+                ),
+                exit_code INTEGER,
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_agent_audit_log_run
+                ON agent_audit_log (run_id, step_index ASC);
+            CREATE INDEX IF NOT EXISTS idx_agent_audit_log_created
+                ON agent_audit_log (created_at DESC);
+
+            CREATE TRIGGER IF NOT EXISTS prevent_agent_audit_log_delete
+                BEFORE DELETE ON agent_audit_log
+            BEGIN
+                SELECT RAISE(ABORT, 'agent_audit_log cannot be deleted (D-P2-03)');
+            END;
+
+            CREATE TABLE IF NOT EXISTS history_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
+            PRAGMA user_version = 2;
+            ",
+        )
+        .map_err(|e| format!("Failed to initialize SQLite history schema: {}", e))?;
+        return Ok(());
+    }
+
+    if user_version < 2 {
+        migrate_audit_log_v1_to_v2(conn)?;
+    }
+
+    Ok(())
+}
+
+fn migrate_audit_log_v1_to_v2(conn: &Connection) -> Result<(), String> {
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| format!("Failed to begin v1->v2 audit migration transaction: {}", e))?;
+
+    let pre_count: i64 = tx
+        .query_row("SELECT COUNT(*) FROM agent_audit_log", [], |row| row.get(0))
+        .map_err(|e| format!("Failed to count pre-migration agent_audit_log rows: {}", e))?;
+
+    tx.execute_batch(
         "
-        CREATE TABLE IF NOT EXISTS command_history (
-            id TEXT PRIMARY KEY,
-            pane_id TEXT NOT NULL,
-            terminal_id TEXT NOT NULL,
-            session_id TEXT NOT NULL,
-            source TEXT NOT NULL CHECK (source IN ('user', 'pipeline', 'agent')),
-            agent_run_id TEXT,
-            command_masked TEXT NOT NULL,
-            command_origin TEXT NOT NULL CHECK (
-                command_origin IN ('osc633', 'osc133_cmdline_url', 'input_tracking', 'agent')
-            ),
-            status TEXT NOT NULL CHECK (
-                status IN ('pending', 'running', 'completed', 'failed', 'interrupted', 'unknown')
-            ),
-            trust TEXT NOT NULL CHECK (trust IN ('confirmed', 'inferred', 'unknown')),
-            related_events_json TEXT NOT NULL DEFAULT '[]',
-            cwd TEXT NOT NULL,
-            started_at INTEGER,
-            finished_at INTEGER,
-            duration_ms INTEGER,
-            exit_code INTEGER,
-            output_masked TEXT NOT NULL DEFAULT '',
-            output_truncated INTEGER NOT NULL DEFAULT 0,
-            osc133 INTEGER NOT NULL DEFAULT 0,
-            inconsistent INTEGER NOT NULL DEFAULT 0,
-            inconsistency_reason TEXT,
-            redaction_count INTEGER NOT NULL DEFAULT 0,
-            created_at INTEGER NOT NULL,
-            updated_at INTEGER NOT NULL
-        );
+        DROP TRIGGER IF EXISTS prevent_agent_audit_log_delete;
+        DROP TABLE IF EXISTS agent_audit_log_v2;
 
-        CREATE INDEX IF NOT EXISTS idx_command_history_started
-            ON command_history (started_at DESC, created_at DESC);
-        CREATE INDEX IF NOT EXISTS idx_command_history_session
-            ON command_history (session_id, started_at DESC);
-        CREATE INDEX IF NOT EXISTS idx_command_history_status
-            ON command_history (status);
-        CREATE INDEX IF NOT EXISTS idx_command_history_source
-            ON command_history (source);
-
-        CREATE TABLE IF NOT EXISTS agent_audit_log (
+        CREATE TABLE agent_audit_log_v2 (
             id TEXT PRIMARY KEY,
             run_id TEXT NOT NULL,
             step_index INTEGER NOT NULL,
@@ -407,26 +488,83 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
             ),
             policy_reason TEXT NOT NULL,
             approval_status TEXT NOT NULL CHECK (
-                approval_status IN ('auto', 'approved', 'denied', 'timeout', 'blocked')
+                approval_status IN (
+                    'auto',
+                    'awaiting_approval',
+                    'approved',
+                    'denied',
+                    'timeout',
+                    'blocked',
+                    'deferred',
+                    'limit_stopped'
+                )
             ),
             exit_code INTEGER,
             created_at INTEGER NOT NULL
         );
+
+        INSERT INTO agent_audit_log_v2 (
+            id, run_id, step_index, command_masked,
+            policy_action, policy_reason, approval_status,
+            exit_code, created_at
+        )
+        SELECT
+            id, run_id, step_index, command_masked,
+            policy_action, policy_reason, approval_status,
+            exit_code, created_at
+        FROM agent_audit_log;
+        ",
+    )
+    .map_err(|e| format!("Failed to recreate v2 agent_audit_log table: {}", e))?;
+
+    let copied_count: i64 = tx
+        .query_row("SELECT COUNT(*) FROM agent_audit_log_v2", [], |row| {
+            row.get(0)
+        })
+        .map_err(|e| format!("Failed to verify copied agent_audit_log_v2 count: {}", e))?;
+
+    if copied_count != pre_count {
+        return Err(format!(
+            "Audit log v1->v2 migration row count mismatch before swap (expected {}, got {})",
+            pre_count, copied_count
+        ));
+    }
+
+    tx.execute_batch(
+        "
+        DROP TABLE agent_audit_log;
+        ALTER TABLE agent_audit_log_v2 RENAME TO agent_audit_log;
 
         CREATE INDEX IF NOT EXISTS idx_agent_audit_log_run
             ON agent_audit_log (run_id, step_index ASC);
         CREATE INDEX IF NOT EXISTS idx_agent_audit_log_created
             ON agent_audit_log (created_at DESC);
 
-        CREATE TABLE IF NOT EXISTS history_meta (
-            key TEXT PRIMARY KEY,
-            value TEXT NOT NULL
-        );
+        CREATE TRIGGER IF NOT EXISTS prevent_agent_audit_log_delete
+            BEFORE DELETE ON agent_audit_log
+        BEGIN
+            SELECT RAISE(ABORT, 'agent_audit_log cannot be deleted (D-P2-03)');
+        END;
 
-        PRAGMA user_version = 1;
+        PRAGMA user_version = 2;
         ",
     )
-    .map_err(|e| format!("Failed to initialize SQLite history schema: {}", e))
+    .map_err(|e| format!("Failed to swap v2 agent_audit_log table: {}", e))?;
+
+    let post_count: i64 = tx
+        .query_row("SELECT COUNT(*) FROM agent_audit_log", [], |row| row.get(0))
+        .map_err(|e| format!("Failed to count post-migration agent_audit_log rows: {}", e))?;
+
+    if post_count != pre_count {
+        return Err(format!(
+            "Audit log v1->v2 migration row count mismatch after swap (expected {}, got {})",
+            pre_count, post_count
+        ));
+    }
+
+    tx.commit()
+        .map_err(|e| format!("Failed to commit v1->v2 audit migration transaction: {}", e))?;
+    Ok(())
 }
 
 fn reconcile_interrupted_records_inner(conn: &Connection) -> Result<usize, String> {
@@ -1158,34 +1296,86 @@ impl HistoryStore {
         Ok(deleted)
     }
 
+    /// Returns current SQLite `PRAGMA user_version`.
+    pub fn user_version(&self) -> Result<i64, String> {
+        let conn = self.conn.lock();
+        conn.query_row("PRAGMA user_version;", [], |row| row.get(0))
+            .map_err(|e| format!("Failed to query SQLite user_version: {}", e))
+    }
+
     /// Inserts an agent policy/approval/execution audit row (`D-P0-07`).
     /// Kept `pub(crate)` so untrusted UI callers cannot fabricate audit rows via IPC.
-    #[allow(dead_code)]
     pub(crate) fn insert_audit_entry(&self, entry: &AgentAuditEntry) -> Result<(), String> {
-        let sanitized_cmd = secret_masker::sanitize_command_for_history(&entry.command_masked);
+        self.insert_audit_entries_atomic(std::slice::from_ref(entry))
+    }
+
+    /// Atomically inserts a batch of agent audit log rows inside one SQLite transaction,
+    /// enforcing Rust `SecretMasker` on both `command_masked` and `policy_reason` (`D-P0-07`).
+    pub(crate) fn insert_audit_entries_atomic(
+        &self,
+        entries: &[AgentAuditEntry],
+    ) -> Result<(), String> {
+        if entries.is_empty() {
+            return Ok(());
+        }
         let conn = self.conn.lock();
-        conn.execute(
-            "
-            INSERT INTO agent_audit_log (
-                id, run_id, step_index, command_masked,
-                policy_action, policy_reason, approval_status,
-                exit_code, created_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-            ",
-            params![
-                entry.id,
-                entry.run_id,
-                entry.step_index,
-                sanitized_cmd.text,
-                entry.policy_action,
-                entry.policy_reason,
-                entry.approval_status,
-                entry.exit_code,
-                entry.created_at,
-            ],
-        )
-        .map_err(|_| "Failed to insert agent audit log entry".to_string())?;
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| format!("Failed to begin agent_audit_log transaction: {}", e))?;
+        {
+            let mut stmt = tx
+                .prepare(
+                    "
+                    INSERT INTO agent_audit_log (
+                        id, run_id, step_index, command_masked,
+                        policy_action, policy_reason, approval_status,
+                        exit_code, created_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                    ",
+                )
+                .map_err(|e| format!("Failed to prepare agent_audit_log insert: {}", e))?;
+
+            for entry in entries {
+                let sanitized_cmd =
+                    secret_masker::sanitize_command_for_history(&entry.command_masked);
+                let masked_reason = secret_masker::mask_all(&entry.policy_reason).masked_text;
+                stmt.execute(params![
+                    entry.id,
+                    entry.run_id,
+                    entry.step_index,
+                    sanitized_cmd.text,
+                    entry.policy_action,
+                    masked_reason,
+                    entry.approval_status,
+                    entry.exit_code,
+                    entry.created_at,
+                ])
+                .map_err(|_| "Failed to insert agent audit log entry".to_string())?;
+            }
+        }
+        tx.commit()
+            .map_err(|e| format!("Failed to commit agent_audit_log transaction: {}", e))?;
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn debug_set_fail_audit_inserts(&self, fail: bool) {
+        let conn = self.conn.lock();
+        if fail {
+            conn.execute_batch(
+                "
+                CREATE TRIGGER IF NOT EXISTS test_abort_audit_insert
+                    BEFORE INSERT ON agent_audit_log
+                BEGIN
+                    SELECT RAISE(ABORT, 'injected audit write failure');
+                END;
+                ",
+            )
+            .unwrap();
+        } else {
+            conn.execute_batch("DROP TRIGGER IF EXISTS test_abort_audit_insert;")
+                .unwrap();
+        }
     }
 
     pub fn get_redaction_count(&self, id: &str) -> Result<Option<usize>, String> {
@@ -2560,5 +2750,221 @@ mod tests {
         store.upsert_record(&standalone_fallback).unwrap();
         assert!(store.get_record("fallback_cmd_solo").unwrap().is_some());
         assert_eq!(store.get_stats().unwrap().total_records, 2);
+    }
+
+    fn create_v1_audit_db(path: &Path, seed_rows: &[(&str, &str, u32, &str, &str, &str, &str)]) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE command_history (
+                id TEXT PRIMARY KEY,
+                pane_id TEXT NOT NULL,
+                terminal_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                source TEXT NOT NULL CHECK (source IN ('user', 'pipeline', 'agent')),
+                agent_run_id TEXT,
+                command_masked TEXT NOT NULL,
+                command_origin TEXT NOT NULL CHECK (
+                    command_origin IN ('osc633', 'osc133_cmdline_url', 'input_tracking', 'agent')
+                ),
+                status TEXT NOT NULL CHECK (
+                    status IN ('pending', 'running', 'completed', 'failed', 'interrupted', 'unknown')
+                ),
+                trust TEXT NOT NULL CHECK (trust IN ('confirmed', 'inferred', 'unknown')),
+                related_events_json TEXT NOT NULL DEFAULT '[]',
+                cwd TEXT NOT NULL,
+                started_at INTEGER,
+                finished_at INTEGER,
+                duration_ms INTEGER,
+                exit_code INTEGER,
+                output_masked TEXT NOT NULL DEFAULT '',
+                output_truncated INTEGER NOT NULL DEFAULT 0,
+                osc133 INTEGER NOT NULL DEFAULT 0,
+                inconsistent INTEGER NOT NULL DEFAULT 0,
+                inconsistency_reason TEXT,
+                redaction_count INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE agent_audit_log (
+                id TEXT PRIMARY KEY,
+                run_id TEXT NOT NULL,
+                step_index INTEGER NOT NULL,
+                command_masked TEXT NOT NULL,
+                policy_action TEXT NOT NULL CHECK (
+                    policy_action IN ('AgentSafe', 'AgentReview', 'AgentBlock')
+                ),
+                policy_reason TEXT NOT NULL,
+                approval_status TEXT NOT NULL CHECK (
+                    approval_status IN ('auto', 'approved', 'denied', 'timeout', 'blocked')
+                ),
+                exit_code INTEGER,
+                created_at INTEGER NOT NULL
+            );
+
+            PRAGMA user_version = 1;
+            ",
+        )
+        .unwrap();
+
+        for (idx, row) in seed_rows.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO agent_audit_log (id, run_id, step_index, command_masked, policy_action, policy_reason, approval_status, exit_code, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8)",
+                params![row.0, row.1, row.2, row.3, row.4, row.5, row.6, 1_766_000_000_000i64 + idx as i64],
+            )
+            .unwrap();
+        }
+
+        // Confirm v1 schema rejects 'awaiting_approval', 'deferred', and 'limit_stopped'
+        for new_status in ["awaiting_approval", "deferred", "limit_stopped"] {
+            assert!(
+                conn.execute(
+                    "INSERT INTO agent_audit_log (id, run_id, step_index, command_masked, policy_action, policy_reason, approval_status, exit_code, created_at) VALUES ('v1_reject', 'r', 0, 'ls', 'AgentSafe', 'r', ?1, NULL, 1)",
+                    params![new_status],
+                )
+                .is_err(),
+                "v1 DB must reject '{}'",
+                new_status
+            );
+        }
+    }
+
+    #[test]
+    fn test_step6_8_schema_v1_to_v2_migration_zero_rows_and_existing_rows() {
+        // Case A: Existing v1 DB with 0 rows
+        let dir_zero = TempDirGuard::new();
+        let path_zero = dir_zero.db_path();
+        create_v1_audit_db(&path_zero, &[]);
+
+        let store_zero = HistoryStore::open_at(path_zero).unwrap();
+        assert_eq!(store_zero.user_version().unwrap(), 2);
+        assert_eq!(store_zero.get_stats().unwrap().audit_records, 0);
+        assert!(!store_zero.recovered_from_corruption);
+
+        // All 8 AuditApprovalVocabulary values are accepted after v1 -> v2 migration
+        let all_8_statuses = [
+            ("AgentSafe", "auto"),
+            ("AgentReview", "awaiting_approval"),
+            ("AgentReview", "approved"),
+            ("AgentReview", "denied"),
+            ("AgentReview", "timeout"),
+            ("AgentBlock", "blocked"),
+            ("AgentSafe", "deferred"),
+            ("AgentReview", "limit_stopped"),
+        ];
+        for (i, &(action, status)) in all_8_statuses.iter().enumerate() {
+            store_zero
+                .insert_audit_entry(&AgentAuditEntry {
+                    id: format!("aud_v2_{i}"),
+                    run_id: "run_v2".to_string(),
+                    step_index: i as u32,
+                    command_masked: "git status".to_string(),
+                    policy_action: action.to_string(),
+                    policy_reason: format!("status={status}"),
+                    approval_status: status.to_string(),
+                    exit_code: None,
+                    created_at: 1_766_000_000_000 + i as i64,
+                })
+                .unwrap();
+        }
+        assert_eq!(store_zero.get_stats().unwrap().audit_records, 8);
+
+        // Case B: Existing v1 DB with pre-existing rows preserves exact row count & data
+        let dir_rows = TempDirGuard::new();
+        let path_rows = dir_rows.db_path();
+        let seeds = [
+            ("v1_1", "run_old", 1, "/usr/bin/ls -la", "AgentSafe", "read-only", "auto"),
+            ("v1_2", "run_old", 2, "cargo test", "AgentReview", "build/test", "approved"),
+            ("v1_3", "run_old", 3, "rm -rf /", "AgentBlock", "destructive", "blocked"),
+        ];
+        create_v1_audit_db(&path_rows, &seeds);
+
+        let store_rows = HistoryStore::open_at(path_rows.clone()).unwrap();
+        assert_eq!(store_rows.user_version().unwrap(), 2);
+        assert_eq!(store_rows.get_stats().unwrap().audit_records, seeds.len());
+        let migrated = store_rows.query_audit_entries(Some("run_old"), None).unwrap();
+        assert_eq!(migrated.len(), 3);
+        assert_eq!(migrated[0].id, "v1_1");
+        assert_eq!(migrated[1].approval_status, "approved");
+        assert_eq!(migrated[2].approval_status, "blocked");
+
+        // Inserting new v2 statuses into the migrated DB succeeds cleanly
+        store_rows
+            .insert_audit_entry(&AgentAuditEntry {
+                id: "v2_added_def".to_string(),
+                run_id: "run_old".to_string(),
+                step_index: 4,
+                command_masked: "/usr/bin/git status".to_string(),
+                policy_action: "AgentSafe".to_string(),
+                policy_reason: "deferred".to_string(),
+                approval_status: "deferred".to_string(),
+                exit_code: None,
+                created_at: 1_766_000_000_100,
+            })
+            .unwrap();
+        assert_eq!(store_rows.get_stats().unwrap().audit_records, 4);
+
+        // Case C: Step 2.7 corruption quarantine + rebuild produces clean v2 DB
+        drop(store_rows);
+        let dir_corrupt = TempDirGuard::new();
+        let path_corrupt = dir_corrupt.db_path();
+        if let Some(parent) = path_corrupt.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&path_corrupt, b"corrupt-sqlite-header-data").unwrap();
+        let recovered = HistoryStore::open_at(path_corrupt).unwrap();
+        assert!(recovered.recovered_from_corruption);
+        assert_eq!(recovered.user_version().unwrap(), 2);
+    }
+
+    #[test]
+    fn test_step6_8_audit_log_secret_masking_and_append_only_no_deletion() {
+        let dir = TempDirGuard::new();
+        let store = HistoryStore::open_at(dir.db_path()).expect("open_at");
+        assert_eq!(store.user_version().unwrap(), 2);
+
+        let fake_gh = format!("ghp_{}", "A1B2C3D4E5F6".repeat(3));
+        let fake_bearer = format!("Bearer tok_{}", "z9y8x7w6v5".repeat(2));
+
+        store
+            .insert_audit_entry(&AgentAuditEntry {
+                id: "aud_sec_1".to_string(),
+                run_id: "run_sec".to_string(),
+                step_index: 1,
+                command_masked: format!("curl -H '{fake_bearer}' https://example.com --token {fake_gh}"),
+                policy_action: "AgentReview".to_string(),
+                policy_reason: format!("Matched token {fake_gh} in argument"),
+                approval_status: "awaiting_approval".to_string(),
+                exit_code: None,
+                created_at: 1_766_000_000_000,
+            })
+            .unwrap();
+
+        let rows = store.query_audit_entries(Some("run_sec"), None).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(!rows[0].command_masked.contains(&fake_gh));
+        assert!(!rows[0].command_masked.contains(&fake_bearer));
+        assert!(!rows[0].policy_reason.contains(&fake_gh));
+        assert!(rows[0].command_masked.contains("[REDACTED"));
+        assert!(rows[0].policy_reason.contains("[REDACTED"));
+
+        // Neither history delete/clear/prune nor raw SQL DELETE may delete agent_audit_log (D-P2-03)
+        store.clear_all_records().unwrap();
+        store.delete_records_before(i64::MAX).unwrap();
+        store.prune_expired_and_oversized().unwrap();
+        {
+            let conn = store.conn.lock();
+            let del_err = conn.execute("DELETE FROM agent_audit_log", []).unwrap_err();
+            assert!(
+                del_err.to_string().contains("D-P2-03"),
+                "Expected append-only trigger rejection, got: {}",
+                del_err
+            );
+        }
+        assert_eq!(store.get_stats().unwrap().audit_records, 1);
     }
 }

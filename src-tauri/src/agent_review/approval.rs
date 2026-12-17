@@ -24,6 +24,7 @@ use crate::agent_review::normalization::{
 use crate::command_policy::{
     parse_strict_agent_argv, AgentPolicyAction, AgentPolicyEvaluation, CommandPolicy,
 };
+use crate::history_store::{AgentAuditEntry, HistoryStore};
 use crate::secret_masker::mask_all;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -264,6 +265,9 @@ pub enum ApprovalModelError {
     },
     NormalizationIntegrityViolation {
         approval_id: String,
+        reason: String,
+    },
+    AuditLogWriteFailed {
         reason: String,
     },
 }
@@ -1067,6 +1071,17 @@ impl ApprovalRegistry {
         params: ApprovalRequestParams,
         ctx: &AgentNormalizationContext<'_>,
     ) -> Result<AgentApprovalSubmitResult, ApprovalModelError> {
+        self.submit_step_command_with_audit(params, ctx, None)
+    }
+
+    /// Transactionally submits a step command and writes an `agent_audit_log` row (`awaiting_approval`
+    /// / `blocked` / `auto`) before committing state to memory (`Step 6.8`).
+    pub fn submit_step_command_with_audit(
+        &mut self,
+        params: ApprovalRequestParams,
+        ctx: &AgentNormalizationContext<'_>,
+        history_store: Option<&HistoryStore>,
+    ) -> Result<AgentApprovalSubmitResult, ApprovalModelError> {
         let notice_id = params.approval_id.clone();
         let run_id = params.run_id.clone();
         let step_index = params.step_index;
@@ -1074,8 +1089,29 @@ impl ApprovalRegistry {
         let raw_command = params.raw_command.clone();
         let created_at_ms = params.created_at_ms;
 
+        if self.requests.contains_key(&notice_id) {
+            return Err(ApprovalModelError::DuplicateApprovalId {
+                approval_id: notice_id,
+            });
+        }
+
         match ApprovalRequest::create_with_context(params, ctx) {
             Ok(req) => {
+                if let Some(store) = history_store {
+                    let entry = build_masked_audit_entry(
+                        "aud_wait",
+                        &req.run_id,
+                        req.step_index,
+                        &req.raw_command,
+                        AgentPolicyAction::AgentReview,
+                        &req.evaluation.reason,
+                        AuditApprovalVocabulary::AwaitingApproval,
+                        created_at_ms,
+                    );
+                    store
+                        .insert_audit_entry(&entry)
+                        .map_err(|reason| ApprovalModelError::AuditLogWriteFailed { reason })?;
+                }
                 let display = req.to_display_info();
                 self.register(req)?;
                 Ok(AgentApprovalSubmitResult::Pending { display })
@@ -1087,21 +1123,52 @@ impl ApprovalRegistry {
                 let eval = CommandPolicy::evaluate_for_agent_with_context(&raw_command, ctx);
                 let blocked = AgentBlockedDisplayNotice {
                     notice_id: notice_id.clone(),
-                    run_id,
+                    run_id: run_id.clone(),
                     step_index,
                     cwd,
                     command_masked,
-                    reason,
+                    reason: reason.clone(),
                     matched_pattern: eval.matched_pattern,
                     block_classification: eval.block_classification,
                     created_at_ms,
                 };
                 if !self.blocked_notices.iter().any(|n| n.notice_id == notice_id) {
+                    if let Some(store) = history_store {
+                        let entry = build_masked_audit_entry(
+                            "aud_blk",
+                            &run_id,
+                            step_index,
+                            &raw_command,
+                            AgentPolicyAction::AgentBlock,
+                            &reason,
+                            AuditApprovalVocabulary::Blocked,
+                            created_at_ms,
+                        );
+                        store
+                            .insert_audit_entry(&entry)
+                            .map_err(|reason| ApprovalModelError::AuditLogWriteFailed { reason })?;
+                    }
                     self.blocked_notices.push(blocked.clone());
                 }
                 Ok(AgentApprovalSubmitResult::Blocked { blocked })
             }
             Err(ApprovalModelError::AgentSafeDoesNotRequireApproval { command_masked }) => {
+                let eval = CommandPolicy::evaluate_for_agent_with_context(&raw_command, ctx);
+                if let Some(store) = history_store {
+                    let entry = build_masked_audit_entry(
+                        "aud_auto",
+                        &run_id,
+                        step_index,
+                        &raw_command,
+                        AgentPolicyAction::AgentSafe,
+                        &eval.reason,
+                        AuditApprovalVocabulary::Auto,
+                        created_at_ms,
+                    );
+                    store
+                        .insert_audit_entry(&entry)
+                        .map_err(|reason| ApprovalModelError::AuditLogWriteFailed { reason })?;
+                }
                 Ok(AgentApprovalSubmitResult::Safe {
                     command_masked,
                     reason: "AgentSafe コマンドのため承認不要です（Phase 7 実行対象）".to_string(),
@@ -1113,13 +1180,48 @@ impl ApprovalRegistry {
 
     /// Expires any overdue non-terminal requests as of `now_ms`.
     pub fn sweep_timeouts(&mut self, now_ms: i64) -> usize {
-        let mut transitioned = 0usize;
-        for req in self.requests.values_mut() {
-            if req.expire_if_timed_out(now_ms) {
-                transitioned += 1;
+        self.sweep_timeouts_with_audit(now_ms, None).unwrap_or(0)
+    }
+
+    /// Expires overdue requests atomically alongside SQLite `timeout` audit logging.
+    pub fn sweep_timeouts_with_audit(
+        &mut self,
+        now_ms: i64,
+        history_store: Option<&HistoryStore>,
+    ) -> Result<usize, ApprovalModelError> {
+        let mut staged: Vec<(String, ApprovalRequest, AgentAuditEntry)> = Vec::new();
+        for (id, req) in &self.requests {
+            let mut candidate = req.clone();
+            if candidate.expire_if_timed_out(now_ms) {
+                let entry = build_masked_audit_entry(
+                    "aud_to",
+                    &candidate.run_id,
+                    candidate.step_index,
+                    &candidate.raw_command,
+                    candidate.evaluation.action,
+                    &format!("Approval request timed out at {}ms", now_ms),
+                    AuditApprovalVocabulary::Timeout,
+                    now_ms,
+                );
+                staged.push((id.clone(), candidate, entry));
             }
         }
-        transitioned
+        if staged.is_empty() {
+            return Ok(0);
+        }
+        if let Some(store) = history_store {
+            let entries: Vec<AgentAuditEntry> =
+                staged.iter().map(|(_, _, e)| e.clone()).collect();
+            store
+                .insert_audit_entries_atomic(&entries)
+                .map_err(|reason| ApprovalModelError::AuditLogWriteFailed { reason })?;
+        }
+        let count = staged.len();
+        for (id, candidate, _) in staged {
+            self.requests.insert(id.clone(), candidate);
+            self.issued_tickets.remove(&id);
+        }
+        Ok(count)
     }
 
     /// Returns deterministically ordered Step 6.6 display snapshot after sweeping timeouts.
@@ -1128,7 +1230,22 @@ impl ApprovalRegistry {
         now_ms: i64,
         run_id: Option<&str>,
     ) -> AgentApprovalSnapshot {
-        self.sweep_timeouts(now_ms);
+        let _ = self.sweep_timeouts(now_ms);
+        self.collect_snapshot_view(run_id)
+    }
+
+    /// Sweeps timeouts with audit consistency and returns Step 6.6 display snapshot.
+    pub fn list_snapshot_with_audit(
+        &mut self,
+        now_ms: i64,
+        run_id: Option<&str>,
+        history_store: Option<&HistoryStore>,
+    ) -> Result<AgentApprovalSnapshot, ApprovalModelError> {
+        self.sweep_timeouts_with_audit(now_ms, history_store)?;
+        Ok(self.collect_snapshot_view(run_id))
+    }
+
+    fn collect_snapshot_view(&self, run_id: Option<&str>) -> AgentApprovalSnapshot {
         let mut requests: Vec<&ApprovalRequest> = self
             .requests
             .values()
@@ -1171,14 +1288,74 @@ impl ApprovalRegistry {
         note: Option<String>,
         ctx: &AgentNormalizationContext<'_>,
     ) -> Result<ApprovalDisplayInfo, ApprovalModelError> {
-        let req = self.requests.get_mut(approval_id).ok_or_else(|| {
-            ApprovalModelError::UnknownApprovalId {
+        self.approve_single_step_display_with_audit(approval_id, now_ms, note, ctx, None)
+    }
+
+    /// Transactionally approves a single `Pending` step and logs `approved` (or `timeout`) before
+    /// committing the state transition / ticket in memory (`Step 6.8`).
+    pub fn approve_single_step_display_with_audit(
+        &mut self,
+        approval_id: &str,
+        now_ms: i64,
+        note: Option<String>,
+        ctx: &AgentNormalizationContext<'_>,
+        history_store: Option<&HistoryStore>,
+    ) -> Result<ApprovalDisplayInfo, ApprovalModelError> {
+        let mut candidate = self
+            .requests
+            .get(approval_id)
+            .ok_or_else(|| ApprovalModelError::UnknownApprovalId {
                 approval_id: approval_id.to_string(),
+            })?
+            .clone();
+
+        match candidate.approve_with_context(now_ms, note, ctx) {
+            Ok(ticket) => {
+                if let Some(store) = history_store {
+                    let entry = build_masked_audit_entry(
+                        "aud_apr",
+                        &candidate.run_id,
+                        candidate.step_index,
+                        &candidate.raw_command,
+                        candidate.evaluation.action,
+                        candidate
+                            .decision_note
+                            .as_deref()
+                            .unwrap_or("User approved single step (unexecuted)"),
+                        AuditApprovalVocabulary::Approved,
+                        now_ms,
+                    );
+                    store
+                        .insert_audit_entry(&entry)
+                        .map_err(|reason| ApprovalModelError::AuditLogWriteFailed { reason })?;
+                }
+                let display = candidate.to_display_info();
+                self.requests.insert(approval_id.to_string(), candidate);
+                self.issued_tickets.insert(approval_id.to_string(), ticket);
+                Ok(display)
             }
-        })?;
-        let ticket = req.approve_with_context(now_ms, note, ctx)?;
-        self.issued_tickets.insert(approval_id.to_string(), ticket);
-        Ok(req.to_display_info())
+            Err(err @ ApprovalModelError::RequestTimedOut { .. }) => {
+                if let Some(store) = history_store {
+                    let entry = build_masked_audit_entry(
+                        "aud_to",
+                        &candidate.run_id,
+                        candidate.step_index,
+                        &candidate.raw_command,
+                        candidate.evaluation.action,
+                        &format!("Approval timed out before decision at {}ms", now_ms),
+                        AuditApprovalVocabulary::Timeout,
+                        now_ms,
+                    );
+                    store
+                        .insert_audit_entry(&entry)
+                        .map_err(|reason| ApprovalModelError::AuditLogWriteFailed { reason })?;
+                }
+                self.requests.insert(approval_id.to_string(), candidate);
+                self.issued_tickets.remove(approval_id);
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Denies a single `Pending` step and returns its updated display payload (`Denied`, unexecuted).
@@ -1188,13 +1365,72 @@ impl ApprovalRegistry {
         now_ms: i64,
         note: Option<String>,
     ) -> Result<ApprovalDisplayInfo, ApprovalModelError> {
-        self.deny_single_step(approval_id, now_ms, note)?;
-        let req = self.requests.get(approval_id).ok_or_else(|| {
-            ApprovalModelError::UnknownApprovalId {
+        self.deny_single_step_display_with_audit(approval_id, now_ms, note, None)
+    }
+
+    /// Transactionally denies a single `Pending` step and logs `denied` (or `timeout`) before
+    /// committing the state transition in memory (`Step 6.8`).
+    pub fn deny_single_step_display_with_audit(
+        &mut self,
+        approval_id: &str,
+        now_ms: i64,
+        note: Option<String>,
+        history_store: Option<&HistoryStore>,
+    ) -> Result<ApprovalDisplayInfo, ApprovalModelError> {
+        let mut candidate = self
+            .requests
+            .get(approval_id)
+            .ok_or_else(|| ApprovalModelError::UnknownApprovalId {
                 approval_id: approval_id.to_string(),
+            })?
+            .clone();
+
+        match candidate.deny(now_ms, note) {
+            Ok(()) => {
+                if let Some(store) = history_store {
+                    let entry = build_masked_audit_entry(
+                        "aud_deny",
+                        &candidate.run_id,
+                        candidate.step_index,
+                        &candidate.raw_command,
+                        candidate.evaluation.action,
+                        candidate
+                            .decision_note
+                            .as_deref()
+                            .unwrap_or("User denied single step (unexecuted)"),
+                        AuditApprovalVocabulary::Denied,
+                        now_ms,
+                    );
+                    store
+                        .insert_audit_entry(&entry)
+                        .map_err(|reason| ApprovalModelError::AuditLogWriteFailed { reason })?;
+                }
+                let display = candidate.to_display_info();
+                self.requests.insert(approval_id.to_string(), candidate);
+                Ok(display)
             }
-        })?;
-        Ok(req.to_display_info())
+            Err(err @ ApprovalModelError::RequestTimedOut { .. }) => {
+                if let Some(store) = history_store {
+                    let entry = build_masked_audit_entry(
+                        "aud_to",
+                        &candidate.run_id,
+                        candidate.step_index,
+                        &candidate.raw_command,
+                        candidate.evaluation.action,
+                        &format!("Approval timed out before deny at {}ms", now_ms),
+                        AuditApprovalVocabulary::Timeout,
+                        now_ms,
+                    );
+                    store
+                        .insert_audit_entry(&entry)
+                        .map_err(|reason| ApprovalModelError::AuditLogWriteFailed { reason })?;
+                }
+                self.requests.insert(approval_id.to_string(), candidate);
+                self.issued_tickets.remove(approval_id);
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Consumes a Rust-held single-use `ApprovalTicket` from `issued_tickets` as the sole
@@ -1211,30 +1447,73 @@ impl ApprovalRegistry {
         now_ms: i64,
         ctx: &AgentNormalizationContext<'_>,
     ) -> Result<Phase7ApprovedExecutionPermit, ApprovalModelError> {
-        let req = self.requests.get_mut(approval_id).ok_or_else(|| {
-            ApprovalModelError::UnknownApprovalId {
-                approval_id: approval_id.to_string(),
-            }
-        })?;
+        self.consume_issued_ticket_for_phase7_with_audit(
+            approval_id,
+            expected_run_id,
+            expected_step_index,
+            expected_raw_command,
+            now_ms,
+            ctx,
+            None,
+        )
+    }
 
-        if req.executed || req.state == ApprovalState::Consumed {
+    /// Transactionally consumes a Rust-held single-use `ApprovalTicket` and records the audit row
+    /// (`approved` / `timeout`) before committing `Consumed` state and removing the ticket.
+    #[allow(clippy::too_many_arguments)]
+    pub fn consume_issued_ticket_for_phase7_with_audit(
+        &mut self,
+        approval_id: &str,
+        expected_run_id: &str,
+        expected_step_index: u32,
+        expected_raw_command: &str,
+        now_ms: i64,
+        ctx: &AgentNormalizationContext<'_>,
+        history_store: Option<&HistoryStore>,
+    ) -> Result<Phase7ApprovedExecutionPermit, ApprovalModelError> {
+        let mut candidate = self
+            .requests
+            .get(approval_id)
+            .ok_or_else(|| ApprovalModelError::UnknownApprovalId {
+                approval_id: approval_id.to_string(),
+            })?
+            .clone();
+
+        if candidate.executed || candidate.state == ApprovalState::Consumed {
             self.issued_tickets.remove(approval_id);
             return Err(ApprovalModelError::TicketAlreadyConsumed {
                 approval_id: approval_id.to_string(),
             });
         }
-        if req.expire_if_timed_out(now_ms) || req.state == ApprovalState::TimedOut {
+        if candidate.expire_if_timed_out(now_ms) || candidate.state == ApprovalState::TimedOut {
+            if let Some(store) = history_store {
+                let entry = build_masked_audit_entry(
+                    "aud_to",
+                    &candidate.run_id,
+                    candidate.step_index,
+                    &candidate.raw_command,
+                    candidate.evaluation.action,
+                    &format!("Approved ticket expired at {}ms before consumption", now_ms),
+                    AuditApprovalVocabulary::Timeout,
+                    now_ms,
+                );
+                store
+                    .insert_audit_entry(&entry)
+                    .map_err(|reason| ApprovalModelError::AuditLogWriteFailed { reason })?;
+            }
+            let expired_at_ms = candidate.expires_at_ms;
+            self.requests.insert(approval_id.to_string(), candidate);
             self.issued_tickets.remove(approval_id);
             return Err(ApprovalModelError::RequestTimedOut {
                 approval_id: approval_id.to_string(),
-                expired_at_ms: req.expires_at_ms,
+                expired_at_ms,
                 observed_at_ms: now_ms,
             });
         }
-        if req.state != ApprovalState::ApprovedNotExecuted {
+        if candidate.state != ApprovalState::ApprovedNotExecuted {
             return Err(ApprovalModelError::InvalidStateTransition {
                 approval_id: approval_id.to_string(),
-                current_state: req.state,
+                current_state: candidate.state,
                 attempted_action: "consume_ticket".to_string(),
             });
         }
@@ -1248,7 +1527,7 @@ impl ApprovalRegistry {
                 reason: "No Rust-issued approval ticket exists for this request".to_string(),
             })?;
 
-        match req.consume_ticket_with_context(
+        match candidate.consume_ticket_with_context(
             &ticket,
             expected_run_id,
             expected_step_index,
@@ -1257,27 +1536,247 @@ impl ApprovalRegistry {
             ctx,
         ) {
             Ok(()) => {
-                self.issued_tickets.remove(approval_id);
-                Ok(Phase7ApprovedExecutionPermit {
-                    approval_id: req.approval_id.clone(),
-                    run_id: req.run_id.clone(),
-                    step_index: req.step_index,
-                    cwd: req.cwd.clone(),
-                    raw_command: req.raw_command.clone(),
-                    verified_command_sha256: req.verified_command_sha256.clone(),
-                    pinned_workspace_anchor: req.pinned_workspace_anchor.clone(),
-                    pinned_cwd_anchor: req.pinned_cwd_anchor.clone(),
-                    pinned_executable_integrity: req.pinned_executable_integrity.clone(),
+                if let Some(store) = history_store {
+                    let entry = build_masked_audit_entry(
+                        "aud_consume",
+                        &candidate.run_id,
+                        candidate.step_index,
+                        &candidate.raw_command,
+                        candidate.evaluation.action,
+                        "Single-use ticket consumed for Phase 7 handoff (unexecuted)",
+                        AuditApprovalVocabulary::Approved,
+                        now_ms,
+                    );
+                    store
+                        .insert_audit_entry(&entry)
+                        .map_err(|reason| ApprovalModelError::AuditLogWriteFailed { reason })?;
+                }
+                let permit = Phase7ApprovedExecutionPermit {
+                    approval_id: candidate.approval_id.clone(),
+                    run_id: candidate.run_id.clone(),
+                    step_index: candidate.step_index,
+                    cwd: candidate.cwd.clone(),
+                    raw_command: candidate.raw_command.clone(),
+                    verified_command_sha256: candidate.verified_command_sha256.clone(),
+                    pinned_workspace_anchor: candidate.pinned_workspace_anchor.clone(),
+                    pinned_cwd_anchor: candidate.pinned_cwd_anchor.clone(),
+                    pinned_executable_integrity: candidate.pinned_executable_integrity.clone(),
                     consumed_at_ms: now_ms,
-                })
+                };
+                self.requests.insert(approval_id.to_string(), candidate);
+                self.issued_tickets.remove(approval_id);
+                Ok(permit)
             }
             Err(err @ ApprovalModelError::RequestTimedOut { .. }) => {
+                if let Some(store) = history_store {
+                    let entry = build_masked_audit_entry(
+                        "aud_to",
+                        &candidate.run_id,
+                        candidate.step_index,
+                        &candidate.raw_command,
+                        candidate.evaluation.action,
+                        &format!("Approved ticket expired at {}ms", now_ms),
+                        AuditApprovalVocabulary::Timeout,
+                        now_ms,
+                    );
+                    store
+                        .insert_audit_entry(&entry)
+                        .map_err(|reason| ApprovalModelError::AuditLogWriteFailed { reason })?;
+                }
+                self.requests.insert(approval_id.to_string(), candidate);
                 self.issued_tickets.remove(approval_id);
                 Err(err)
             }
             Err(err) => Err(err),
         }
     }
+}
+
+fn policy_action_str(action: AgentPolicyAction) -> &'static str {
+    match action {
+        AgentPolicyAction::AgentSafe => "AgentSafe",
+        AgentPolicyAction::AgentReview => "AgentReview",
+        AgentPolicyAction::AgentBlock => "AgentBlock",
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_masked_audit_entry(
+    id_prefix: &str,
+    run_id: &str,
+    step_index: u32,
+    raw_command: &str,
+    policy_action: AgentPolicyAction,
+    policy_reason: &str,
+    status: AuditApprovalVocabulary,
+    created_at_ms: i64,
+) -> AgentAuditEntry {
+    AgentAuditEntry {
+        id: format!("{}_{}", id_prefix, uuid::Uuid::new_v4().simple()),
+        run_id: run_id.to_string(),
+        step_index,
+        command_masked: mask_all(raw_command).masked_text,
+        policy_action: policy_action_str(policy_action).to_string(),
+        policy_reason: mask_all(policy_reason).masked_text,
+        approval_status: status.as_db_str().to_string(),
+        exit_code: None,
+        created_at: created_at_ms,
+    }
+}
+
+/// Persists Phase 4 delegation/aggregation outcomes (`auto`, `deferred`, `limit_stopped`,
+/// `blocked`, `awaiting_approval`) atomically into `agent_audit_log` (`Step 6.8`).
+pub fn record_phase4_outcome_audit(
+    delegation: &DelegationResult,
+    aggregated: Option<&AggregatedRunResult>,
+    history_store: &HistoryStore,
+    created_at_ms: i64,
+) -> Result<Vec<AgentAuditEntry>, ApprovalModelError> {
+    let mut entries: Vec<AgentAuditEntry> = Vec::new();
+
+    for rec in &delegation.step_records {
+        let mut safe_cmds = Vec::new();
+        for c in &rec.subagent_output.evaluated_commands {
+            if c.evaluation.action == AgentPolicyAction::AgentSafe {
+                safe_cmds.push(c);
+            }
+        }
+
+        if rec.execution_deferred && !safe_cmds.is_empty() {
+            for c in safe_cmds {
+                entries.push(build_masked_audit_entry(
+                    "aud_p4_def",
+                    &delegation.run_id,
+                    rec.step_index,
+                    &c.raw_command,
+                    AgentPolicyAction::AgentSafe,
+                    "Phase 4 execution_deferred (no Phase 7 executor attached; unexecuted)",
+                    AuditApprovalVocabulary::Deferred,
+                    created_at_ms,
+                ));
+            }
+        } else if rec.executed_agent_safe_commands > 0 {
+            for c in safe_cmds {
+                entries.push(build_masked_audit_entry(
+                    "aud_p4_auto",
+                    &delegation.run_id,
+                    rec.step_index,
+                    &c.raw_command,
+                    AgentPolicyAction::AgentSafe,
+                    &c.evaluation.reason,
+                    AuditApprovalVocabulary::Auto,
+                    created_at_ms,
+                ));
+            }
+        }
+    }
+
+    if let Some(agg) = aggregated {
+        if let Some(vocab) = AuditApprovalVocabulary::from_aggregated_outcome(&agg.outcome) {
+            match &agg.outcome {
+                AggregatedOutcomeStatus::StoppedStepLimitExceeded {
+                    actual_steps,
+                    max_steps,
+                } => {
+                    entries.push(build_masked_audit_entry(
+                        "aud_p4_lim",
+                        &delegation.run_id,
+                        *actual_steps as u32,
+                        "[delegation:step_limit_exceeded]",
+                        AgentPolicyAction::AgentReview,
+                        &format!(
+                            "Step limit exceeded ({}/{} steps)",
+                            actual_steps, max_steps
+                        ),
+                        vocab,
+                        created_at_ms,
+                    ));
+                }
+                AggregatedOutcomeStatus::StoppedReplanLimitExceeded {
+                    replans,
+                    max_replans,
+                } => {
+                    entries.push(build_masked_audit_entry(
+                        "aud_p4_lim",
+                        &delegation.run_id,
+                        delegation.total_steps_executed,
+                        "[delegation:replan_limit_exceeded]",
+                        AgentPolicyAction::AgentReview,
+                        &format!(
+                            "Replan limit exceeded ({}/{} replans)",
+                            replans, max_replans
+                        ),
+                        vocab,
+                        created_at_ms,
+                    ));
+                }
+                AggregatedOutcomeStatus::StoppedStepTimeout {
+                    step_index,
+                    timeout_secs,
+                } => {
+                    entries.push(build_masked_audit_entry(
+                        "aud_p4_lim",
+                        &delegation.run_id,
+                        *step_index,
+                        "[delegation:step_timeout]",
+                        AgentPolicyAction::AgentReview,
+                        &format!("Step #{} timed out after {}s", step_index, timeout_secs),
+                        vocab,
+                        created_at_ms,
+                    ));
+                }
+                AggregatedOutcomeStatus::StoppedBlockedByPolicy { step_index, reason } => {
+                    entries.push(build_masked_audit_entry(
+                        "aud_p4_blk",
+                        &delegation.run_id,
+                        *step_index,
+                        "[delegation:blocked_by_policy]",
+                        AgentPolicyAction::AgentBlock,
+                        reason,
+                        vocab,
+                        created_at_ms,
+                    ));
+                }
+                AggregatedOutcomeStatus::IncompleteAwaitingApproval { step_index } => {
+                    entries.push(build_masked_audit_entry(
+                        "aud_p4_wait",
+                        &delegation.run_id,
+                        *step_index,
+                        "[delegation:awaiting_approval]",
+                        AgentPolicyAction::AgentReview,
+                        &format!("Step #{} awaiting user approval", step_index),
+                        vocab,
+                        created_at_ms,
+                    ));
+                }
+                AggregatedOutcomeStatus::IncompleteExecutionDeferred {
+                    deferred_step_indices,
+                    deferred_command_count,
+                } if entries.iter().all(|e| e.approval_status != "deferred") => {
+                    let step_idx = deferred_step_indices.first().copied().unwrap_or(0);
+                    entries.push(build_masked_audit_entry(
+                        "aud_p4_def",
+                        &delegation.run_id,
+                        step_idx,
+                        "[delegation:execution_deferred]",
+                        AgentPolicyAction::AgentSafe,
+                        &format!(
+                            "{} AgentSafe command(s) deferred in steps {:?}",
+                            deferred_command_count, deferred_step_indices
+                        ),
+                        vocab,
+                        created_at_ms,
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    history_store
+        .insert_audit_entries_atomic(&entries)
+        .map_err(|reason| ApprovalModelError::AuditLogWriteFailed { reason })?;
+    Ok(entries)
 }
 
 /// Notice recorded when a Phase 4 stop boundary contains an `AgentBlock` command (never approvable).
@@ -2457,5 +2956,290 @@ mod tests {
         assert!(!snap_json.contains("issued_tickets"));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_step6_8_transactional_audit_logging_all_events_masking_and_rollback() {
+        use crate::agent::delegation::{DelegatedStepRecord, DelegationResult};
+        use crate::agent::result_aggregation::aggregate_delegation_result;
+        use crate::agent::task_planner::{
+            PlanLoopDecision, PlanStatus, PlanStepStatus, PlanStopReason, PlannedStep,
+            StepLimitCheck, TaskPlan,
+        };
+        use crate::agent::types::{
+            evaluate_phase4_command_gate, SubagentInput, SubagentOutput, SubagentRole,
+            SubagentStatus,
+        };
+
+        let store = HistoryStore::open_in_memory().unwrap();
+        assert_eq!(store.user_version().unwrap(), 2);
+
+        let mut registry = ApprovalRegistry::new();
+        let ctx = AgentNormalizationContext::with_workspace_and_cwd_paths(None, None, false);
+        let base_t = 1_766_000_000_000;
+        let fake_gh = format!("ghp_{}", "123456789abc".repeat(3));
+
+        let mk_params = |id: &str, step: u32, cmd: &str, timeout_ms: Option<i64>| ApprovalRequestParams {
+            approval_id: id.to_string(),
+            run_id: "run_s68".to_string(),
+            step_index: step,
+            session_id: "sess_s68".to_string(),
+            pane_id: None,
+            workspace_root: None,
+            cwd: "/tmp/ws_s68".to_string(),
+            raw_command: cmd.to_string(),
+            created_at_ms: base_t,
+            timeout_ms,
+        };
+
+        // 1. AgentSafe -> 'auto' (masked)
+        registry
+            .submit_step_command_with_audit(
+                mk_params("apr_s68_safe", 1, &format!("grep '{fake_gh}' Cargo.toml"), None),
+                &ctx,
+                Some(&store),
+            )
+            .unwrap();
+
+        // 2. AgentBlock -> 'blocked' (masked)
+        registry
+            .submit_step_command_with_audit(
+                mk_params("apr_s68_blk", 2, &format!("rm -rf /tmp/{fake_gh}"), None),
+                &ctx,
+                Some(&store),
+            )
+            .unwrap();
+
+        // 3. AgentReview -> 'awaiting_approval', then 'approved', then consume ticket -> 'approved'
+        let cmd_with_secret = format!("cargo test -- {fake_gh}");
+        registry
+            .submit_step_command_with_audit(
+                mk_params("apr_s68_rev", 3, &cmd_with_secret, None),
+                &ctx,
+                Some(&store),
+            )
+            .unwrap();
+        registry
+            .approve_single_step_display_with_audit(
+                "apr_s68_rev",
+                base_t + 10,
+                None,
+                &ctx,
+                Some(&store),
+            )
+            .unwrap();
+        registry
+            .consume_issued_ticket_for_phase7_with_audit(
+                "apr_s68_rev",
+                "run_s68",
+                3,
+                &cmd_with_secret,
+                base_t + 20,
+                &ctx,
+                Some(&store),
+            )
+            .unwrap();
+
+        // 4. Deny -> 'denied'
+        registry
+            .submit_step_command_with_audit(
+                mk_params("apr_s68_deny", 4, "npm run build", None),
+                &ctx,
+                Some(&store),
+            )
+            .unwrap();
+        registry
+            .deny_single_step_display_with_audit("apr_s68_deny", base_t + 30, None, Some(&store))
+            .unwrap();
+
+        // 5. Sweep timeout -> 'timeout'
+        registry
+            .submit_step_command_with_audit(
+                mk_params("apr_s68_to", 5, "git push", Some(1_000)),
+                &ctx,
+                Some(&store),
+            )
+            .unwrap();
+        let swept = registry
+            .sweep_timeouts_with_audit(base_t + 2_000, Some(&store))
+            .unwrap();
+        assert_eq!(swept, 1);
+        assert_eq!(
+            registry.get("apr_s68_to").unwrap().state,
+            ApprovalState::TimedOut
+        );
+
+        // 6. Phase 4 Delegation / Aggregation -> 'deferred' & 'limit_stopped'
+        let safe_eval_cmd = evaluate_phase4_command_gate("/usr/bin/ls -la", None);
+        let step1 = PlannedStep {
+            step_index: 1,
+            role: SubagentRole::Execution,
+            objective: "Run ls".to_string(),
+            inputs: vec![],
+            expected_output: "listing".to_string(),
+            evaluated_commands: vec![safe_eval_cmd.clone()],
+            gate: PlannedStepGate::AllowedAgentSafe,
+            status: PlanStepStatus::Completed,
+            gate_note: None,
+        };
+        let plan = TaskPlan {
+            revision: 1,
+            goal_summary: "Deferred + limit stop audit".to_string(),
+            status: PlanStatus::Stopped,
+            stop_reason: Some(PlanStopReason::StepLimitExceeded {
+                actual_steps: 20,
+                max_steps: 20,
+            }),
+            step_limit: StepLimitCheck {
+                max_steps: 20,
+                actual_steps: 20,
+                exceeded: true,
+            },
+            steps: vec![step1],
+        };
+        let delegation = DelegationResult {
+            run_id: "run_s68".to_string(),
+            final_status: PlanStatus::Stopped,
+            stop_reason: plan.stop_reason.clone(),
+            final_plan: plan.clone(),
+            plan_revisions: vec![plan],
+            step_records: vec![DelegatedStepRecord {
+                revision: 1,
+                step_index: 1,
+                role: SubagentRole::Execution,
+                subagent_input: SubagentInput {
+                    delegation_id: "del-s68".to_string(),
+                    run_id: "run_s68".to_string(),
+                    step_index: 1,
+                    role: SubagentRole::Execution,
+                    objective: "Run ls".to_string(),
+                    session_id: "sess_s68".to_string(),
+                    pane_id: None,
+                    workspace_root: None,
+                    constraints: vec![],
+                    untrusted_context: None,
+                },
+                subagent_output: SubagentOutput {
+                    delegation_id: "del-s68".to_string(),
+                    role: SubagentRole::Execution,
+                    status: SubagentStatus::Completed,
+                    summary: "deferred".to_string(),
+                    findings: vec![],
+                    evaluated_commands: vec![safe_eval_cmd],
+                    blocking_reason: None,
+                },
+                step_status: PlanStepStatus::Completed,
+                timed_out: false,
+                execution_deferred: true,
+                executed_agent_safe_commands: 0,
+                duration_ms: 0,
+                review_verdict: None,
+                loop_decision: Some(PlanLoopDecision::Continue),
+            }],
+            total_steps_executed: 1,
+            replans_used: 0,
+            latest_investigation: None,
+            latest_analysis: None,
+            latest_review: None,
+            step_logs_for_sliding_window: vec![],
+            older_step_summaries: vec![],
+        };
+        let aggregated = aggregate_delegation_result(&delegation);
+        record_phase4_outcome_audit(&delegation, Some(&aggregated), &store, base_t + 3_000).unwrap();
+
+        let entries = store.query_audit_entries(Some("run_s68"), None).unwrap();
+        let statuses: HashSet<&str> = entries
+            .iter()
+            .map(|e| e.approval_status.as_str())
+            .collect();
+        for expected in [
+            "auto",
+            "awaiting_approval",
+            "approved",
+            "denied",
+            "timeout",
+            "blocked",
+            "deferred",
+            "limit_stopped",
+        ] {
+            assert!(
+                statuses.contains(expected),
+                "Missing audit status '{}'; got {:?}",
+                expected,
+                statuses
+            );
+        }
+        // Verify Rust SecretMasker masked secrets in ALL audit entries
+        for entry in &entries {
+            assert!(!entry.command_masked.contains(&fake_gh));
+            assert!(!entry.policy_reason.contains(&fake_gh));
+        }
+
+        // 7. Transactional consistency on DB failure: NO split-brain state transitions!
+        let pre_count = entries.len();
+        registry
+            .submit_step_command_with_audit(
+                mk_params("apr_s68_tx_ok", 6, "cargo check", None),
+                &ctx,
+                Some(&store),
+            )
+            .unwrap();
+        assert_eq!(
+            registry.get("apr_s68_tx_ok").unwrap().state,
+            ApprovalState::Pending
+        );
+
+        store.debug_set_fail_audit_inserts(true);
+
+        // 7a. Submitting new Pending request fails audit insert -> NOT added to registry
+        let err_sub = registry
+            .submit_step_command_with_audit(
+                mk_params("apr_s68_tx_fail", 7, "make", None),
+                &ctx,
+                Some(&store),
+            )
+            .unwrap_err();
+        assert!(matches!(err_sub, ApprovalModelError::AuditLogWriteFailed { .. }));
+        assert!(registry.get("apr_s68_tx_fail").is_none());
+
+        // 7b. Approving Pending request fails audit insert -> state stays Pending, NO ticket minted!
+        let err_apr = registry
+            .approve_single_step_display_with_audit(
+                "apr_s68_tx_ok",
+                base_t + 4_000,
+                None,
+                &ctx,
+                Some(&store),
+            )
+            .unwrap_err();
+        assert!(matches!(err_apr, ApprovalModelError::AuditLogWriteFailed { .. }));
+        assert_eq!(
+            registry.get("apr_s68_tx_ok").unwrap().state,
+            ApprovalState::Pending
+        );
+        assert!(!registry.issued_tickets.contains_key("apr_s68_tx_ok"));
+
+        // 7c. Denying Pending request fails audit insert -> state stays Pending!
+        let err_deny = registry
+            .deny_single_step_display_with_audit(
+                "apr_s68_tx_ok",
+                base_t + 4_001,
+                None,
+                Some(&store),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err_deny,
+            ApprovalModelError::AuditLogWriteFailed { .. }
+        ));
+        assert_eq!(
+            registry.get("apr_s68_tx_ok").unwrap().state,
+            ApprovalState::Pending
+        );
+
+        store.debug_set_fail_audit_inserts(false);
+        let after_entries = store.query_audit_entries(Some("run_s68"), None).unwrap();
+        // Only the one successful `apr_s68_tx_ok` await row was added (+1 over pre_count)
+        assert_eq!(after_entries.len(), pre_count + 1);
     }
 }

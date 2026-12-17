@@ -724,7 +724,7 @@ fn agent_create_approval_request(
         .lock()
         .map_err(|_| "Approval registry lock poisoned".to_string())?;
     registry
-        .submit_step_command(
+        .submit_step_command_with_audit(
             ApprovalRequestParams {
                 approval_id,
                 run_id,
@@ -738,6 +738,7 @@ fn agent_create_approval_request(
                 timeout_ms,
             },
             &ctx,
+            Some(&state.history_store),
         )
         .map_err(|e| format!("{:?}", e))
 }
@@ -752,7 +753,9 @@ fn agent_list_approval_items(
         .approval_registry
         .lock()
         .map_err(|_| "Approval registry lock poisoned".to_string())?;
-    Ok(registry.list_snapshot(now_ms, run_id.as_deref()))
+    registry
+        .list_snapshot_with_audit(now_ms, run_id.as_deref(), Some(&state.history_store))
+        .map_err(|e| format!("{:?}", e))
 }
 
 #[tauri::command]
@@ -783,7 +786,13 @@ fn agent_approve_approval_request(
         false,
     );
     registry
-        .approve_single_step_display(&approval_id, now_ms, note, &ctx)
+        .approve_single_step_display_with_audit(
+            &approval_id,
+            now_ms,
+            note,
+            &ctx,
+            Some(&state.history_store),
+        )
         .map_err(|e| format!("{:?}", e))
 }
 
@@ -799,7 +808,7 @@ fn agent_deny_approval_request(
         .lock()
         .map_err(|_| "Approval registry lock poisoned".to_string())?;
     registry
-        .deny_single_step_display(&approval_id, now_ms, note)
+        .deny_single_step_display_with_audit(&approval_id, now_ms, note, Some(&state.history_store))
         .map_err(|e| format!("{:?}", e))
 }
 
