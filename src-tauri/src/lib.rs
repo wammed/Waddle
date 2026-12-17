@@ -14,6 +14,7 @@ pub mod pty;
 pub mod secret_masker;
 pub mod shell_integration;
 pub mod system;
+pub mod watchdog;
 
 use ai_backend::service::{
     check_ollama_status_for_config, edit_code_with_mode_and_backend, explain_error_with_backend,
