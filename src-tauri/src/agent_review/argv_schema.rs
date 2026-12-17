@@ -290,6 +290,9 @@ fn validate_cat(args: &[String]) -> Result<(), (String, &'static str)> {
                 validate_short_flag_cluster("cat", arg, SHORT, &[], "unsupported_flag")?;
             }
         } else {
+            if arg == "-" {
+                return Err(reject_unsupported_flag("cat", arg));
+            }
             path_count += 1;
         }
     }
@@ -380,6 +383,9 @@ fn validate_head_or_tail(args: &[String], is_tail: bool) -> Result<(), (String, 
                 validate_short_flag_cluster(cmd, arg, &['q', 'v', 'z'], &[], "unsupported_flag")?;
             }
         } else {
+            if arg == "-" {
+                return Err(reject_unsupported_flag(cmd, arg));
+            }
             path_count += 1;
         }
         i += 1;
@@ -415,6 +421,9 @@ fn validate_wc(args: &[String]) -> Result<(), (String, &'static str)> {
                 validate_short_flag_cluster("wc", arg, SHORT, &[], "unsupported_flag")?;
             }
         } else {
+            if arg == "-" {
+                return Err(reject_unsupported_flag("wc", arg));
+            }
             path_count += 1;
         }
     }
@@ -460,6 +469,9 @@ fn validate_file(args: &[String]) -> Result<(), (String, &'static str)> {
                 validate_short_flag_cluster("file", arg, SHORT, &['L'], "file_symlink_traversal")?;
             }
         } else {
+            if arg == "-" {
+                return Err(reject_unsupported_flag("file", arg));
+            }
             path_count += 1;
         }
     }
