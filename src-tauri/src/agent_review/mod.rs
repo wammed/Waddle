@@ -9,6 +9,8 @@
 //! No real command execution or approval UI is implemented in Step 6.1.
 
 pub mod approval;
+pub mod argv_schema;
+pub mod git_isolation;
 pub mod normalization;
 
 pub use approval::{
@@ -18,6 +20,13 @@ pub use approval::{
     AuditApprovalVocabulary, Phase4ApprovalExtraction, Phase4BlockedCommandNotice,
     SideEffectCategory, SideEffectRiskLevel, SideEffectSummary, DEFAULT_APPROVAL_TIMEOUT_MS,
     MAX_APPROVAL_TIMEOUT_MS,
+};
+pub use argv_schema::{
+    validate_command_argv_schema, CommandArgvSchemaDoc, ALLOWLIST_ARGV_SCHEMAS,
+};
+pub use git_isolation::{
+    build_isolated_git_env_for_workspace, inspect_git_config_text, is_dangerous_git_config_key,
+    verify_git_repo_isolation, AGENT_GIT_ISOLATION_ENV,
 };
 pub use normalization::{
     args_contain_path_candidates, build_normalized_command_string,

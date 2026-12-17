@@ -1,3 +1,5 @@
+use crate::agent_review::argv_schema::validate_command_argv_schema;
+use crate::agent_review::git_isolation::verify_git_repo_isolation;
 use crate::agent_review::normalization::{
     build_normalized_command_string, check_lexical_d_p0_08_block_targets,
     check_workspace_paths_d_p0_08, normalize_allowlisted_executable, verify_executable_unchanged,
@@ -726,9 +728,8 @@ impl CommandPolicy {
             }
         };
 
-        // 8. Command-specific argument / subcommand safety checks
-        if let Err((reason, pat)) =
-            validate_allowlisted_command_args(&norm_exec.command_name, &argv[1..])
+        // 8. Command-specific argv schema validation (Step 6.3)
+        if let Err((reason, pat)) = validate_command_argv_schema(&norm_exec.command_name, &argv[1..])
         {
             if let Some(block_eval) = check_d_p0_08_block_on_args(&argv[1..], ctx) {
                 return block_eval;
@@ -756,10 +757,22 @@ impl CommandPolicy {
             None
         };
 
-        let verified_paths = match check_workspace_paths_d_p0_08(&argv[1..], active_anchor) {
+        let mut verified_paths = match check_workspace_paths_d_p0_08(&argv[1..], active_anchor) {
             Ok(records) => records,
             Err(err) => return path_error_to_agent_eval(err),
         };
+
+        // 9b. Git repository isolation verification (Step 6.3):
+        // When `git` runs inside an anchored workspace on disk, verify `.git` boundary and
+        // inspect `.git/config` via openat + O_NOFOLLOW, pinning `.git/config` against TOCTOU.
+        if norm_exec.command_name == "git" {
+            if let Some(anchor) = active_anchor {
+                match verify_git_repo_isolation(anchor) {
+                    Ok(git_cfg_record) => verified_paths.push(git_cfg_record),
+                    Err((reason, pat)) => return agent_review(&reason, Some(pat), None),
+                }
+            }
+        }
 
         let normalized_command =
             build_normalized_command_string(trimmed, &norm_exec.resolved_path);
@@ -1436,9 +1449,22 @@ fn parse_strict_agent_argv(cmd: &str) -> Result<Vec<String>, String> {
                 let start = i;
                 let rest = &cmd[start..];
                 let mut token_end = start;
+                let allow_eq = !argv.is_empty() && rest.starts_with("--");
+                let mut eq_count = 0usize;
                 for (offset, ch) in rest.char_indices() {
                     if ch == ' ' {
                         break;
+                    }
+                    if ch == '=' && allow_eq {
+                        eq_count += 1;
+                        if eq_count > 1 || offset <= 2 {
+                            return Err(format!(
+                                "Character '{}' is outside UnquotedSafeToken grammar (D-P0-06)",
+                                ch
+                            ));
+                        }
+                        token_end = start + offset + ch.len_utf8();
+                        continue;
                     }
                     if !is_unquoted_safe_char(ch) {
                         return Err(format!(
@@ -1449,8 +1475,8 @@ fn parse_strict_agent_argv(cmd: &str) -> Result<Vec<String>, String> {
                     token_end = start + offset + ch.len_utf8();
                 }
                 let token = &cmd[start..token_end];
-                if token.is_empty() {
-                    return Err("Empty token".to_string());
+                if token.is_empty() || token.ends_with('=') {
+                    return Err("Empty token or trailing '=' outside D-P0-06 grammar".to_string());
                 }
                 argv.push(token.to_string());
                 i = token_end;
@@ -1464,162 +1490,7 @@ fn parse_strict_agent_argv(cmd: &str) -> Result<Vec<String>, String> {
 // Executable resolution and workspace path normalization are handled by
 // `crate::agent_review::normalization` (Step 6.2).
 
-fn validate_allowlisted_command_args(
-    exec_name: &str,
-    args: &[String],
-) -> Result<(), (String, &'static str)> {
-    match exec_name {
-        "pwd" => {
-            if !args.is_empty() && !(args.len() == 1 && (args[0] == "-L" || args[0] == "-P")) {
-                return Err((
-                    "Unsupported argument for read-only 'pwd'".to_string(),
-                    "unsupported_flag",
-                ));
-            }
-        }
-        "rg" => {
-            for arg in args {
-                if arg == "--" {
-                    break;
-                }
-                if arg == "--pre"
-                    || arg.starts_with("--pre=")
-                    || arg == "--pre-glob"
-                    || arg.starts_with("--pre-glob=")
-                    || arg == "--hostname-bin"
-                    || arg.starts_with("--hostname-bin=")
-                    || arg == "--hyperlink-format"
-                    || arg.starts_with("--hyperlink-format=")
-                {
-                    return Err((
-                        format!(
-                            "External-program option '{}' on 'rg' requires approval",
-                            arg
-                        ),
-                        "rg_external_exec_flag",
-                    ));
-                }
-                if arg == "--follow"
-                    || arg == "--search-zip"
-                    || (!arg.starts_with("--")
-                        && arg.starts_with('-')
-                        && (arg[1..].contains('L') || arg[1..].contains('z')))
-                {
-                    return Err((
-                        format!(
-                            "Unsafe traversal/filter flag '{}' on 'rg' requires approval",
-                            arg
-                        ),
-                        "rg_unsafe_flag",
-                    ));
-                }
-            }
-        }
-        "grep" => {
-            for arg in args {
-                if arg == "--" {
-                    break;
-                }
-                if arg == "--dereference-recursive"
-                    || (!arg.starts_with("--") && arg.starts_with('-') && arg[1..].contains('R'))
-                {
-                    return Err((
-                        "Symlink-following recursive grep '-R' requires approval (D-P0-08)"
-                            .to_string(),
-                        "grep_symlink_traversal",
-                    ));
-                }
-            }
-        }
-        "find" => {
-            for arg in args {
-                if matches!(arg.as_str(), "-L" | "-H" | "-follow") {
-                    return Err((
-                        format!(
-                            "Symlink-following find flag '{}' requires approval (D-P0-08)",
-                            arg
-                        ),
-                        "find_symlink_traversal",
-                    ));
-                }
-            }
-        }
-        "git" => {
-            let Some(subcmd) = args.first() else {
-                return Err(("Missing git subcommand".to_string(), "git_missing_subcmd"));
-            };
-            if subcmd.starts_with('-') {
-                return Err((
-                    format!(
-                        "Pre-subcommand git option '{}' may alter external helpers/config and requires approval",
-                        subcmd
-                    ),
-                    "git_global_option",
-                ));
-            }
-            if !matches!(
-                subcmd.as_str(),
-                "status" | "log" | "diff" | "show" | "branch" | "rev-parse"
-            ) {
-                return Err((
-                    format!("Git subcommand '{}' is not in read-only allowlist", subcmd),
-                    "git_non_readonly_subcmd",
-                ));
-            }
-            for arg in &args[1..] {
-                if arg == "--" {
-                    break;
-                }
-                if arg == "--ext-diff"
-                    || arg == "--textconv"
-                    || arg == "--output"
-                    || arg.starts_with("--output=")
-                    || arg == "-o"
-                    || arg == "--exec"
-                    || arg.starts_with("--exec=")
-                    || arg == "--upload-pack"
-                    || arg.starts_with("--upload-pack=")
-                    || arg == "--receive-pack"
-                    || arg.starts_with("--receive-pack=")
-                {
-                    return Err((
-                        format!(
-                            "Git option '{}' may invoke external tools or write output and requires approval",
-                            arg
-                        ),
-                        "git_external_exec_flag",
-                    ));
-                }
-            }
-            if subcmd == "branch" {
-                for arg in &args[1..] {
-                    if !matches!(
-                        arg.as_str(),
-                        "-a" | "--all"
-                            | "-r"
-                            | "--remotes"
-                            | "-v"
-                            | "-vv"
-                            | "--verbose"
-                            | "-l"
-                            | "--list"
-                            | "--show-current"
-                            | "--merged"
-                            | "--no-merged"
-                    ) {
-                        return Err((
-                            format!("Git branch argument '{}' requires approval", arg),
-                            "git_branch_mutating_or_unknown",
-                        ));
-                    }
-                }
-            }
-        }
-        _ => {}
-    }
-
-    Ok(())
-}
+// Command-specific argv schemas are defined in `crate::agent_review::argv_schema` (Step 6.3).
 
 // Workspace path traversal and boundary verification are handled by
 // `crate::agent_review::normalization::check_workspace_paths_d_p0_08` (Step 6.2).
@@ -2311,6 +2182,19 @@ mod tests {
             "grep \"a|b\" src/",
             "cat '日本語 ファイル.txt'",
             "grep \"\" '' Cargo.toml",
+            "ls --color=never --sort=time -lh",
+            "head --lines=20 Cargo.toml",
+            "tail -n +5 Cargo.toml",
+            "wc -lw Cargo.toml",
+            "file --brief Cargo.toml",
+            "stat -t Cargo.toml",
+            "which -a ls",
+            "rg --max-count=5 --smart-case 'fn ' src/",
+            "grep '--include=*.rs' -rn TODO .",
+            "git log --format=oneline -n 5",
+            "git diff --stat --no-ext-diff HEAD",
+            "git show --oneline --no-patch HEAD",
+            "git rev-parse --abbrev-ref HEAD",
         ];
 
         for cmd in cmds {
