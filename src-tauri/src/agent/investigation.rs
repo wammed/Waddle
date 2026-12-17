@@ -9,6 +9,10 @@ use crate::agent::types::{
     ModelTarget, Phase4ExecutionGate, SubagentInput, SubagentOutput, SubagentRole, SubagentStatus,
     UntrustedDataEnvelope, UntrustedDataSource,
 };
+use crate::agent_review::normalization::{
+    read_verified_workspace_directory_nofollow, read_verified_workspace_file_nofollow,
+    AgentNormalizationContext, CwdAnchor, ExecutableResolutionConfig, WorkspaceAnchor,
+};
 use crate::ai_backend::budget::BudgetAllocation;
 use crate::ai_backend::capabilities::{
     execute_structured_with_capabilities_and_validator, PipelineExecutionMode, ToolExpectation,
@@ -18,14 +22,12 @@ use crate::ai_backend::types::{BackendCapabilities, ChatCompletionRequest, Respo
 use crate::ai_backend::{AiBackend, CapabilityRegistry};
 use crate::command_policy::AgentPolicyAction;
 use crate::execution_types::CommandResult;
-use crate::fs_ops::{read_directory, resolve_canonical_path, validate_safe_read};
 use crate::history_store::{AiHistoryContext, HistoryStore};
 use crate::project_rules::load_project_rules_with_lang;
 use crate::secret_masker::{mask_all, normalize_terminal_output};
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
-use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 /// Maximum bytes read from a single workspace file during read-only investigation.
 pub const MAX_INVESTIGATION_FILE_BYTES: usize = 32 * 1024;
@@ -370,66 +372,129 @@ pub async fn run_investigation(
         });
     }
 
-    // 1. Gather read-only evidence from Rust internal readers (files, dirs, history, rules)
+    // 1. Anchor workspace_root & CWD under D-P0-08 / Step 6.4 and gather read-only evidence
+    // strictly through openat + O_NOFOLLOW FD readers (eliminating path-based TOCTOU).
+    let anchored_ws: Result<Option<WorkspaceAnchor>, String> = match workspace_path.as_deref() {
+        Some(ws) => match WorkspaceAnchor::pin(ws) {
+            Ok(anchor) => Ok(Some(anchor)),
+            Err(err) => {
+                let (_, reason, _) = err.into_action_reason_pattern();
+                Err(format!("EACCES: {reason}"))
+            }
+        },
+        None => Ok(None),
+    };
+
+    let raw_cwd_path = input
+        .cwd
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(Path::new);
+    let anchored_cwd: Result<Option<CwdAnchor>, String> = match (&anchored_ws, raw_cwd_path) {
+        (Ok(Some(ws_a)), Some(cwd_p)) => match CwdAnchor::pin_under_workspace(ws_a, cwd_p) {
+            Ok(ca) => Ok(Some(ca)),
+            Err(err) => {
+                let (_, reason, _) = err.into_action_reason_pattern();
+                Err(format!("EACCES: {reason}"))
+            }
+        },
+        (Ok(Some(_)), None) => Ok(None),
+        (Ok(None), Some(cwd_p)) => Err(format!(
+            "EACCES: CWD '{}' without bound workspace_root is forbidden",
+            cwd_p.display()
+        )),
+        (Ok(None), None) => Ok(None),
+        (Err(e), _) => Err(e.clone()),
+    };
+
     let mut artifacts: Vec<CollectedReadOnlyArtifact> = Vec::new();
 
     for file_path in &input.target_files {
         artifacts.push(read_safe_investigation_file(
             file_path,
-            workspace_path.as_deref(),
+            anchored_ws.as_ref().ok().and_then(|o| o.as_ref()),
+            anchored_cwd.as_ref().ok().and_then(|o| o.as_ref()),
+            anchored_ws
+                .as_ref()
+                .err()
+                .or_else(|| anchored_cwd.as_ref().err())
+                .map(String::as_str),
         ));
     }
 
     for dir_path in &input.target_directories {
         artifacts.push(read_safe_investigation_directory(
             dir_path,
-            workspace_path.as_deref(),
+            anchored_ws.as_ref().ok().and_then(|o| o.as_ref()),
+            anchored_cwd.as_ref().ok().and_then(|o| o.as_ref()),
+            anchored_ws
+                .as_ref()
+                .err()
+                .or_else(|| anchored_cwd.as_ref().err())
+                .map(String::as_str),
         ));
     }
 
     // 2. Optionally run ONLY pre-verified AgentSafeCommands through the Phase 7 executor boundary
     let mut executed_agent_safe_count = 0usize;
     if let Some(executor) = safe_executor {
-        for eval_cmd in &input.evaluated_commands {
-            if let Some(safe_cmd) = eval_cmd
-                .clone()
-                .into_agent_safe_for_workspace(workspace_path.as_deref())
-            {
-                let effective_cwd = input
-                    .cwd
-                    .as_deref()
-                    .or(input.subagent_input.workspace_root.as_deref());
-                match executor
-                    .execute_agent_safe(
-                        &safe_cmd,
-                        &input.subagent_input.session_id,
-                        &input.subagent_input.run_id,
-                        input.subagent_input.step_index,
-                        effective_cwd,
-                    )
-                    .await
-                {
-                    Ok(cmd_res) => {
-                        executed_agent_safe_count += 1;
-                        let (normalized, norm_trunc) =
-                            normalize_terminal_output(&cmd_res.output_masked);
-                        let masked = mask_all(&normalized).masked_text;
-                        let (excerpt, exp_trunc) =
-                            compress_excerpt_head_tail(&masked, MAX_INVESTIGATION_EXCERPT_CHARS);
-                        artifacts.push(CollectedReadOnlyArtifact {
-                            source_kind: "agent_safe_command_output".to_string(),
-                            source_label: safe_cmd.as_str().to_string(),
-                            masked_excerpt: excerpt,
-                            truncated: cmd_res.output_truncated || norm_trunc || exp_trunc,
-                        });
-                    }
-                    Err(err) => {
-                        artifacts.push(CollectedReadOnlyArtifact {
-                            source_kind: "agent_safe_command_error".to_string(),
-                            source_label: safe_cmd.as_str().to_string(),
-                            masked_excerpt: mask_all(&err).masked_text,
-                            truncated: false,
-                        });
+        let exec_cfg = ExecutableResolutionConfig::from_env(false);
+        let cmd_ctx = match (
+            anchored_ws.as_ref().ok().and_then(|o| o.as_ref()),
+            anchored_cwd.as_ref().ok().and_then(|o| o.as_ref()),
+        ) {
+            (Some(ws_a), Some(cwd_a)) => {
+                Some(AgentNormalizationContext::with_workspace_and_cwd(ws_a, cwd_a, exec_cfg))
+            }
+            (Some(ws_a), None) => Some(AgentNormalizationContext::with_anchor(ws_a, exec_cfg)),
+            _ if anchored_ws.is_err() || anchored_cwd.is_err() => None,
+            _ => Some(AgentNormalizationContext::with_workspace_and_cwd_paths(
+                workspace_path.as_deref(),
+                raw_cwd_path,
+                false,
+            )),
+        };
+
+        if let Some(norm_ctx) = cmd_ctx {
+            for eval_cmd in &input.evaluated_commands {
+                if let Some(safe_cmd) = eval_cmd.clone().into_agent_safe_with_context(&norm_ctx) {
+                    let effective_cwd = input
+                        .cwd
+                        .as_deref()
+                        .or(input.subagent_input.workspace_root.as_deref());
+                    match executor
+                        .execute_agent_safe(
+                            &safe_cmd,
+                            &input.subagent_input.session_id,
+                            &input.subagent_input.run_id,
+                            input.subagent_input.step_index,
+                            effective_cwd,
+                        )
+                        .await
+                    {
+                        Ok(cmd_res) => {
+                            executed_agent_safe_count += 1;
+                            let (normalized, norm_trunc) =
+                                normalize_terminal_output(&cmd_res.output_masked);
+                            let masked = mask_all(&normalized).masked_text;
+                            let (excerpt, exp_trunc) =
+                                compress_excerpt_head_tail(&masked, MAX_INVESTIGATION_EXCERPT_CHARS);
+                            artifacts.push(CollectedReadOnlyArtifact {
+                                source_kind: "agent_safe_command_output".to_string(),
+                                source_label: safe_cmd.as_str().to_string(),
+                                masked_excerpt: excerpt,
+                                truncated: cmd_res.output_truncated || norm_trunc || exp_trunc,
+                            });
+                        }
+                        Err(err) => {
+                            artifacts.push(CollectedReadOnlyArtifact {
+                                source_kind: "agent_safe_command_error".to_string(),
+                                source_label: safe_cmd.as_str().to_string(),
+                                masked_excerpt: mask_all(&err).masked_text,
+                                truncated: false,
+                            });
+                        }
                     }
                 }
             }
@@ -448,11 +513,30 @@ pub async fn run_investigation(
         (None, None) => None,
     };
 
-    let project_rules = input
-        .cwd
-        .as_deref()
-        .or(input.subagent_input.workspace_root.as_deref())
-        .and_then(|dir| load_project_rules_with_lang(dir, input.language.as_deref()));
+    let project_rules = if anchored_ws.is_err() || anchored_cwd.is_err() {
+        None
+    } else {
+        anchored_cwd
+            .as_ref()
+            .ok()
+            .and_then(|o| o.as_ref())
+            .map(|c| c.canonical_path.to_string_lossy().into_owned())
+            .or_else(|| {
+                anchored_ws
+                    .as_ref()
+                    .ok()
+                    .and_then(|o| o.as_ref())
+                    .map(|w| w.canonical_path.to_string_lossy().into_owned())
+            })
+            .or_else(|| {
+                input
+                    .cwd
+                    .as_deref()
+                    .or(input.subagent_input.workspace_root.as_deref())
+                    .map(str::to_string)
+            })
+            .and_then(|dir| load_project_rules_with_lang(&dir, input.language.as_deref()))
+    };
 
     // 4. Assemble prompt context with D-C10 untrusted JSON isolation & §6.4 token budget
     let untrusted_evidence =
@@ -550,13 +634,43 @@ pub async fn run_investigation(
 
 fn read_safe_investigation_file(
     raw_path: &str,
-    workspace_root: Option<&Path>,
+    workspace_anchor: Option<&WorkspaceAnchor>,
+    cwd_anchor: Option<&CwdAnchor>,
+    anchor_err: Option<&str>,
 ) -> CollectedReadOnlyArtifact {
-    let candidate = match resolve_safe_read_target(raw_path, workspace_root) {
-        Ok(p) => p,
+    if let Some(err) = anchor_err {
+        return CollectedReadOnlyArtifact {
+            source_kind: "file_read_denied".to_string(),
+            source_label: raw_path.to_string(),
+            masked_excerpt: err.to_string(),
+            truncated: false,
+        };
+    }
+    let Some(ws_anchor) = workspace_anchor else {
+        return CollectedReadOnlyArtifact {
+            source_kind: "file_read_denied".to_string(),
+            source_label: raw_path.to_string(),
+            masked_excerpt: "EACCES: File read without bound workspace_root is forbidden"
+                .to_string(),
+            truncated: false,
+        };
+    };
+
+    let (slice, byte_truncated) = match read_verified_workspace_file_nofollow(
+        ws_anchor,
+        cwd_anchor,
+        raw_path,
+        MAX_INVESTIGATION_FILE_BYTES,
+    ) {
+        Ok(res) => res,
         Err(reason) => {
+            let source_kind = if reason.starts_with("EACCES:") || reason.starts_with("Empty") {
+                "file_read_denied"
+            } else {
+                "file_read_error"
+            };
             return CollectedReadOnlyArtifact {
-                source_kind: "file_read_denied".to_string(),
+                source_kind: source_kind.to_string(),
                 source_label: raw_path.to_string(),
                 masked_excerpt: reason,
                 truncated: false,
@@ -564,45 +678,7 @@ fn read_safe_investigation_file(
         }
     };
 
-    if let Err(reason) = validate_safe_read(&candidate) {
-        return CollectedReadOnlyArtifact {
-            source_kind: "file_read_denied".to_string(),
-            source_label: raw_path.to_string(),
-            masked_excerpt: reason,
-            truncated: false,
-        };
-    }
-
-    if is_sensitive_filename(&candidate) {
-        return CollectedReadOnlyArtifact {
-            source_kind: "file_read_denied".to_string(),
-            source_label: raw_path.to_string(),
-            masked_excerpt: "EACCES: Sensitive credential/env file read is restricted in AgentSafe investigation".to_string(),
-            truncated: false,
-        };
-    }
-
-    let raw_bytes = match fs::read(&candidate) {
-        Ok(bytes) => bytes,
-        Err(e) => {
-            return CollectedReadOnlyArtifact {
-                source_kind: "file_read_error".to_string(),
-                source_label: raw_path.to_string(),
-                masked_excerpt: format!("Failed to read file: {e}"),
-                truncated: false,
-            };
-        }
-    };
-
-    let mut byte_truncated = false;
-    let slice = if raw_bytes.len() > MAX_INVESTIGATION_FILE_BYTES {
-        byte_truncated = true;
-        &raw_bytes[..MAX_INVESTIGATION_FILE_BYTES]
-    } else {
-        &raw_bytes[..]
-    };
-
-    let raw_text = String::from_utf8_lossy(slice);
+    let raw_text = String::from_utf8_lossy(&slice);
     let (normalized, norm_trunc) = normalize_terminal_output(&raw_text);
     let masked = mask_all(&normalized).masked_text;
     let (excerpt, exp_trunc) = compress_excerpt_head_tail(&masked, MAX_INVESTIGATION_EXCERPT_CHARS);
@@ -617,28 +693,37 @@ fn read_safe_investigation_file(
 
 fn read_safe_investigation_directory(
     raw_path: &str,
-    workspace_root: Option<&Path>,
+    workspace_anchor: Option<&WorkspaceAnchor>,
+    cwd_anchor: Option<&CwdAnchor>,
+    anchor_err: Option<&str>,
 ) -> CollectedReadOnlyArtifact {
-    let candidate = match resolve_safe_read_target(raw_path, workspace_root) {
-        Ok(p) => p,
-        Err(reason) => {
-            return CollectedReadOnlyArtifact {
-                source_kind: "directory_read_denied".to_string(),
-                source_label: raw_path.to_string(),
-                masked_excerpt: reason,
-                truncated: false,
-            };
-        }
+    if let Some(err) = anchor_err {
+        return CollectedReadOnlyArtifact {
+            source_kind: "directory_read_denied".to_string(),
+            source_label: raw_path.to_string(),
+            masked_excerpt: err.to_string(),
+            truncated: false,
+        };
+    }
+    let Some(ws_anchor) = workspace_anchor else {
+        return CollectedReadOnlyArtifact {
+            source_kind: "directory_read_denied".to_string(),
+            source_label: raw_path.to_string(),
+            masked_excerpt: "EACCES: Directory read without bound workspace_root is forbidden"
+                .to_string(),
+            truncated: false,
+        };
     };
 
-    match read_directory(
-        candidate.to_string_lossy().to_string(),
+    match read_verified_workspace_directory_nofollow(
+        ws_anchor,
+        cwd_anchor,
+        raw_path,
         false,
-        Some(MAX_INVESTIGATION_DIR_ENTRIES),
+        MAX_INVESTIGATION_DIR_ENTRIES,
     ) {
-        Ok(listing) => {
+        Ok((listing, has_more)) => {
             let entries: Vec<serde_json::Value> = listing
-                .entries
                 .into_iter()
                 .map(|entry| {
                     serde_json::json!({
@@ -654,102 +739,16 @@ fn read_safe_investigation_directory(
                 source_kind: "workspace_directory".to_string(),
                 source_label: raw_path.to_string(),
                 masked_excerpt: mask_all(&serialized).masked_text,
-                truncated: listing.has_more,
+                truncated: has_more,
             }
         }
-        Err(err) => CollectedReadOnlyArtifact {
+        Err(reason) => CollectedReadOnlyArtifact {
             source_kind: "directory_read_denied".to_string(),
             source_label: raw_path.to_string(),
-            masked_excerpt: err,
+            masked_excerpt: reason,
             truncated: false,
         },
     }
-}
-
-fn resolve_safe_read_target(
-    raw_path: &str,
-    workspace_root: Option<&Path>,
-) -> Result<PathBuf, String> {
-    let trimmed = raw_path.trim();
-    if trimmed.is_empty() {
-        return Err("Empty path is forbidden".to_string());
-    }
-    let p = Path::new(trimmed);
-    if p.components().any(|c| matches!(c, Component::ParentDir)) {
-        return Err(
-            "EACCES: Parent directory traversal '..' is forbidden in investigation".to_string(),
-        );
-    }
-
-    let joined = if p.is_absolute() {
-        p.to_path_buf()
-    } else if let Some(root) = workspace_root {
-        root.join(p)
-    } else {
-        return Err("EACCES: Relative path without bound workspace_root is forbidden".to_string());
-    };
-
-    let canonical = resolve_canonical_path(&joined);
-    let canon_str = canonical.to_string_lossy();
-    if canon_str.starts_with("/proc")
-        || canon_str.starts_with("/sys")
-        || canon_str.starts_with("/dev")
-    {
-        return Err(
-            "EACCES: Reading virtual/system directories (/proc, /sys, /dev) is forbidden"
-                .to_string(),
-        );
-    }
-
-    if let Some(root) = workspace_root {
-        let root_canon = resolve_canonical_path(root);
-        if !canonical.starts_with(&root_canon) {
-            return Err(format!(
-                "EACCES: Target '{}' is outside bound workspace_root",
-                raw_path
-            ));
-        }
-        if let Ok(rel) = joined.strip_prefix(root) {
-            if has_symlink_component(root, rel) {
-                return Err(format!(
-                    "EACCES: Symlink component in path '{}' is forbidden in AgentSafe investigation (D-P0-08)",
-                    raw_path
-                ));
-            }
-        }
-    }
-
-    Ok(canonical)
-}
-
-fn has_symlink_component(root: &Path, rel: &Path) -> bool {
-    let mut curr = root.to_path_buf();
-    for comp in rel.components() {
-        if let Component::Normal(seg) = comp {
-            curr.push(seg);
-            if let Ok(meta) = fs::symlink_metadata(&curr) {
-                if meta.file_type().is_symlink() {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-fn is_sensitive_filename(path: &Path) -> bool {
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    let lower = name.to_ascii_lowercase();
-    lower == ".env"
-        || lower.starts_with(".env.")
-        || lower.ends_with(".pem")
-        || lower.ends_with(".key")
-        || matches!(
-            lower.as_str(),
-            "id_rsa" | "id_ed25519" | "id_ecdsa" | "id_dsa"
-        )
 }
 
 /// Preserves head and tail portions when an excerpt exceeds `max_chars` (Step 4.4 compression entry hook).

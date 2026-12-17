@@ -15,10 +15,13 @@ use crate::agent::result_aggregation::{AggregatedOutcomeStatus, AggregatedRunRes
 use crate::agent::task_planner::{PlannedStep, PlannedStepGate, TaskPlan};
 use crate::agent::types::{EvaluatedAgentCommand, Phase4ExecutionGate};
 use crate::agent_review::normalization::{
-    pin_any_executable, verify_any_executable_unchanged, AgentNormalizationContext,
-    ExecutableIntegrityPin, PathNormalizationError, WorkspaceAnchor,
+    evaluate_workspace_boundary, pin_any_executable, verify_any_executable_unchanged,
+    verify_workspace_boundary_unchanged, AgentNormalizationContext, BoundaryDecision, CwdAnchor,
+    ExecutableIntegrityPin, PathNormalizationError, WorkspaceAnchor, WorkspaceBoundaryVerdict,
 };
-use crate::command_policy::{AgentPolicyAction, AgentPolicyEvaluation, CommandPolicy};
+use crate::command_policy::{
+    parse_strict_agent_argv, AgentPolicyAction, AgentPolicyEvaluation, CommandPolicy,
+};
 use crate::secret_masker::mask_all;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -269,6 +272,7 @@ pub struct ApprovalRequestParams {
     pub step_index: u32,
     pub session_id: String,
     pub pane_id: Option<String>,
+    pub workspace_root: Option<String>,
     pub cwd: String,
     pub raw_command: String,
     pub created_at_ms: i64,
@@ -309,25 +313,38 @@ pub struct ApprovalRequest {
     /// Step 6.2 (`D-P0-08`): pinned `workspace_root` canonical path + `(st_dev, st_ino)` if present.
     #[serde(default)]
     pub pinned_workspace_anchor: Option<WorkspaceAnchor>,
+    /// Step 6.4 (`D-P0-08`): pinned `cwd` anchor inside `workspace_root` if present.
+    #[serde(default)]
+    pub pinned_cwd_anchor: Option<CwdAnchor>,
+    /// Step 6.4: shared boundary verdict (`Allowed` / `AgentReview` / `AgentBlock`).
+    #[serde(default)]
+    pub boundary_verdict: Option<WorkspaceBoundaryVerdict>,
     /// Step 6.2 (`D-P0-06`): pinned executable identity + `PATH` digest for TOCTOU detection.
     #[serde(default)]
     pub pinned_executable_integrity: Option<ExecutableIntegrityPin>,
 }
 
 impl ApprovalRequest {
-    /// Constructs a new `Pending` approval request after live Step 1.8 / Step 6.2 policy evaluation.
+    /// Constructs a new `Pending` approval request after live Step 1.8 / Step 6.2–6.4 policy evaluation.
     ///
     /// - Rejects `AgentBlock` (`D-B4`: blocked commands can never be approved).
     /// - Rejects `AgentSafe` (read-only allowlisted commands do not need `AgentReview`).
     pub fn create(params: ApprovalRequestParams) -> Result<Self, ApprovalModelError> {
+        let ws_owned = params
+            .workspace_root
+            .clone()
+            .unwrap_or_else(|| params.cwd.clone());
         let cwd_owned = params.cwd.clone();
-        let ctx =
-            AgentNormalizationContext::from_workspace_path_opt(Some(Path::new(&cwd_owned)), false);
+        let ctx = AgentNormalizationContext::with_workspace_and_cwd_paths(
+            Some(Path::new(&ws_owned)),
+            Some(Path::new(&cwd_owned)),
+            false,
+        );
         Self::create_with_context(params, &ctx)
     }
 
-    /// Constructs a new `Pending` approval request using an explicit Step 6.2
-    /// `AgentNormalizationContext` (shared with Step 1.8 evaluation and re-evaluation).
+    /// Constructs a new `Pending` approval request using an explicit Step 6.2–6.4
+    /// `AgentNormalizationContext` (shared with Step 1.8 / Step 6.3 evaluation and re-evaluation).
     pub fn create_with_context(
         params: ApprovalRequestParams,
         ctx: &AgentNormalizationContext<'_>,
@@ -355,42 +372,62 @@ impl ApprovalRequest {
 
         let pinned_workspace_anchor = if let Some(anchor) = ctx.workspace_anchor {
             if let Err(err) = anchor.verify_unchanged() {
-                return Err(map_anchor_error(
-                    &params.approval_id,
-                    &command_masked,
-                    err,
-                ));
+                return Err(map_anchor_error(&params.approval_id, &command_masked, err));
             }
             Some(anchor.clone())
         } else {
-            let root = ctx
+            let root_buf = params
                 .workspace_root
+                .as_deref()
+                .map(Path::new)
+                .or(ctx.workspace_root)
                 .unwrap_or_else(|| Path::new(&params.cwd));
-            match WorkspaceAnchor::pin(root) {
+            match WorkspaceAnchor::pin(root_buf) {
                 Ok(anchor) => Some(anchor),
                 Err(PathNormalizationError::WorkspaceNotFound { .. }) => None,
                 Err(err) => {
-                    return Err(map_anchor_error(
-                        &params.approval_id,
-                        &command_masked,
-                        err,
-                    ));
+                    return Err(map_anchor_error(&params.approval_id, &command_masked, err));
                 }
             }
         };
 
-        let eval_ctx = AgentNormalizationContext {
+        let boundary_ctx = AgentNormalizationContext {
             workspace_anchor: pinned_workspace_anchor.as_ref(),
             workspace_root: pinned_workspace_anchor
                 .as_ref()
                 .map(|a| a.canonical_path.as_path())
                 .or(ctx.workspace_root)
+                .or_else(|| params.workspace_root.as_deref().map(Path::new))
                 .or_else(|| Some(Path::new(&params.cwd))),
+            cwd_anchor: ctx.cwd_anchor,
+            cwd: ctx.cwd.or_else(|| Some(Path::new(&params.cwd))),
+            exec_config: ctx.exec_config.clone(),
+        };
+
+        let boundary_verdict = evaluate_workspace_boundary(&[], &boundary_ctx);
+        if boundary_verdict.decision == BoundaryDecision::AgentBlock {
+            return Err(ApprovalModelError::BlockedPolicyCannotBeApproved {
+                command_masked,
+                reason: boundary_verdict.reason,
+            });
+        }
+        let pinned_cwd_anchor = boundary_verdict.cwd_anchor.clone();
+
+        let eval_ctx = AgentNormalizationContext {
+            workspace_anchor: pinned_workspace_anchor.as_ref(),
+            workspace_root: boundary_ctx.workspace_root,
+            cwd_anchor: pinned_cwd_anchor.as_ref(),
+            cwd: boundary_ctx.cwd,
             exec_config: ctx.exec_config.clone(),
         };
 
         let evaluation =
             CommandPolicy::evaluate_for_agent_with_context(&params.raw_command, &eval_ctx);
+
+        let boundary_verdict = match parse_strict_agent_argv(&params.raw_command) {
+            Ok(argv) if !argv.is_empty() => evaluate_workspace_boundary(&argv[1..], &eval_ctx),
+            _ => boundary_verdict,
+        };
 
         match evaluation.action {
             AgentPolicyAction::AgentBlock => {
@@ -438,6 +475,8 @@ impl ApprovalRequest {
             single_use_only: true,
             executed: false,
             pinned_workspace_anchor,
+            pinned_cwd_anchor,
+            boundary_verdict: Some(boundary_verdict),
             pinned_executable_integrity,
         })
     }
@@ -502,14 +541,22 @@ impl ApprovalRequest {
         now_ms: i64,
         note: Option<String>,
     ) -> Result<ApprovalTicket, ApprovalModelError> {
+        let ws_owned = self
+            .pinned_workspace_anchor
+            .as_ref()
+            .map(|a| a.canonical_path.to_string_lossy().to_string())
+            .unwrap_or_else(|| self.cwd.clone());
         let cwd_owned = self.cwd.clone();
-        let ctx =
-            AgentNormalizationContext::from_workspace_path_opt(Some(Path::new(&cwd_owned)), false);
+        let ctx = AgentNormalizationContext::with_workspace_and_cwd_paths(
+            Some(Path::new(&ws_owned)),
+            Some(Path::new(&cwd_owned)),
+            false,
+        );
         self.approve_with_context(now_ms, note, &ctx)
     }
 
-    /// Explicitly approves this single step using an explicit Step 6.2 `AgentNormalizationContext`
-    /// for shared path/executable/TOCTOU re-evaluation.
+    /// Explicitly approves this single step using an explicit Step 6.2–6.4 `AgentNormalizationContext`
+    /// for shared path/CWD/executable/TOCTOU re-evaluation.
     pub fn approve_with_context(
         &mut self,
         now_ms: i64,
@@ -543,7 +590,10 @@ impl ApprovalRequest {
             &self.approval_id,
             &self.raw_command,
             &self.command_masked,
+            &self.cwd,
             self.pinned_workspace_anchor.as_ref(),
+            self.pinned_cwd_anchor.as_ref(),
+            self.boundary_verdict.as_ref(),
             self.pinned_executable_integrity.as_ref(),
             ctx,
         )?;
@@ -565,8 +615,8 @@ impl ApprovalRequest {
     /// Consumes a single-use `ApprovalTicket` for Phase 7 handoff (`ApprovedNotExecuted -> Consumed`).
     ///
     /// Enforces exact `(approval_id, run_id, step_index, verified_command_sha256)` binding,
-    /// expiration, live non-`AgentBlock` check, Step 6.2 TOCTOU verification, and strict one-time
-    /// consumption (`D-A3`).
+    /// expiration, live non-`AgentBlock` check, Step 6.2–6.4 TOCTOU verification, and strict
+    /// one-time consumption (`D-A3`).
     pub fn consume_ticket(
         &mut self,
         ticket: &ApprovalTicket,
@@ -575,9 +625,17 @@ impl ApprovalRequest {
         expected_raw_command: &str,
         now_ms: i64,
     ) -> Result<(), ApprovalModelError> {
+        let ws_owned = self
+            .pinned_workspace_anchor
+            .as_ref()
+            .map(|a| a.canonical_path.to_string_lossy().to_string())
+            .unwrap_or_else(|| self.cwd.clone());
         let cwd_owned = self.cwd.clone();
-        let ctx =
-            AgentNormalizationContext::from_workspace_path_opt(Some(Path::new(&cwd_owned)), false);
+        let ctx = AgentNormalizationContext::with_workspace_and_cwd_paths(
+            Some(Path::new(&ws_owned)),
+            Some(Path::new(&cwd_owned)),
+            false,
+        );
         self.consume_ticket_with_context(
             ticket,
             expected_run_id,
@@ -661,7 +719,10 @@ impl ApprovalRequest {
             &self.approval_id,
             expected_raw_command,
             &masked,
+            &self.cwd,
             self.pinned_workspace_anchor.as_ref(),
+            self.pinned_cwd_anchor.as_ref(),
+            self.boundary_verdict.as_ref(),
             self.pinned_executable_integrity.as_ref(),
             ctx,
         )?;
@@ -732,16 +793,30 @@ fn map_anchor_error(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn verify_live_policy_and_toctou_anchors(
     approval_id: &str,
     raw_command: &str,
     command_masked: &str,
+    stored_cwd: &str,
     pinned_workspace_anchor: Option<&WorkspaceAnchor>,
+    pinned_cwd_anchor: Option<&CwdAnchor>,
+    prior_boundary: Option<&WorkspaceBoundaryVerdict>,
     pinned_executable_integrity: Option<&ExecutableIntegrityPin>,
     ctx: &AgentNormalizationContext<'_>,
 ) -> Result<(), ApprovalModelError> {
     if let Some(anchor) = pinned_workspace_anchor {
         if let Err(err) = anchor.verify_unchanged() {
+            return Err(map_anchor_error(approval_id, command_masked, err));
+        }
+        if let Some(cwd_a) = pinned_cwd_anchor {
+            if let Err(err) = cwd_a.verify_unchanged(anchor) {
+                return Err(map_anchor_error(approval_id, command_masked, err));
+            }
+        }
+    }
+    if let Some(prior_v) = prior_boundary {
+        if let Err(err) = verify_workspace_boundary_unchanged(prior_v, ctx) {
             return Err(map_anchor_error(approval_id, command_masked, err));
         }
     }
@@ -754,13 +829,18 @@ fn verify_live_policy_and_toctou_anchors(
         }
     }
 
+    let effective_ws_anchor = ctx.workspace_anchor.or(pinned_workspace_anchor);
+    let effective_cwd_anchor = ctx.cwd_anchor.or(pinned_cwd_anchor);
     let eval_ctx = AgentNormalizationContext {
-        workspace_anchor: ctx.workspace_anchor.or(pinned_workspace_anchor),
-        workspace_root: ctx
-            .workspace_anchor
-            .or(pinned_workspace_anchor)
+        workspace_anchor: effective_ws_anchor,
+        workspace_root: effective_ws_anchor
             .map(|a| a.canonical_path.as_path())
             .or(ctx.workspace_root),
+        cwd_anchor: effective_cwd_anchor,
+        cwd: ctx
+            .cwd
+            .or_else(|| effective_cwd_anchor.map(|c| c.canonical_path.as_path()))
+            .or_else(|| Some(Path::new(stored_cwd))),
         exec_config: ctx.exec_config.clone(),
     };
     let live_eval = CommandPolicy::evaluate_for_agent_with_context(raw_command, &eval_ctx);
@@ -1026,6 +1106,7 @@ fn append_evaluated_command_request(
         step_index,
         session_id: session_id.to_string(),
         pane_id: pane_id.map(str::to_string),
+        workspace_root: None,
         cwd: cwd.to_string(),
         raw_command: eval_cmd.raw_command.clone(),
         created_at_ms,
@@ -1325,6 +1406,7 @@ mod tests {
             step_index,
             session_id: "sess-61".to_string(),
             pane_id: Some("pane-61".to_string()),
+            workspace_root: None,
             cwd: "/tmp/waddle-ws".to_string(),
             raw_command: cmd.to_string(),
             created_at_ms: 1_766_000_000_000,

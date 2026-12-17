@@ -30,11 +30,15 @@ pub use git_isolation::{
 };
 pub use normalization::{
     args_contain_path_candidates, build_normalized_command_string,
-    check_lexical_d_p0_08_block_targets, check_workspace_paths_d_p0_08,
-    is_virtual_fs_path, matches_sensitive_credential_path, normalize_allowlisted_executable,
-    pin_any_executable, verify_any_executable_unchanged, verify_executable_unchanged,
-    verify_path_records_unchanged, AgentNormalizationContext, EntityIdentity,
-    ExecutableIntegrityPin, ExecutableNormalizationError, ExecutableResolutionConfig,
-    NormalizedExecutable, PathNormalizationError, VerifiedPathRecord, WorkspaceAnchor,
-    SHELL_BUILTINS_EXCLUDED, TRUSTED_SYSTEM_BIN_DIRS,
+    check_cwd_lexical_boundary, check_lexical_d_p0_08_block_targets,
+    check_workspace_paths_d_p0_08, check_workspace_paths_d_p0_08_with_cwd,
+    evaluate_workspace_boundary, is_virtual_fs_path, matches_sensitive_credential_path,
+    normalize_allowlisted_executable, pin_any_executable, read_verified_workspace_directory_nofollow,
+    read_verified_workspace_file_nofollow, verify_any_executable_unchanged,
+    verify_executable_unchanged, verify_path_records_unchanged,
+    verify_workspace_boundary_unchanged, AgentNormalizationContext, BoundaryDecision, CwdAnchor,
+    EntityIdentity, ExecutableIntegrityPin, ExecutableNormalizationError,
+    ExecutableResolutionConfig, NormalizedExecutable, PathNormalizationError, VerifiedDirEntry,
+    VerifiedPathRecord, WorkspaceAnchor, WorkspaceBoundaryVerdict, SHELL_BUILTINS_EXCLUDED,
+    TRUSTED_SYSTEM_BIN_DIRS,
 };

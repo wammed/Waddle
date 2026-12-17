@@ -18,7 +18,8 @@
 //!   escalate to `AgentBlock`.
 
 use serde::{Deserialize, Serialize};
-use std::ffi::{CString, OsStr};
+use std::ffi::{CStr, CString, OsStr};
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 #[cfg(unix)]
@@ -63,6 +64,48 @@ pub struct WorkspaceAnchor {
     pub ino: u64,
     pub uid: u32,
     pub mode: u32,
+}
+
+/// Pinned working directory (`cwd`) anchor verified to reside inside `WorkspaceAnchor`
+/// without any symlink component (`D-P0-08` / Step 6.4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CwdAnchor {
+    pub raw_path: PathBuf,
+    pub canonical_path: PathBuf,
+    pub relative_to_workspace: PathBuf,
+    pub dev: u64,
+    pub ino: u64,
+    pub uid: u32,
+    pub mode: u32,
+}
+
+/// Unified workspace/CWD/path boundary decision shared across Step 6.1, Step 6.3, and Step 6.4.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BoundaryDecision {
+    Allowed,
+    AgentReview,
+    AgentBlock,
+}
+
+/// Structured boundary evaluation outcome produced by Step 6.4 shared verifier.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceBoundaryVerdict {
+    pub decision: BoundaryDecision,
+    pub reason: String,
+    pub matched_pattern: Option<String>,
+    pub workspace_anchor: Option<WorkspaceAnchor>,
+    pub cwd_anchor: Option<CwdAnchor>,
+    pub verified_paths: Vec<VerifiedPathRecord>,
+}
+
+/// Directory entry read strictly via an `openat` + `O_NOFOLLOW`-verified directory FD.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiedDirEntry {
+    pub name: String,
+    pub is_dir: bool,
+    pub is_symlink: bool,
+    pub size: u64,
 }
 
 /// Pinned executable normalization record (`D-P0-06`).
@@ -136,11 +179,13 @@ impl ExecutableResolutionConfig {
     }
 }
 
-/// Shared evaluation context for Step 1.8 and Step 6.1 normalization/re-evaluation.
+/// Shared evaluation context for Step 1.8, Step 6.1, Step 6.3, and Step 6.4 normalization/re-evaluation.
 #[derive(Debug, Clone)]
 pub struct AgentNormalizationContext<'a> {
     pub workspace_anchor: Option<&'a WorkspaceAnchor>,
     pub workspace_root: Option<&'a Path>,
+    pub cwd_anchor: Option<&'a CwdAnchor>,
+    pub cwd: Option<&'a Path>,
     pub exec_config: ExecutableResolutionConfig,
 }
 
@@ -152,15 +197,50 @@ impl<'a> AgentNormalizationContext<'a> {
         Self {
             workspace_anchor: None,
             workspace_root,
+            cwd_anchor: None,
+            cwd: None,
             exec_config: ExecutableResolutionConfig::from_env(require_abs_exec_path),
         }
     }
 
-    pub fn with_anchor(anchor: &'a WorkspaceAnchor, exec_config: ExecutableResolutionConfig) -> Self {
+    pub fn with_anchor(
+        anchor: &'a WorkspaceAnchor,
+        exec_config: ExecutableResolutionConfig,
+    ) -> Self {
         Self {
             workspace_anchor: Some(anchor),
             workspace_root: Some(anchor.canonical_path.as_path()),
+            cwd_anchor: None,
+            cwd: None,
             exec_config,
+        }
+    }
+
+    pub fn with_workspace_and_cwd(
+        workspace_anchor: &'a WorkspaceAnchor,
+        cwd_anchor: &'a CwdAnchor,
+        exec_config: ExecutableResolutionConfig,
+    ) -> Self {
+        Self {
+            workspace_anchor: Some(workspace_anchor),
+            workspace_root: Some(workspace_anchor.canonical_path.as_path()),
+            cwd_anchor: Some(cwd_anchor),
+            cwd: Some(cwd_anchor.canonical_path.as_path()),
+            exec_config,
+        }
+    }
+
+    pub fn with_workspace_and_cwd_paths(
+        workspace_root: Option<&'a Path>,
+        cwd: Option<&'a Path>,
+        require_abs_exec_path: bool,
+    ) -> Self {
+        Self {
+            workspace_anchor: None,
+            workspace_root,
+            cwd_anchor: None,
+            cwd,
+            exec_config: ExecutableResolutionConfig::from_env(require_abs_exec_path),
         }
     }
 }
@@ -259,6 +339,10 @@ pub enum PathNormalizationError {
     WorkspaceNotFound { reason: String },
     WorkspaceToctouMismatch { reason: String },
     PathToctouMismatch { reason: String },
+    CwdOutsideWorkspace { reason: String },
+    CwdSymlinkInPath { reason: String },
+    CwdToctouMismatch { reason: String },
+    CwdWithoutWorkspace { reason: String },
     SpecialDeviceOrPipe { reason: String, is_block: bool },
 }
 
@@ -283,12 +367,16 @@ impl PathNormalizationError {
             Self::ParentTraversal { reason } => (false, reason, "parent_traversal"),
             Self::OutsideWorkspace { reason } => (false, reason, "abs_path_outside_workspace"),
             Self::SymlinkInPath { reason } => (false, reason, "symlink_in_path"),
-            Self::UnsafeWorldWritableDir { reason } => {
-                (false, reason, "unsafe_world_writable_dir")
-            }
+            Self::UnsafeWorldWritableDir { reason } => (false, reason, "unsafe_world_writable_dir"),
             Self::WorkspaceNotFound { reason } => (false, reason, "workspace_root_not_found"),
-            Self::WorkspaceToctouMismatch { reason } => (false, reason, "workspace_toctou_mismatch"),
+            Self::WorkspaceToctouMismatch { reason } => {
+                (false, reason, "workspace_toctou_mismatch")
+            }
             Self::PathToctouMismatch { reason } => (false, reason, "path_toctou_mismatch"),
+            Self::CwdOutsideWorkspace { reason } => (false, reason, "cwd_outside_workspace"),
+            Self::CwdSymlinkInPath { reason } => (false, reason, "cwd_symlink_in_path"),
+            Self::CwdToctouMismatch { reason } => (false, reason, "cwd_toctou_mismatch"),
+            Self::CwdWithoutWorkspace { reason } => (false, reason, "cwd_without_workspace_anchor"),
             Self::SpecialDeviceOrPipe { reason, is_block } => (
                 is_block,
                 reason,
@@ -351,6 +439,17 @@ fn openat_entry_nofollow(dir_fd: &OwnedFd, name: &OsStr) -> std::io::Result<Owne
         return Err(std::io::Error::last_os_error());
     }
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+#[cfg(unix)]
+fn openat_is_symlink(dir_fd: &OwnedFd, name: &OsStr) -> bool {
+    let Ok(entry_fd) = openat_entry_nofollow(dir_fd, name) else {
+        return false;
+    };
+    let Ok(id) = fstat_identity(&entry_fd) else {
+        return false;
+    };
+    (id.mode & libc::S_IFMT) == libc::S_IFLNK
 }
 
 #[cfg(unix)]
@@ -649,6 +748,234 @@ impl WorkspaceAnchor {
     }
 }
 
+impl CwdAnchor {
+    /// Verifies `raw_cwd` resides inside `workspace_anchor` via component-by-component
+    /// `openat` + `O_NOFOLLOW` traversal (never allowing symlinks or parent escapes) and pins
+    /// `(st_dev, st_ino)` (`D-P0-08` / Step 6.4).
+    pub fn pin_under_workspace(
+        workspace_anchor: &WorkspaceAnchor,
+        raw_cwd: &Path,
+    ) -> Result<Self, PathNormalizationError> {
+        let raw_str = raw_cwd.to_string_lossy();
+        if has_control_or_nul(&raw_str) {
+            return Err(PathNormalizationError::ControlChar {
+                reason: "CWD contains control characters or NUL".to_string(),
+            });
+        }
+        if raw_str.trim().is_empty() {
+            return Err(PathNormalizationError::CwdOutsideWorkspace {
+                reason: "Empty CWD cannot be verified inside workspace".to_string(),
+            });
+        }
+        if raw_cwd
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        {
+            return Err(PathNormalizationError::ParentTraversal {
+                reason: format!(
+                    "Parent directory traversal '..' in CWD '{}' requires approval",
+                    raw_cwd.display()
+                ),
+            });
+        }
+        if is_virtual_fs_path(raw_cwd) {
+            return Err(PathNormalizationError::VirtualFsTarget {
+                reason: format!(
+                    "Virtual filesystem CWD '{}' is forbidden under AgentBlock (D-P0-08)",
+                    raw_cwd.display()
+                ),
+            });
+        }
+        if let Some(kind) = matches_sensitive_credential_path(&raw_str) {
+            return Err(PathNormalizationError::SensitiveCredentialTarget {
+                reason: format!(
+                    "Sensitive credential CWD '{}' ({}) is forbidden under AgentBlock (D-P0-08)",
+                    raw_cwd.display(),
+                    kind
+                ),
+            });
+        }
+
+        // Check if symlinked/resolved CWD points to virtual FS or sensitive credentials even if outside workspace
+        if let Ok(canon_cwd) = std::fs::canonicalize(raw_cwd) {
+            if is_virtual_fs_path(&canon_cwd) {
+                return Err(PathNormalizationError::VirtualFsTarget {
+                    reason: format!(
+                        "CWD '{}' resolves to virtual filesystem '{}' (AgentBlock, D-P0-08)",
+                        raw_cwd.display(),
+                        canon_cwd.display()
+                    ),
+                });
+            }
+            if let Some(kind) = matches_sensitive_credential_path(&canon_cwd.to_string_lossy()) {
+                return Err(PathNormalizationError::SensitiveCredentialTarget {
+                    reason: format!(
+                        "CWD '{}' resolves to sensitive credential '{}' ({}) (AgentBlock, D-P0-08)",
+                        raw_cwd.display(),
+                        canon_cwd.display(),
+                        kind
+                    ),
+                });
+            }
+        }
+
+        workspace_anchor.verify_unchanged()?;
+
+        let rel: PathBuf = if raw_cwd.is_absolute() {
+            match raw_cwd.strip_prefix(&workspace_anchor.canonical_path) {
+                Ok(r) => r.to_path_buf(),
+                Err(_) => {
+                    // Check if raw_cwd traversed workspace_root via a symlinked prefix
+                    if workspace_anchor.raw_path != workspace_anchor.canonical_path
+                        && raw_cwd.starts_with(&workspace_anchor.raw_path)
+                    {
+                        return Err(PathNormalizationError::CwdSymlinkInPath {
+                            reason: format!(
+                                "CWD '{}' reaches workspace through symlinked root '{}' (D-P0-08)",
+                                raw_cwd.display(),
+                                workspace_anchor.raw_path.display()
+                            ),
+                        });
+                    }
+                    return Err(PathNormalizationError::CwdOutsideWorkspace {
+                        reason: format!(
+                            "CWD '{}' is outside anchored workspace '{}'",
+                            raw_cwd.display(),
+                            workspace_anchor.canonical_path.display()
+                        ),
+                    });
+                }
+            }
+        } else {
+            raw_cwd.to_path_buf()
+        };
+
+        #[cfg(unix)]
+        {
+            let root_fd = open_dir_nofollow(&workspace_anchor.canonical_path).map_err(|e| {
+                PathNormalizationError::WorkspaceToctouMismatch {
+                    reason: format!("Failed to open anchored workspace for CWD check: {}", e),
+                }
+            })?;
+            let mut curr_fd = root_fd;
+            let mut curr_path = workspace_anchor.canonical_path.clone();
+            let mut clean_rel = PathBuf::new();
+
+            for comp in rel.components() {
+                match comp {
+                    Component::CurDir => {}
+                    Component::Normal(seg) => {
+                        curr_path.push(seg);
+                        clean_rel.push(seg);
+                        let next_fd = openat_dir_nofollow(&curr_fd, seg).map_err(|e| {
+                            let errno = e.raw_os_error();
+                            if errno == Some(libc::ELOOP) || openat_is_symlink(&curr_fd, seg) {
+                                match classify_symlink_target_for_d_p0_08(&curr_path) {
+                                    PathNormalizationError::SymlinkInPath { .. } => {
+                                        PathNormalizationError::CwdSymlinkInPath {
+                                            reason: format!(
+                                                "Symlink component in CWD '{}' requires approval (D-P0-08)",
+                                                curr_path.display()
+                                            ),
+                                        }
+                                    }
+                                    other => other,
+                                }
+                            } else {
+                                PathNormalizationError::CwdOutsideWorkspace {
+                                    reason: format!(
+                                        "CWD '{}' cannot be verified inside workspace via openat/O_NOFOLLOW: {}",
+                                        curr_path.display(),
+                                        e
+                                    ),
+                                }
+                            }
+                        })?;
+                        let next_id = fstat_identity(&next_fd).map_err(|e| {
+                            PathNormalizationError::CwdToctouMismatch {
+                                reason: format!(
+                                    "Failed to fstat CWD '{}': {}",
+                                    curr_path.display(),
+                                    e
+                                ),
+                            }
+                        })?;
+                        if is_world_writable_unsticky_mode(next_id.mode) {
+                            return Err(PathNormalizationError::UnsafeWorldWritableDir {
+                                reason: format!(
+                                    "CWD directory '{}' is world-writable without sticky bit (D-P0-08)",
+                                    curr_path.display()
+                                ),
+                            });
+                        }
+                        curr_fd = next_fd;
+                    }
+                    _ => {
+                        return Err(PathNormalizationError::CwdOutsideWorkspace {
+                            reason: format!("Invalid component in CWD '{}'", raw_cwd.display()),
+                        });
+                    }
+                }
+            }
+
+            let cwd_id = fstat_identity(&curr_fd).map_err(|e| {
+                PathNormalizationError::CwdToctouMismatch {
+                    reason: format!(
+                        "Failed to fstat pinned CWD '{}': {}",
+                        curr_path.display(),
+                        e
+                    ),
+                }
+            })?;
+
+            Ok(Self {
+                raw_path: raw_cwd.to_path_buf(),
+                canonical_path: curr_path,
+                relative_to_workspace: clean_rel,
+                dev: cwd_id.dev,
+                ino: cwd_id.ino,
+                uid: cwd_id.uid,
+                mode: cwd_id.mode,
+            })
+        }
+
+        #[cfg(not(unix))]
+        {
+            Ok(Self {
+                raw_path: raw_cwd.to_path_buf(),
+                canonical_path: workspace_anchor.canonical_path.join(&rel),
+                relative_to_workspace: rel,
+                dev: 0,
+                ino: 0,
+                uid: 0,
+                mode: 0,
+            })
+        }
+    }
+
+    /// Re-verifies that `self` still traverses cleanly from `workspace_anchor` without symlinks
+    /// and matches the pinned `(st_dev, st_ino)` (detecting mid-run CWD swaps / deletions).
+    pub fn verify_unchanged(
+        &self,
+        workspace_anchor: &WorkspaceAnchor,
+    ) -> Result<(), PathNormalizationError> {
+        let fresh = Self::pin_under_workspace(workspace_anchor, &self.canonical_path)?;
+        if fresh.dev != self.dev || fresh.ino != self.ino {
+            return Err(PathNormalizationError::CwdToctouMismatch {
+                reason: format!(
+                    "CWD '{}' entity changed (expected dev/ino ({}, {}), got ({}, {}))",
+                    self.canonical_path.display(),
+                    self.dev,
+                    self.ino,
+                    fresh.dev,
+                    fresh.ino
+                ),
+            });
+        }
+        Ok(())
+    }
+}
+
 #[cfg(unix)]
 fn resolve_canonical_trusted_dir(
     dir: &Path,
@@ -838,8 +1165,7 @@ fn resolve_system_git_core_alias(
     if exec_token != "git" {
         return None;
     }
-    if dir_path != Path::new("/usr/lib/git-core")
-        && dir_path != Path::new("/usr/libexec/git-core")
+    if dir_path != Path::new("/usr/lib/git-core") && dir_path != Path::new("/usr/libexec/git-core")
     {
         return None;
     }
@@ -1433,9 +1759,7 @@ fn traverse_relative_no_follow(
                         is_block: false,
                     });
                 }
-                if is_world_writable_unsticky_mode(next_id.mode)
-                    && fmt == libc::S_IFDIR
-                {
+                if is_world_writable_unsticky_mode(next_id.mode) && fmt == libc::S_IFDIR {
                     return Err(PathNormalizationError::UnsafeWorldWritableDir {
                         reason: format!(
                             "Directory '{}' is world-writable without sticky bit (D-P0-08)",
@@ -1523,13 +1847,27 @@ pub fn args_contain_path_candidates(args: &[String]) -> bool {
     })
 }
 
-/// Normalizes and validates every path argument against `anchor` per `D-P0-08`.
+/// Normalizes and validates every path argument against `anchor` (and optional `cwd_anchor`)
+/// per `D-P0-08`. Relative arguments are resolved anchored at `workspace_anchor` (starting from
+/// `cwd_anchor.relative_to_workspace` when present).
 pub fn check_workspace_paths_d_p0_08(
     args: &[String],
     anchor: Option<&WorkspaceAnchor>,
 ) -> Result<Vec<VerifiedPathRecord>, PathNormalizationError> {
+    check_workspace_paths_d_p0_08_with_cwd(args, anchor, None)
+}
+
+/// Normalizes and validates every path argument against `anchor` and `cwd_anchor` per `D-P0-08` / Step 6.4.
+pub fn check_workspace_paths_d_p0_08_with_cwd(
+    args: &[String],
+    anchor: Option<&WorkspaceAnchor>,
+    cwd_anchor: Option<&CwdAnchor>,
+) -> Result<Vec<VerifiedPathRecord>, PathNormalizationError> {
     if let Some(ws_anchor) = anchor {
         ws_anchor.verify_unchanged()?;
+        if let Some(cwd_a) = cwd_anchor {
+            cwd_a.verify_unchanged(ws_anchor)?;
+        }
     }
 
     let mut records = Vec::new();
@@ -1579,11 +1917,12 @@ pub fn check_workspace_paths_d_p0_08(
                             });
                         };
                         let rhs_path = Path::new(rhs);
-                        let rel = rhs_path.strip_prefix(&ws_anchor.canonical_path).map_err(|_| {
-                            PathNormalizationError::OutsideWorkspace {
-                                reason: format!("Path '{}' is outside workspace root", rhs),
-                            }
-                        })?;
+                        let rel =
+                            rhs_path
+                                .strip_prefix(&ws_anchor.canonical_path)
+                                .map_err(|_| PathNormalizationError::OutsideWorkspace {
+                                    reason: format!("Path '{}' is outside workspace root", rhs),
+                                })?;
                         #[cfg(unix)]
                         records.push(traverse_relative_no_follow(ws_anchor, rhs, rel)?);
                     }
@@ -1640,12 +1979,205 @@ pub fn check_workspace_paths_d_p0_08(
             #[cfg(unix)]
             records.push(traverse_relative_no_follow(ws_anchor, arg, rel)?);
         } else if let Some(ws_anchor) = anchor {
+            let rel = if let Some(cwd_a) = cwd_anchor {
+                cwd_a.relative_to_workspace.join(arg)
+            } else {
+                PathBuf::from(arg)
+            };
             #[cfg(unix)]
-            records.push(traverse_relative_no_follow(ws_anchor, arg, Path::new(arg))?);
+            records.push(traverse_relative_no_follow(ws_anchor, arg, &rel)?);
         }
     }
 
     Ok(records)
+}
+
+/// Checks a raw `cwd` path lexically (used when no on-disk `WorkspaceAnchor` exists or as pre-check).
+pub fn check_cwd_lexical_boundary(
+    raw_cwd: &Path,
+    workspace_root: Option<&Path>,
+) -> Result<(), PathNormalizationError> {
+    let raw_str = raw_cwd.to_string_lossy();
+    if has_control_or_nul(&raw_str) {
+        return Err(PathNormalizationError::ControlChar {
+            reason: "CWD contains control characters or NUL".to_string(),
+        });
+    }
+    if is_virtual_fs_path(raw_cwd) {
+        return Err(PathNormalizationError::VirtualFsTarget {
+            reason: format!(
+                "Virtual filesystem CWD '{}' is forbidden under AgentBlock (D-P0-08)",
+                raw_cwd.display()
+            ),
+        });
+    }
+    if let Some(kind) = matches_sensitive_credential_path(&raw_str) {
+        return Err(PathNormalizationError::SensitiveCredentialTarget {
+            reason: format!(
+                "Sensitive credential CWD '{}' ({}) is forbidden under AgentBlock (D-P0-08)",
+                raw_cwd.display(),
+                kind
+            ),
+        });
+    }
+    if raw_cwd
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(PathNormalizationError::ParentTraversal {
+            reason: format!(
+                "Parent directory traversal '..' in CWD '{}' requires approval",
+                raw_cwd.display()
+            ),
+        });
+    }
+    if let Ok(canon) = std::fs::canonicalize(raw_cwd) {
+        if is_virtual_fs_path(&canon) {
+            return Err(PathNormalizationError::VirtualFsTarget {
+                reason: format!(
+                    "CWD '{}' resolves to virtual filesystem '{}' (AgentBlock, D-P0-08)",
+                    raw_cwd.display(),
+                    canon.display()
+                ),
+            });
+        }
+        if let Some(kind) = matches_sensitive_credential_path(&canon.to_string_lossy()) {
+            return Err(PathNormalizationError::SensitiveCredentialTarget {
+                reason: format!(
+                    "CWD '{}' resolves to sensitive credential '{}' ({}) (AgentBlock, D-P0-08)",
+                    raw_cwd.display(),
+                    canon.display(),
+                    kind
+                ),
+            });
+        }
+    }
+    if raw_cwd.is_absolute() {
+        let Some(ws) = workspace_root else {
+            return Err(PathNormalizationError::CwdWithoutWorkspace {
+                reason: format!(
+                    "CWD '{}' without an anchored workspace_root requires approval",
+                    raw_cwd.display()
+                ),
+            });
+        };
+        if !raw_cwd.starts_with(ws) {
+            return Err(PathNormalizationError::CwdOutsideWorkspace {
+                reason: format!(
+                    "CWD '{}' is outside workspace root '{}'",
+                    raw_cwd.display(),
+                    ws.display()
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn boundary_verdict_from_err(err: PathNormalizationError) -> WorkspaceBoundaryVerdict {
+    let (is_block, reason, pat) = err.into_action_reason_pattern();
+    WorkspaceBoundaryVerdict {
+        decision: if is_block {
+            BoundaryDecision::AgentBlock
+        } else {
+            BoundaryDecision::AgentReview
+        },
+        reason,
+        matched_pattern: Some(pat.to_string()),
+        workspace_anchor: None,
+        cwd_anchor: None,
+        verified_paths: Vec::new(),
+    }
+}
+
+/// Shared Step 6.4 workspace + CWD + argument-path boundary evaluator used by Step 1.8 / 6.3
+/// (`CommandPolicy::evaluate_for_agent*`) and Step 6.1 (`ApprovalRequest`).
+pub fn evaluate_workspace_boundary(
+    args: &[String],
+    ctx: &AgentNormalizationContext<'_>,
+) -> WorkspaceBoundaryVerdict {
+    let owned_ws_anchor: Option<WorkspaceAnchor>;
+    let active_ws_anchor: Option<&WorkspaceAnchor> = if let Some(anchor) = ctx.workspace_anchor {
+        if let Err(err) = anchor.verify_unchanged() {
+            return boundary_verdict_from_err(err);
+        }
+        Some(anchor)
+    } else if let Some(root) = ctx.workspace_root {
+        match WorkspaceAnchor::pin(root) {
+            Ok(anchor) => {
+                owned_ws_anchor = Some(anchor);
+                owned_ws_anchor.as_ref()
+            }
+            Err(PathNormalizationError::WorkspaceNotFound { .. }) => None,
+            Err(err) => return boundary_verdict_from_err(err),
+        }
+    } else {
+        None
+    };
+
+    let owned_cwd_anchor: Option<CwdAnchor>;
+    let active_cwd_anchor: Option<&CwdAnchor> = if let Some(cwd_a) = ctx.cwd_anchor {
+        let Some(ws_a) = active_ws_anchor else {
+            return boundary_verdict_from_err(PathNormalizationError::CwdWithoutWorkspace {
+                reason: "Pinned CWD cannot be verified without an anchored workspace".to_string(),
+            });
+        };
+        if let Err(err) = cwd_a.verify_unchanged(ws_a) {
+            return boundary_verdict_from_err(err);
+        }
+        if let Some(raw_cwd) = ctx.cwd {
+            if raw_cwd != cwd_a.raw_path && raw_cwd != cwd_a.canonical_path {
+                match CwdAnchor::pin_under_workspace(ws_a, raw_cwd) {
+                    Ok(moved) if moved.dev == cwd_a.dev && moved.ino == cwd_a.ino => {}
+                    Ok(_) => {
+                        return boundary_verdict_from_err(
+                            PathNormalizationError::CwdToctouMismatch {
+                                reason: format!(
+                                    "CWD changed from '{}' to '{}' during evaluation/execution",
+                                    cwd_a.canonical_path.display(),
+                                    raw_cwd.display()
+                                ),
+                            },
+                        );
+                    }
+                    Err(err) => return boundary_verdict_from_err(err),
+                }
+            }
+        }
+        Some(cwd_a)
+    } else if let Some(raw_cwd) = ctx.cwd {
+        if let Some(ws_a) = active_ws_anchor {
+            match CwdAnchor::pin_under_workspace(ws_a, raw_cwd) {
+                Ok(ca) => {
+                    owned_cwd_anchor = Some(ca);
+                    owned_cwd_anchor.as_ref()
+                }
+                Err(err) => return boundary_verdict_from_err(err),
+            }
+        } else {
+            if let Err(err) = check_cwd_lexical_boundary(raw_cwd, ctx.workspace_root) {
+                return boundary_verdict_from_err(err);
+            }
+            None
+        }
+    } else {
+        None
+    };
+
+    let verified_paths =
+        match check_workspace_paths_d_p0_08_with_cwd(args, active_ws_anchor, active_cwd_anchor) {
+            Ok(records) => records,
+            Err(err) => return boundary_verdict_from_err(err),
+        };
+
+    WorkspaceBoundaryVerdict {
+        decision: BoundaryDecision::Allowed,
+        reason: "Workspace and CWD boundaries verified under D-P0-08".to_string(),
+        matched_pattern: None,
+        workspace_anchor: active_ws_anchor.cloned(),
+        cwd_anchor: active_cwd_anchor.cloned(),
+        verified_paths,
+    }
 }
 
 /// Re-verifies previously pinned `VerifiedPathRecord`s against `anchor` to detect TOCTOU
@@ -1657,7 +2189,19 @@ pub fn verify_path_records_unchanged(
     anchor.verify_unchanged()?;
 
     for prior in prior_records {
-        let rel = if Path::new(&prior.raw_arg).is_absolute() {
+        let rel_buf: PathBuf;
+        let rel = if prior.resolved_path.starts_with(&anchor.canonical_path) {
+            prior
+                .resolved_path
+                .strip_prefix(&anchor.canonical_path)
+                .map_err(|_| PathNormalizationError::PathToctouMismatch {
+                    reason: format!(
+                        "Path '{}' no longer falls under anchored workspace '{}'",
+                        prior.raw_arg,
+                        anchor.canonical_path.display()
+                    ),
+                })?
+        } else if Path::new(&prior.raw_arg).is_absolute() {
             Path::new(&prior.raw_arg)
                 .strip_prefix(&anchor.canonical_path)
                 .map_err(|_| PathNormalizationError::PathToctouMismatch {
@@ -1668,7 +2212,8 @@ pub fn verify_path_records_unchanged(
                     ),
                 })?
         } else {
-            Path::new(&prior.raw_arg)
+            rel_buf = PathBuf::from(&prior.raw_arg);
+            rel_buf.as_path()
         };
 
         #[cfg(unix)]
@@ -1705,6 +2250,320 @@ pub fn verify_path_records_unchanged(
     Ok(())
 }
 
+/// Re-verifies a pinned `WorkspaceBoundaryVerdict` (`WorkspaceAnchor`, `CwdAnchor`, and
+/// `VerifiedPathRecord`s) against live state (`D-P0-08` / Step 6.4).
+pub fn verify_workspace_boundary_unchanged(
+    prior: &WorkspaceBoundaryVerdict,
+    ctx: &AgentNormalizationContext<'_>,
+) -> Result<(), PathNormalizationError> {
+    if let Some(ws_a) = prior.workspace_anchor.as_ref() {
+        ws_a.verify_unchanged()?;
+        if let Some(ctx_ws) = ctx.workspace_anchor {
+            if ctx_ws.canonical_path != ws_a.canonical_path
+                || ctx_ws.dev != ws_a.dev
+                || ctx_ws.ino != ws_a.ino
+            {
+                return Err(PathNormalizationError::WorkspaceToctouMismatch {
+                    reason: "Workspace anchor changed between verification steps (TOCTOU)"
+                        .to_string(),
+                });
+            }
+        }
+        if let Some(cwd_a) = prior.cwd_anchor.as_ref() {
+            cwd_a.verify_unchanged(ws_a)?;
+            if let Some(raw_cwd) = ctx.cwd {
+                let fresh_cwd = CwdAnchor::pin_under_workspace(ws_a, raw_cwd)?;
+                if fresh_cwd.dev != cwd_a.dev || fresh_cwd.ino != cwd_a.ino {
+                    return Err(PathNormalizationError::CwdToctouMismatch {
+                        reason: format!(
+                            "CWD '{}' moved or changed to '{}' (TOCTOU detected)",
+                            cwd_a.canonical_path.display(),
+                            raw_cwd.display()
+                        ),
+                    });
+                }
+            }
+        } else if let Some(raw_cwd) = ctx.cwd {
+            CwdAnchor::pin_under_workspace(ws_a, raw_cwd)?;
+        }
+        if !prior.verified_paths.is_empty() {
+            verify_path_records_unchanged(ws_a, &prior.verified_paths)?;
+        }
+    } else if let Some(raw_cwd) = ctx.cwd {
+        check_cwd_lexical_boundary(raw_cwd, ctx.workspace_root)?;
+    }
+
+    Ok(())
+}
+
+#[cfg(unix)]
+fn open_verified_rel_components_from_workspace(
+    anchor: &WorkspaceAnchor,
+    cwd_anchor: Option<&CwdAnchor>,
+    raw_path: &str,
+    expect_dir: bool,
+) -> Result<(OwnedFd, EntityIdentity, PathBuf), String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || has_control_or_nul(trimmed) {
+        return Err("EACCES: Empty or control-character path is forbidden".to_string());
+    }
+    let p = Path::new(trimmed);
+    if p.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(
+            "EACCES: Parent directory traversal '..' is forbidden in investigation".to_string(),
+        );
+    }
+    if is_virtual_fs_path(p) {
+        return Err(
+            "EACCES: Reading virtual/system directories (/proc, /sys, /dev) is forbidden"
+                .to_string(),
+        );
+    }
+    if let Some(kind) = matches_sensitive_credential_path(trimmed) {
+        return Err(format!(
+            "EACCES: Sensitive credential/env target ({}) is restricted in AgentSafe investigation",
+            kind
+        ));
+    }
+
+    anchor.verify_unchanged().map_err(|e| {
+        let (_, reason, _) = e.into_action_reason_pattern();
+        format!("EACCES: {reason}")
+    })?;
+    if let Some(cwd_a) = cwd_anchor {
+        cwd_a.verify_unchanged(anchor).map_err(|e| {
+            let (_, reason, _) = e.into_action_reason_pattern();
+            format!("EACCES: {reason}")
+        })?;
+    }
+
+    let rel: PathBuf = if p.is_absolute() {
+        p.strip_prefix(&anchor.canonical_path)
+            .map(|r| r.to_path_buf())
+            .map_err(|_| {
+                format!(
+                    "EACCES: Target '{}' is outside bound workspace_root",
+                    raw_path
+                )
+            })?
+    } else if let Some(cwd_a) = cwd_anchor {
+        cwd_a.relative_to_workspace.join(p)
+    } else {
+        p.to_path_buf()
+    };
+
+    let components: Vec<&OsStr> = rel
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s),
+            Component::CurDir => None,
+            _ => None,
+        })
+        .collect();
+
+    let mut curr_fd = open_dir_nofollow(&anchor.canonical_path)
+        .map_err(|e| format!("EACCES: Failed to open workspace root: {e}"))?;
+    let mut curr_path = anchor.canonical_path.clone();
+
+    if components.is_empty() {
+        if !expect_dir {
+            return Err("EACCES: Target is a directory, not a regular file".to_string());
+        }
+        let id = fstat_identity(&curr_fd)
+            .map_err(|e| format!("EACCES: Failed to fstat workspace root: {e}"))?;
+        return Ok((curr_fd, id, curr_path));
+    }
+
+    for (idx, seg) in components.iter().enumerate() {
+        let is_last = idx + 1 == components.len();
+        curr_path.push(seg);
+
+        let c_name = CString::new(seg.as_bytes())
+            .map_err(|_| "EACCES: NUL byte in path component".to_string())?;
+        let flags = if !is_last || expect_dir {
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC
+        } else {
+            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC
+        };
+        let raw_fd = unsafe { libc::openat(curr_fd.as_raw_fd(), c_name.as_ptr(), flags) };
+        if raw_fd < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ELOOP) || openat_is_symlink(&curr_fd, seg) {
+                return Err(format!(
+                    "EACCES: Symlink component in path '{}' is forbidden in AgentSafe investigation (D-P0-08)",
+                    raw_path
+                ));
+            }
+            if err.raw_os_error() == Some(libc::ENOTDIR) {
+                return Err(format!("EACCES: '{}' is not a directory", raw_path));
+            }
+            return Err(format!(
+                "EACCES: Failed to open '{}' safely with openat/O_NOFOLLOW: {}",
+                raw_path, err
+            ));
+        }
+        let next_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        let next_id = fstat_identity(&next_fd)
+            .map_err(|e| format!("EACCES: Failed to fstat '{}': {e}", raw_path))?;
+
+        let fmt = next_id.mode & libc::S_IFMT;
+        if fmt == libc::S_IFLNK {
+            return Err(format!(
+                "EACCES: Symlink component in path '{}' is forbidden in AgentSafe investigation (D-P0-08)",
+                raw_path
+            ));
+        }
+        if fmt == libc::S_IFDIR && is_world_writable_unsticky_mode(next_id.mode) {
+            return Err(format!(
+                "EACCES: Directory '{}' is world-writable without sticky bit (D-P0-08)",
+                curr_path.display()
+            ));
+        }
+
+        if is_last {
+            if expect_dir && fmt != libc::S_IFDIR {
+                return Err(format!("EACCES: '{}' is not a directory", raw_path));
+            }
+            if !expect_dir && fmt != libc::S_IFREG {
+                return Err(format!("EACCES: '{}' is not a regular file", raw_path));
+            }
+            return Ok((next_fd, next_id, curr_path));
+        }
+        curr_fd = next_fd;
+    }
+
+    unreachable!()
+}
+
+/// Opens and reads up to `max_bytes` of a regular file strictly via `openat` + `O_NOFOLLOW` FD
+/// inside `anchor` (and optional `cwd_anchor`), eliminating path-based TOCTOU (`D-P0-08`).
+pub fn read_verified_workspace_file_nofollow(
+    anchor: &WorkspaceAnchor,
+    cwd_anchor: Option<&CwdAnchor>,
+    raw_path: &str,
+    max_bytes: usize,
+) -> Result<(Vec<u8>, bool), String> {
+    #[cfg(unix)]
+    {
+        let (fd, _id, _path) =
+            open_verified_rel_components_from_workspace(anchor, cwd_anchor, raw_path, false)?;
+        let file = std::fs::File::from(fd);
+        let mut buf = Vec::new();
+        file.take((max_bytes + 1) as u64)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("Failed to read verified file FD: {e}"))?;
+        let truncated = buf.len() > max_bytes;
+        if truncated {
+            buf.truncate(max_bytes);
+        }
+        Ok((buf, truncated))
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = (anchor, cwd_anchor, raw_path, max_bytes);
+        Err("FD-based O_NOFOLLOW file reading requires Unix".to_string())
+    }
+}
+
+/// Opens and lists a directory strictly via `openat` + `O_DIRECTORY | O_NOFOLLOW` + `fdopendir` +
+/// `fstatat(..., AT_SYMLINK_NOFOLLOW)` inside `anchor` (`D-P0-08`).
+pub fn read_verified_workspace_directory_nofollow(
+    anchor: &WorkspaceAnchor,
+    cwd_anchor: Option<&CwdAnchor>,
+    raw_path: &str,
+    show_hidden: bool,
+    limit: usize,
+) -> Result<(Vec<VerifiedDirEntry>, bool), String> {
+    #[cfg(unix)]
+    {
+        let (dir_fd, _id, _path) =
+            open_verified_rel_components_from_workspace(anchor, cwd_anchor, raw_path, true)?;
+        let dup_fd = unsafe { libc::dup(dir_fd.as_raw_fd()) };
+        if dup_fd < 0 {
+            return Err(format!(
+                "Failed to dup verified directory FD: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let dir_ptr = unsafe { libc::fdopendir(dup_fd) };
+        if dir_ptr.is_null() {
+            let err = std::io::Error::last_os_error();
+            unsafe { libc::close(dup_fd) };
+            return Err(format!("Failed to fdopendir verified FD: {err}"));
+        }
+
+        struct DirGuard(*mut libc::DIR);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    libc::closedir(self.0);
+                }
+            }
+        }
+        let _guard = DirGuard(dir_ptr);
+
+        let mut entries = Vec::new();
+        loop {
+            let entry_ptr = unsafe { libc::readdir(dir_ptr) };
+            if entry_ptr.is_null() {
+                break;
+            }
+            let c_name = unsafe { CStr::from_ptr((*entry_ptr).d_name.as_ptr()) };
+            let Ok(name) = c_name.to_str() else {
+                continue;
+            };
+            if name == "." || name == ".." {
+                continue;
+            }
+            if !show_hidden && name.starts_with('.') {
+                continue;
+            }
+            if name == ".git" {
+                continue;
+            }
+
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            let rc = unsafe {
+                libc::fstatat(
+                    dir_fd.as_raw_fd(),
+                    c_name.as_ptr(),
+                    &mut st,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            };
+            if rc != 0 {
+                continue;
+            }
+            let mode = st.st_mode;
+            let fmt = mode & libc::S_IFMT;
+            entries.push(VerifiedDirEntry {
+                name: name.to_string(),
+                is_dir: fmt == libc::S_IFDIR,
+                is_symlink: fmt == libc::S_IFLNK,
+                size: st.st_size.max(0) as u64,
+            });
+        }
+
+        entries.sort_by(|a, b| {
+            b.is_dir
+                .cmp(&a.is_dir)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        let has_more = entries.len() > limit;
+        if has_more {
+            entries.truncate(limit);
+        }
+        Ok((entries, has_more))
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = (anchor, cwd_anchor, raw_path, show_hidden, limit);
+        Err("FD-based O_NOFOLLOW directory reading requires Unix".to_string())
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -1727,10 +2586,8 @@ mod tests {
 
     #[test]
     fn test_step6_2_executable_normalization_pins_entity_and_rejects_user_local_and_builtins() {
-        let base = std::env::temp_dir().join(format!(
-            "waddle_s62_exec_{}",
-            uuid::Uuid::new_v4().simple()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("waddle_s62_exec_{}", uuid::Uuid::new_v4().simple()));
         let sys_bin = base.join("sysbin");
         let local_bin = base.join("home_user/.local/bin");
         make_dir_0755(&base);
@@ -1755,6 +2612,8 @@ mod tests {
         let ctx = AgentNormalizationContext {
             workspace_anchor: None,
             workspace_root: None,
+            cwd_anchor: None,
+            cwd: None,
             exec_config: clean_cfg.clone(),
         };
         let eval = CommandPolicy::evaluate_for_agent_with_context("ls -la 'hello world'", &ctx);
@@ -1776,7 +2635,10 @@ mod tests {
         // 2. Real system AgentSafeCommand records normalized_command + pinned /usr/bin/*
         let safe_cmd = AgentSafeCommand::try_new("ls -la 'hello world'", None).unwrap();
         assert_eq!(safe_cmd.as_str(), "ls -la 'hello world'");
-        assert_eq!(safe_cmd.normalized_as_str(), "/usr/bin/ls -la 'hello world'");
+        assert_eq!(
+            safe_cmd.normalized_as_str(),
+            "/usr/bin/ls -la 'hello world'"
+        );
         assert_eq!(
             safe_cmd.normalized_executable().unwrap().resolved_path,
             PathBuf::from("/usr/bin/ls")
@@ -1792,22 +2654,34 @@ mod tests {
             let git_hook_ctx = AgentNormalizationContext {
                 workspace_anchor: None,
                 workspace_root: None,
+                cwd_anchor: None,
+                cwd: None,
                 exec_config: git_hook_cfg,
             };
-            let git_eval = CommandPolicy::evaluate_for_agent_with_context("git status", &git_hook_ctx);
+            let git_eval =
+                CommandPolicy::evaluate_for_agent_with_context("git status", &git_hook_ctx);
             assert_eq!(git_eval.action, AgentPolicyAction::AgentSafe);
             assert_eq!(
                 git_eval.normalized_command.as_deref(),
                 Some("/usr/bin/git status")
             );
             assert_eq!(
-                git_eval.normalized_executable.as_ref().unwrap().resolved_path,
+                git_eval
+                    .normalized_executable
+                    .as_ref()
+                    .unwrap()
+                    .resolved_path,
                 PathBuf::from("/usr/bin/git")
             );
         }
 
         // 3. Shell-only builtins excluded (D-P0-06)
-        for builtin in ["cd /tmp", "export FOO=bar", "alias ls=echo", "source ~/.bashrc"] {
+        for builtin in [
+            "cd /tmp",
+            "export FOO=bar",
+            "alias ls=echo",
+            "source ~/.bashrc",
+        ] {
             let b_eval = CommandPolicy::evaluate_for_agent_with_context(builtin, &ctx);
             assert_ne!(
                 b_eval.action,
@@ -1872,8 +2746,7 @@ mod tests {
         // B. Attack 1: Drop a shadowing executable into early_dir (PATH hijack without changing PATH string!)
         let evil_cat = early_dir.join("cat");
         make_exec_file(&evil_cat, "#!/bin/sh\necho HIJACKED\n");
-        let eval_drop =
-            CommandPolicy::evaluate_for_agent_with_context("cat note.txt", &ctx_before);
+        let eval_drop = CommandPolicy::evaluate_for_agent_with_context("cat note.txt", &ctx_before);
         assert_eq!(eval_drop.action, AgentPolicyAction::AgentReview);
         assert_eq!(
             eval_drop.matched_pattern.as_deref(),
@@ -2132,6 +3005,7 @@ mod tests {
             step_index: 1,
             session_id: "sess_s62".to_string(),
             pane_id: None,
+            workspace_root: None,
             cwd: ws.to_string_lossy().to_string(),
             raw_command: "cat ext_link".to_string(),
             created_at_ms: 1_766_000_000_000,
@@ -2163,6 +3037,7 @@ mod tests {
             step_index: 2,
             session_id: "sess_s62".to_string(),
             pane_id: None,
+            workspace_root: None,
             cwd: ws.to_string_lossy().to_string(),
             raw_command: "cat ext_link".to_string(),
             created_at_ms: 1_766_000_000_000,
@@ -2198,6 +3073,7 @@ mod tests {
             step_index: 3,
             session_id: "sess_s62".to_string(),
             pane_id: None,
+            workspace_root: None,
             cwd: ws.to_string_lossy().to_string(),
             raw_command: "cat ext_link".to_string(),
             created_at_ms: 1_766_000_000_000,
@@ -2215,6 +3091,410 @@ mod tests {
             err_ws_swap,
             ApprovalModelError::NormalizationIntegrityViolation { .. }
         ));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_step6_4_cwd_anchor_relative_resolution_and_escape_rejection() {
+        let base = std::env::temp_dir().join(format!(
+            "waddle_s64_cwd_rel_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let ws = base.join("ws");
+        let sub = ws.join("sub");
+        let deep = sub.join("deep");
+        let outside = base.join("outside");
+        let outside_ssh = outside.join(".ssh");
+        make_dir_0755(&base);
+        make_dir_0755(&ws);
+        make_dir_0755(&sub);
+        make_dir_0755(&deep);
+        make_dir_0755(&outside);
+        make_dir_0755(&outside_ssh);
+
+        let ok_file = sub.join("ok.txt");
+        std::fs::write(&ok_file, "inside-sub\n").unwrap();
+        let ws_root_file = ws.join("root.txt");
+        std::fs::write(&ws_root_file, "inside-root\n").unwrap();
+        let outside_file = outside.join("secret.txt");
+        std::fs::write(&outside_file, "outside-secret\n").unwrap();
+
+        let link_out = sub.join("link_out.txt");
+        std::os::unix::fs::symlink(&outside_file, &link_out).unwrap();
+        let sym_sub = ws.join("sym_sub");
+        std::os::unix::fs::symlink(&outside, &sym_sub).unwrap();
+        let sym_ssh = ws.join("sym_ssh");
+        std::os::unix::fs::symlink(&outside_ssh, &sym_ssh).unwrap();
+        let sym_proc = ws.join("sym_proc");
+        std::os::unix::fs::symlink("/proc", &sym_proc).unwrap();
+
+        let ws_anchor = WorkspaceAnchor::pin(&ws).unwrap();
+        let cwd_anchor = CwdAnchor::pin_under_workspace(&ws_anchor, &sub).unwrap();
+        assert_eq!(cwd_anchor.relative_to_workspace, PathBuf::from("sub"));
+        assert_eq!(
+            cwd_anchor.canonical_path,
+            ws_anchor.canonical_path.join("sub")
+        );
+
+        let ctx = AgentNormalizationContext::with_workspace_and_cwd(
+            &ws_anchor,
+            &cwd_anchor,
+            ExecutableResolutionConfig::from_env(false),
+        );
+
+        // 1. Relative file/dir inside pinned CWD resolves from workspace_root and yields AgentSafe
+        let eval_cat = CommandPolicy::evaluate_for_agent_with_context("cat ok.txt", &ctx);
+        assert_eq!(eval_cat.action, AgentPolicyAction::AgentSafe);
+        assert_eq!(eval_cat.verified_paths.len(), 1);
+        assert_eq!(
+            eval_cat.verified_paths[0].resolved_path,
+            ws_anchor.canonical_path.join("sub/ok.txt")
+        );
+        assert!(eval_cat.cwd_anchor.is_some());
+        let reval_ok =
+            CommandPolicy::revalidate_agent_evaluation_with_context("cat ok.txt", &eval_cat, &ctx);
+        assert_eq!(reval_ok.action, AgentPolicyAction::AgentSafe);
+
+        // `../root.txt` stays inside ws_anchor, but parent `..` traversal is still denied for AgentSafe!
+        let eval_parent_in_ws =
+            CommandPolicy::evaluate_for_agent_with_context("cat ../root.txt", &ctx);
+        assert_eq!(eval_parent_in_ws.action, AgentPolicyAction::AgentReview);
+        assert_eq!(
+            eval_parent_in_ws.matched_pattern.as_deref(),
+            Some("parent_traversal")
+        );
+
+        // 2. Listing `.` under verified CWD resolves to ws/sub and is AgentSafe
+        let eval_ls = CommandPolicy::evaluate_for_agent_with_context("ls .", &ctx);
+        assert_eq!(eval_ls.action, AgentPolicyAction::AgentSafe);
+        assert_eq!(eval_ls.verified_paths.len(), 1);
+        assert_eq!(
+            eval_ls.verified_paths[0].resolved_path,
+            ws_anchor.canonical_path.join("sub")
+        );
+
+        // 3. Relative escape out of workspace -> AgentReview
+        let eval_escape =
+            CommandPolicy::evaluate_for_agent_with_context("cat ../../outside/secret.txt", &ctx);
+        assert_eq!(eval_escape.action, AgentPolicyAction::AgentReview);
+
+        // 4. Symlink argument inside verified CWD -> AgentReview (symlink_in_path)
+        let eval_symlink = CommandPolicy::evaluate_for_agent_with_context("cat link_out.txt", &ctx);
+        assert_eq!(eval_symlink.action, AgentPolicyAction::AgentReview);
+        assert!(matches!(
+            eval_symlink.matched_pattern.as_deref(),
+            Some("symlink_in_path") | Some("symlink_target_outside_workspace")
+        ));
+
+        // 5. Direct CwdAnchor::pin_under_workspace denials
+        assert!(matches!(
+            CwdAnchor::pin_under_workspace(&ws_anchor, &outside),
+            Err(PathNormalizationError::CwdOutsideWorkspace { .. })
+        ));
+        assert!(matches!(
+            CwdAnchor::pin_under_workspace(&ws_anchor, &sym_sub),
+            Err(PathNormalizationError::CwdSymlinkInPath { .. })
+        ));
+
+        // 6. Symlink CWD resolving to sensitive credential or virtual FS -> AgentBlock
+        let ctx_ssh = AgentNormalizationContext::with_workspace_and_cwd_paths(
+            Some(&ws),
+            Some(&sym_ssh),
+            false,
+        );
+        let verdict_ssh = evaluate_workspace_boundary(&[], &ctx_ssh);
+        assert_eq!(verdict_ssh.decision, BoundaryDecision::AgentBlock);
+        assert_eq!(
+            verdict_ssh.matched_pattern.as_deref(),
+            Some("sensitive_credential_target")
+        );
+
+        let ctx_proc = AgentNormalizationContext::with_workspace_and_cwd_paths(
+            Some(&ws),
+            Some(&sym_proc),
+            false,
+        );
+        let verdict_proc = evaluate_workspace_boundary(&[], &ctx_proc);
+        assert_eq!(verdict_proc.decision, BoundaryDecision::AgentBlock);
+        assert_eq!(
+            verdict_proc.matched_pattern.as_deref(),
+            Some("virtual_fs_target")
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_step6_4_cwd_out_of_workspace_or_symlink_blocks_flag_only_agent_safe() {
+        let base = std::env::temp_dir().join(format!(
+            "waddle_s64_cwd_flags_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let ws = base.join("ws");
+        let outside = base.join("outside");
+        make_dir_0755(&base);
+        make_dir_0755(&ws);
+        make_dir_0755(&outside);
+
+        let sym_cwd = ws.join("sym_cwd");
+        std::os::unix::fs::symlink(&outside, &sym_cwd).unwrap();
+        let sym_proc = ws.join("sym_proc");
+        std::os::unix::fs::symlink("/proc", &sym_proc).unwrap();
+
+        // Flag-only command `ls -la` with CWD outside workspace -> AgentReview (NOT AgentSafe)
+        let ctx_out = AgentNormalizationContext::with_workspace_and_cwd_paths(
+            Some(&ws),
+            Some(&outside),
+            false,
+        );
+        let eval_out = CommandPolicy::evaluate_for_agent_with_context("ls -la", &ctx_out);
+        assert_eq!(eval_out.action, AgentPolicyAction::AgentReview);
+        assert_eq!(
+            eval_out.matched_pattern.as_deref(),
+            Some("cwd_outside_workspace")
+        );
+
+        // `pwd` with symlinked CWD -> AgentReview (NOT AgentSafe)
+        let ctx_sym = AgentNormalizationContext::with_workspace_and_cwd_paths(
+            Some(&ws),
+            Some(&sym_cwd),
+            false,
+        );
+        let eval_sym = CommandPolicy::evaluate_for_agent_with_context("pwd", &ctx_sym);
+        assert_eq!(eval_sym.action, AgentPolicyAction::AgentReview);
+        assert_eq!(
+            eval_sym.matched_pattern.as_deref(),
+            Some("cwd_symlink_in_path")
+        );
+
+        // `ls -la` with CWD symlinked to /proc -> AgentBlock
+        let ctx_proc = AgentNormalizationContext::with_workspace_and_cwd_paths(
+            Some(&ws),
+            Some(&sym_proc),
+            false,
+        );
+        let eval_proc = CommandPolicy::evaluate_for_agent_with_context("ls -la", &ctx_proc);
+        assert_eq!(eval_proc.action, AgentPolicyAction::AgentBlock);
+        assert_eq!(
+            eval_proc.matched_pattern.as_deref(),
+            Some("virtual_fs_target")
+        );
+
+        // CWD without bound workspace_root -> AgentReview (never AgentSafe)
+        let ctx_no_ws =
+            AgentNormalizationContext::with_workspace_and_cwd_paths(None, Some(&ws), false);
+        let eval_no_ws = CommandPolicy::evaluate_for_agent_with_context("pwd", &ctx_no_ws);
+        assert_eq!(eval_no_ws.action, AgentPolicyAction::AgentReview);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_step6_4_cwd_toctou_swap_rejected_in_policy_and_approval() {
+        let base = std::env::temp_dir().join(format!(
+            "waddle_s64_cwd_toctou_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let ws = base.join("ws");
+        let sub = ws.join("sub");
+        let sub_other = ws.join("sub_other");
+        let sub_old = ws.join("sub_old");
+        let outside = base.join("outside");
+        make_dir_0755(&base);
+        make_dir_0755(&ws);
+        make_dir_0755(&sub);
+        make_dir_0755(&sub_other);
+        make_dir_0755(&outside);
+
+        std::fs::write(sub.join("ok.txt"), "v1\n").unwrap();
+        std::fs::write(sub_other.join("ok.txt"), "v2\n").unwrap();
+        std::fs::write(outside.join("ext.txt"), "ext\n").unwrap();
+
+        let ws_anchor = WorkspaceAnchor::pin(&ws).unwrap();
+        let cwd_anchor = CwdAnchor::pin_under_workspace(&ws_anchor, &sub).unwrap();
+        let exec_cfg = ExecutableResolutionConfig::from_env(false);
+        let ctx = AgentNormalizationContext::with_workspace_and_cwd(
+            &ws_anchor,
+            &cwd_anchor,
+            exec_cfg.clone(),
+        );
+
+        // 1. Revalidation in CommandPolicy fails if CWD directory is swapped mid-run
+        let eval_safe = CommandPolicy::evaluate_for_agent_with_context("cat ok.txt", &ctx);
+        assert_eq!(eval_safe.action, AgentPolicyAction::AgentSafe);
+        assert!(eval_safe.cwd_anchor.is_some());
+
+        std::fs::rename(&sub, &sub_old).unwrap();
+        std::fs::rename(&sub_other, &sub).unwrap();
+        let reval_swapped =
+            CommandPolicy::revalidate_agent_evaluation_with_context("cat ok.txt", &eval_safe, &ctx);
+        assert_eq!(reval_swapped.action, AgentPolicyAction::AgentReview);
+        assert_eq!(
+            reval_swapped.matched_pattern.as_deref(),
+            Some("cwd_toctou_mismatch")
+        );
+
+        // 2. Step 6.1 ApprovalRequest: CWD swapped between create() and approve() -> NormalizationIntegrityViolation
+        let sub2 = ws.join("sub2");
+        let sub2_swap = ws.join("sub2_swap");
+        let sub2_old = ws.join("sub2_old");
+        make_dir_0755(&sub2);
+        make_dir_0755(&sub2_swap);
+
+        let ctx_create =
+            AgentNormalizationContext::with_workspace_and_cwd_paths(Some(&ws), Some(&sub2), false);
+        let params1 = ApprovalRequestParams {
+            approval_id: "apr_s64_1".to_string(),
+            run_id: "run_s64".to_string(),
+            step_index: 1,
+            session_id: "sess_s64".to_string(),
+            pane_id: None,
+            workspace_root: Some(ws.to_string_lossy().to_string()),
+            cwd: sub2.to_string_lossy().to_string(),
+            raw_command: "cat ../../outside/ext.txt".to_string(),
+            created_at_ms: 1_766_000_000_000,
+            timeout_ms: Some(60_000),
+        };
+        let mut req1 = ApprovalRequest::create_with_context(params1, &ctx_create).unwrap();
+        assert_eq!(req1.state, ApprovalState::Pending);
+        assert!(req1.pinned_cwd_anchor.is_some());
+        assert_eq!(
+            req1.boundary_verdict.as_ref().map(|v| v.decision),
+            Some(BoundaryDecision::AgentReview)
+        );
+
+        std::fs::rename(&sub2, &sub2_old).unwrap();
+        std::fs::rename(&sub2_swap, &sub2).unwrap();
+        let err_approve = req1
+            .approve_with_context(1_766_000_001_000, None, &ctx_create)
+            .unwrap_err();
+        assert!(matches!(
+            err_approve,
+            ApprovalModelError::NormalizationIntegrityViolation { .. }
+        ));
+
+        // 3. Step 6.1 ApprovalRequest: CWD replaced with symlink between approve() and consume_ticket()
+        let sub3 = ws.join("sub3");
+        make_dir_0755(&sub3);
+        let ctx_sub3 =
+            AgentNormalizationContext::with_workspace_and_cwd_paths(Some(&ws), Some(&sub3), false);
+        let params2 = ApprovalRequestParams {
+            approval_id: "apr_s64_2".to_string(),
+            run_id: "run_s64".to_string(),
+            step_index: 2,
+            session_id: "sess_s64".to_string(),
+            pane_id: None,
+            workspace_root: Some(ws.to_string_lossy().to_string()),
+            cwd: sub3.to_string_lossy().to_string(),
+            raw_command: "cat ../../outside/ext.txt".to_string(),
+            created_at_ms: 1_766_000_000_000,
+            timeout_ms: Some(60_000),
+        };
+        let mut req2 = ApprovalRequest::create_with_context(params2, &ctx_sub3).unwrap();
+        let ticket2 = req2
+            .approve_with_context(1_766_000_001_000, None, &ctx_sub3)
+            .unwrap();
+
+        std::fs::remove_dir(&sub3).unwrap();
+        std::os::unix::fs::symlink(&outside, &sub3).unwrap();
+        let err_consume = req2
+            .consume_ticket_with_context(
+                &ticket2,
+                "run_s64",
+                2,
+                "cat ../../outside/ext.txt",
+                1_766_000_002_000,
+                &ctx_sub3,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err_consume,
+            ApprovalModelError::NormalizationIntegrityViolation { .. }
+        ));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_step6_4_investigation_nofollow_readers_and_cwd_boundary() {
+        let base = std::env::temp_dir().join(format!(
+            "waddle_s64_inv_nofollow_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let ws = base.join("ws");
+        let sub = ws.join("sub");
+        let outside = base.join("outside");
+        make_dir_0755(&base);
+        make_dir_0755(&ws);
+        make_dir_0755(&sub);
+        make_dir_0755(&outside);
+
+        std::fs::write(sub.join("notes.txt"), "hello-nofollow").unwrap();
+        std::fs::write(outside.join("secret.txt"), "top-secret").unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.txt"), sub.join("sym_file.txt")).unwrap();
+        std::os::unix::fs::symlink(&outside, sub.join("sym_dir")).unwrap();
+
+        let ws_anchor = WorkspaceAnchor::pin(&ws).unwrap();
+        let cwd_anchor = CwdAnchor::pin_under_workspace(&ws_anchor, &sub).unwrap();
+
+        // Regular relative file read succeeds via openat + O_NOFOLLOW + fstat + File::from(fd)
+        let (bytes, truncated) =
+            read_verified_workspace_file_nofollow(&ws_anchor, Some(&cwd_anchor), "notes.txt", 1024)
+                .unwrap();
+        assert!(!truncated);
+        assert_eq!(bytes, b"hello-nofollow");
+
+        // Regular directory listing succeeds via openat + O_DIRECTORY + O_NOFOLLOW + fdopendir
+        let (entries, dir_truncated) = read_verified_workspace_directory_nofollow(
+            &ws_anchor,
+            Some(&cwd_anchor),
+            ".",
+            true,
+            50,
+        )
+        .unwrap();
+        assert!(!dir_truncated);
+        assert!(entries
+            .iter()
+            .any(|e| e.name == "notes.txt" && !e.is_dir && !e.is_symlink));
+        assert!(entries
+            .iter()
+            .any(|e| e.name == "sym_file.txt" && e.is_symlink));
+
+        // Symlink file & symlink directory targets are rejected with EACCES
+        let err_file = read_verified_workspace_file_nofollow(
+            &ws_anchor,
+            Some(&cwd_anchor),
+            "sym_file.txt",
+            1024,
+        )
+        .unwrap_err();
+        assert!(err_file.contains("EACCES"));
+
+        let err_dir = read_verified_workspace_directory_nofollow(
+            &ws_anchor,
+            Some(&cwd_anchor),
+            "sym_dir",
+            true,
+            50,
+        )
+        .unwrap_err();
+        assert!(err_dir.contains("EACCES"));
+
+        // Escape traversal rejected with EACCES
+        let err_escape = read_verified_workspace_file_nofollow(
+            &ws_anchor,
+            Some(&cwd_anchor),
+            "../../outside/secret.txt",
+            1024,
+        )
+        .unwrap_err();
+        assert!(err_escape.contains("EACCES"));
 
         let _ = std::fs::remove_dir_all(&base);
     }

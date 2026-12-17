@@ -1,10 +1,11 @@
 use crate::agent_review::argv_schema::validate_command_argv_schema;
 use crate::agent_review::git_isolation::verify_git_repo_isolation;
 use crate::agent_review::normalization::{
-    build_normalized_command_string, check_lexical_d_p0_08_block_targets,
-    check_workspace_paths_d_p0_08, normalize_allowlisted_executable, verify_executable_unchanged,
-    verify_path_records_unchanged, AgentNormalizationContext, NormalizedExecutable,
-    PathNormalizationError, VerifiedPathRecord, WorkspaceAnchor,
+    build_normalized_command_string, check_cwd_lexical_boundary,
+    check_lexical_d_p0_08_block_targets, check_workspace_paths_d_p0_08,
+    evaluate_workspace_boundary, normalize_allowlisted_executable, verify_executable_unchanged,
+    verify_path_records_unchanged, AgentNormalizationContext, BoundaryDecision, CwdAnchor,
+    NormalizedExecutable, PathNormalizationError, VerifiedPathRecord, WorkspaceAnchor,
 };
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -47,6 +48,8 @@ pub struct AgentPolicyEvaluation {
     pub normalized_executable: Option<NormalizedExecutable>,
     #[serde(default)]
     pub workspace_anchor: Option<WorkspaceAnchor>,
+    #[serde(default)]
+    pub cwd_anchor: Option<CwdAnchor>,
     #[serde(default)]
     pub verified_paths: Vec<VerifiedPathRecord>,
 }
@@ -588,8 +591,10 @@ impl CommandPolicy {
         workspace_root: Option<&Path>,
         require_abs_exec_path: bool,
     ) -> AgentPolicyEvaluation {
-        let ctx =
-            AgentNormalizationContext::from_workspace_path_opt(workspace_root, require_abs_exec_path);
+        let ctx = AgentNormalizationContext::from_workspace_path_opt(
+            workspace_root,
+            require_abs_exec_path,
+        );
         Self::evaluate_for_agent_with_context(cmd, &ctx)
     }
 
@@ -629,6 +634,7 @@ impl CommandPolicy {
                 normalized_command: None,
                 normalized_executable: None,
                 workspace_anchor: None,
+                cwd_anchor: None,
                 verified_paths: Vec::new(),
             };
         }
@@ -659,6 +665,13 @@ impl CommandPolicy {
                 return agent_block(&reason, pattern);
             }
         }
+        if let Some(raw_cwd) = ctx.cwd {
+            if let Err(err) = check_cwd_lexical_boundary(raw_cwd, ctx.workspace_root) {
+                if err.is_block() {
+                    return path_error_to_agent_eval(err);
+                }
+            }
+        }
 
         // 4. Non-mutating shell metacharacters (pipes / chains): Review with decompose hint
         if scan.has_metachar || segments.len() > 1 {
@@ -685,6 +698,7 @@ impl CommandPolicy {
                 normalized_command: None,
                 normalized_executable: None,
                 workspace_anchor: None,
+                cwd_anchor: None,
                 verified_paths: Vec::new(),
             };
         }
@@ -729,7 +743,8 @@ impl CommandPolicy {
         };
 
         // 8. Command-specific argv schema validation (Step 6.3)
-        if let Err((reason, pat)) = validate_command_argv_schema(&norm_exec.command_name, &argv[1..])
+        if let Err((reason, pat)) =
+            validate_command_argv_schema(&norm_exec.command_name, &argv[1..])
         {
             if let Some(block_eval) = check_d_p0_08_block_on_args(&argv[1..], ctx) {
                 return block_eval;
@@ -737,36 +752,32 @@ impl CommandPolicy {
             return agent_review(&reason, Some(pat), None);
         }
 
-        // 9. Workspace anchor & component-wise openat + O_NOFOLLOW path normalization (D-P0-08)
-        let owned_anchor: Option<WorkspaceAnchor>;
-        let active_anchor: Option<&WorkspaceAnchor> = if let Some(anchor) = ctx.workspace_anchor {
-            if let Err(err) = anchor.verify_unchanged() {
-                return path_error_to_agent_eval(err);
+        // 9. Workspace & CWD boundary verification + component-wise openat + O_NOFOLLOW (D-P0-08 / Step 6.4)
+        let boundary = evaluate_workspace_boundary(&argv[1..], ctx);
+        match boundary.decision {
+            BoundaryDecision::AgentBlock => {
+                return agent_block(
+                    &boundary.reason,
+                    boundary
+                        .matched_pattern
+                        .as_deref()
+                        .unwrap_or("virtual_fs_target"),
+                );
             }
-            Some(anchor)
-        } else if let Some(root) = ctx.workspace_root {
-            match WorkspaceAnchor::pin(root) {
-                Ok(anchor) => {
-                    owned_anchor = Some(anchor);
-                    owned_anchor.as_ref()
-                }
-                Err(PathNormalizationError::WorkspaceNotFound { .. }) => None,
-                Err(err) => return path_error_to_agent_eval(err),
+            BoundaryDecision::AgentReview => {
+                return agent_review(&boundary.reason, boundary.matched_pattern.as_deref(), None);
             }
-        } else {
-            None
-        };
-
-        let mut verified_paths = match check_workspace_paths_d_p0_08(&argv[1..], active_anchor) {
-            Ok(records) => records,
-            Err(err) => return path_error_to_agent_eval(err),
-        };
+            BoundaryDecision::Allowed => {}
+        }
+        let active_anchor = boundary.workspace_anchor;
+        let active_cwd_anchor = boundary.cwd_anchor;
+        let mut verified_paths = boundary.verified_paths;
 
         // 9b. Git repository isolation verification (Step 6.3):
         // When `git` runs inside an anchored workspace on disk, verify `.git` boundary and
         // inspect `.git/config` via openat + O_NOFOLLOW, pinning `.git/config` against TOCTOU.
         if norm_exec.command_name == "git" {
-            if let Some(anchor) = active_anchor {
+            if let Some(anchor) = active_anchor.as_ref() {
                 match verify_git_repo_isolation(anchor) {
                     Ok(git_cfg_record) => verified_paths.push(git_cfg_record),
                     Err((reason, pat)) => return agent_review(&reason, Some(pat), None),
@@ -774,8 +785,7 @@ impl CommandPolicy {
             }
         }
 
-        let normalized_command =
-            build_normalized_command_string(trimmed, &norm_exec.resolved_path);
+        let normalized_command = build_normalized_command_string(trimmed, &norm_exec.resolved_path);
         let mut normalized_argv = argv;
         normalized_argv[0] = norm_exec.resolved_path.to_string_lossy().to_string();
 
@@ -791,13 +801,14 @@ impl CommandPolicy {
             decompose_hint: None,
             normalized_command: Some(normalized_command),
             normalized_executable: Some(norm_exec),
-            workspace_anchor: active_anchor.cloned(),
+            workspace_anchor: active_anchor,
+            cwd_anchor: active_cwd_anchor,
             verified_paths,
         }
     }
 
     /// Re-evaluates a previously checked command against pinned executable, PATH, workspace anchor,
-    /// and path `(st_dev, st_ino)` records to detect TOCTOU tampering before execution/handoff.
+    /// CWD anchor, and path `(st_dev, st_ino)` records to detect TOCTOU tampering before execution/handoff.
     pub fn revalidate_agent_evaluation_with_context(
         cmd: &str,
         prior_eval: &AgentPolicyEvaluation,
@@ -825,6 +836,25 @@ impl CommandPolicy {
                     );
                 }
             }
+
+            if let Some(prior_cwd) = prior_eval.cwd_anchor.as_ref() {
+                if let Err(err) = prior_cwd.verify_unchanged(prior_anchor) {
+                    return path_error_to_agent_eval(err);
+                }
+                match fresh.cwd_anchor.as_ref() {
+                    Some(fresh_cwd)
+                        if fresh_cwd.canonical_path == prior_cwd.canonical_path
+                            && fresh_cwd.dev == prior_cwd.dev
+                            && fresh_cwd.ino == prior_cwd.ino => {}
+                    _ => {
+                        return agent_review(
+                            "CWD anchor changed between evaluation and re-verification (TOCTOU)",
+                            Some("cwd_toctou_mismatch"),
+                            None,
+                        );
+                    }
+                }
+            }
         }
 
         if let Some(prior_exec) = prior_eval.normalized_executable.as_ref() {
@@ -850,7 +880,8 @@ impl CommandPolicy {
                     None,
                 );
             };
-            if let Err(err) = verify_path_records_unchanged(active_anchor, &prior_eval.verified_paths)
+            if let Err(err) =
+                verify_path_records_unchanged(active_anchor, &prior_eval.verified_paths)
             {
                 return path_error_to_agent_eval(err);
             }
@@ -865,37 +896,25 @@ fn check_d_p0_08_block_on_loose_args(
     ctx: &AgentNormalizationContext<'_>,
 ) -> Option<AgentPolicyEvaluation> {
     let tokens = extract_loose_tokens(trimmed);
-    if tokens.len() <= 1 {
-        return None;
-    }
-    check_d_p0_08_block_on_args(&tokens[1..], ctx)
+    let args = if tokens.len() > 1 { &tokens[1..] } else { &[] };
+    check_d_p0_08_block_on_args(args, ctx)
 }
 
 fn check_d_p0_08_block_on_args(
     args: &[String],
     ctx: &AgentNormalizationContext<'_>,
 ) -> Option<AgentPolicyEvaluation> {
-    let owned_anchor: Option<WorkspaceAnchor>;
-    let active_anchor: Option<&WorkspaceAnchor> = if let Some(anchor) = ctx.workspace_anchor {
-        Some(anchor)
-    } else if let Some(root) = ctx.workspace_root {
-        match WorkspaceAnchor::pin(root) {
-            Ok(anchor) => {
-                owned_anchor = Some(anchor);
-                owned_anchor.as_ref()
-            }
-            Err(err) if err.is_block() => return Some(path_error_to_agent_eval(err)),
-            Err(_) => None,
-        }
-    } else {
-        None
-    };
-
-    if let Err(err) = check_workspace_paths_d_p0_08(args, active_anchor) {
-        if err.is_block() {
-            return Some(path_error_to_agent_eval(err));
-        }
+    let verdict = evaluate_workspace_boundary(args, ctx);
+    if verdict.decision == BoundaryDecision::AgentBlock {
+        return Some(agent_block(
+            &verdict.reason,
+            verdict
+                .matched_pattern
+                .as_deref()
+                .unwrap_or("virtual_fs_target"),
+        ));
     }
+    let _ = check_workspace_paths_d_p0_08;
     None
 }
 
@@ -918,6 +937,7 @@ fn agent_block(reason: &str, pattern: &str) -> AgentPolicyEvaluation {
         normalized_command: None,
         normalized_executable: None,
         workspace_anchor: None,
+        cwd_anchor: None,
         verified_paths: Vec::new(),
     }
 }
@@ -936,6 +956,7 @@ fn agent_review(
         normalized_command: None,
         normalized_executable: None,
         workspace_anchor: None,
+        cwd_anchor: None,
         verified_paths: Vec::new(),
     }
 }
@@ -1377,7 +1398,7 @@ fn is_unquoted_safe_char(ch: char) -> bool {
 }
 
 /// Parses the strict `D-P0-06` simple-command grammar guaranteeing identical argv across Bash/Zsh/Fish.
-fn parse_strict_agent_argv(cmd: &str) -> Result<Vec<String>, String> {
+pub(crate) fn parse_strict_agent_argv(cmd: &str) -> Result<Vec<String>, String> {
     let bytes = cmd.as_bytes();
     let len = bytes.len();
     let mut i = 0;

@@ -1,7 +1,7 @@
-use crate::ai_backend::BackendKind;
 use crate::agent_review::normalization::{
-    NormalizedExecutable, VerifiedPathRecord, WorkspaceAnchor,
+    AgentNormalizationContext, CwdAnchor, NormalizedExecutable, VerifiedPathRecord, WorkspaceAnchor,
 };
+use crate::ai_backend::BackendKind;
 use crate::command_policy::{AgentPolicyAction, AgentPolicyEvaluation, CommandPolicy};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -173,6 +173,7 @@ pub struct AgentSafeCommand {
     normalized_command: String,
     normalized_executable: Option<NormalizedExecutable>,
     workspace_anchor: Option<WorkspaceAnchor>,
+    cwd_anchor: Option<CwdAnchor>,
     verified_paths: Vec<VerifiedPathRecord>,
 }
 
@@ -187,6 +188,29 @@ impl AgentSafeCommand {
         evaluated
             .clone()
             .into_agent_safe_for_workspace(workspace_root)
+            .ok_or_else(|| Box::new(evaluated))
+    }
+
+    /// Evaluates `cmd` against an explicit Step 6.2–6.4 `AgentNormalizationContext` (including
+    /// pinned `WorkspaceAnchor` and `CwdAnchor`).
+    pub fn try_new_with_context(
+        cmd: &str,
+        ctx: &AgentNormalizationContext<'_>,
+    ) -> Result<Self, Box<EvaluatedAgentCommand>> {
+        let evaluation = CommandPolicy::evaluate_for_agent_with_context(cmd, ctx);
+        let gate = match evaluation.action {
+            AgentPolicyAction::AgentSafe => Phase4ExecutionGate::AllowedAgentSafe,
+            AgentPolicyAction::AgentReview => Phase4ExecutionGate::RequiresApprovalNotExecuted,
+            AgentPolicyAction::AgentBlock => Phase4ExecutionGate::Blocked,
+        };
+        let evaluated = EvaluatedAgentCommand {
+            raw_command: cmd.to_string(),
+            gate,
+            evaluation,
+        };
+        evaluated
+            .clone()
+            .into_agent_safe_with_context(ctx)
             .ok_or_else(|| Box::new(evaluated))
     }
 
@@ -210,6 +234,10 @@ impl AgentSafeCommand {
         self.workspace_anchor.as_ref()
     }
 
+    pub fn cwd_anchor(&self) -> Option<&CwdAnchor> {
+        self.cwd_anchor.as_ref()
+    }
+
     pub fn verified_paths(&self) -> &[VerifiedPathRecord] {
         &self.verified_paths
     }
@@ -225,17 +253,26 @@ pub struct EvaluatedAgentCommand {
 
 impl EvaluatedAgentCommand {
     /// Returns `Some(AgentSafeCommand)` strictly when BOTH stored gate/action AND a fresh
-    /// Step 1.8 `CommandPolicy::evaluate_for_agent` check pass with non-empty `parsed_argv`.
+    /// Step 1.8 / Step 6.2–6.4 check pass with non-empty `parsed_argv`.
     pub fn into_agent_safe_for_workspace(
         self,
         workspace_root: Option<&Path>,
+    ) -> Option<AgentSafeCommand> {
+        let ctx = AgentNormalizationContext::from_workspace_path_opt(workspace_root, false);
+        self.into_agent_safe_with_context(&ctx)
+    }
+
+    /// Context-aware witness construction checking `WorkspaceAnchor`, `CwdAnchor`, and `PATH`.
+    pub fn into_agent_safe_with_context(
+        self,
+        ctx: &AgentNormalizationContext<'_>,
     ) -> Option<AgentSafeCommand> {
         if self.gate != Phase4ExecutionGate::AllowedAgentSafe
             || self.evaluation.action != AgentPolicyAction::AgentSafe
         {
             return None;
         }
-        let re_evaluated = CommandPolicy::evaluate_for_agent(&self.raw_command, workspace_root);
+        let re_evaluated = CommandPolicy::evaluate_for_agent_with_context(&self.raw_command, ctx);
         if re_evaluated.action != AgentPolicyAction::AgentSafe {
             return None;
         }
@@ -252,6 +289,7 @@ impl EvaluatedAgentCommand {
             normalized_command,
             normalized_executable: re_evaluated.normalized_executable,
             workspace_anchor: re_evaluated.workspace_anchor,
+            cwd_anchor: re_evaluated.cwd_anchor,
             verified_paths: re_evaluated.verified_paths,
         })
     }
