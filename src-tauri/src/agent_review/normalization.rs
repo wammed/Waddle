@@ -830,6 +830,50 @@ fn is_trusted_dir_match(path_dir: &Path, trusted_dirs: &[PathBuf]) -> bool {
 }
 
 #[cfg(unix)]
+fn resolve_system_git_core_alias(
+    dir_path: &Path,
+    exec_token: &str,
+    trusted_dirs: &[PathBuf],
+) -> Option<(PathBuf, EntityIdentity)> {
+    if exec_token != "git" {
+        return None;
+    }
+    if dir_path != Path::new("/usr/lib/git-core")
+        && dir_path != Path::new("/usr/libexec/git-core")
+    {
+        return None;
+    }
+    let usr_bin = Path::new("/usr/bin");
+    if !trusted_dirs.iter().any(|t| t == usr_bin) {
+        return None;
+    }
+
+    let dir_fd = open_dir_nofollow(dir_path).ok()?;
+    let dir_id = fstat_identity(&dir_fd).ok()?;
+    let euid = unsafe { libc::geteuid() } as u32;
+    if (dir_id.mode & 0o002) != 0 || (euid != 0 && dir_id.uid == euid) {
+        return None;
+    }
+
+    let (trusted_path, trusted_id) =
+        inspect_trusted_binary_in_dir(usr_bin, exec_token, trusted_dirs).ok()?;
+    let candidate = dir_path.join(exec_token);
+    if let Ok(canon) = std::fs::canonicalize(&candidate) {
+        if canon == trusted_path {
+            return Some((trusted_path, trusted_id));
+        }
+    }
+    if let Ok(cand_fd) = openat_entry_nofollow(&dir_fd, OsStr::new(exec_token)) {
+        if let Ok(cand_id) = fstat_identity(&cand_fd) {
+            if cand_id.dev == trusted_id.dev && cand_id.ino == trusted_id.ino {
+                return Some((trusted_path, trusted_id));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
 fn entry_exists_as_executable_or_symlink(path: &Path) -> bool {
     let Ok(sym_meta) = std::fs::symlink_metadata(path) else {
         return false;
@@ -995,6 +1039,17 @@ pub fn normalize_allowlisted_executable(
         } else {
             let candidate = dir_path.join(exec_token);
             if entry_exists_as_executable_or_symlink(&candidate) {
+                if let Some((resolved_path, identity)) =
+                    resolve_system_git_core_alias(dir_path, exec_token, &config.trusted_dirs)
+                {
+                    return Ok(NormalizedExecutable {
+                        raw_token: exec_token.to_string(),
+                        command_name: exec_token.to_string(),
+                        resolved_path,
+                        identity,
+                        path_env_sha256,
+                    });
+                }
                 return Err(ExecutableNormalizationError::PathHijackDetected {
                     command: exec_token.to_string(),
                     untrusted_path: candidate,
@@ -1726,6 +1781,30 @@ mod tests {
             safe_cmd.normalized_executable().unwrap().resolved_path,
             PathBuf::from("/usr/bin/ls")
         );
+
+        // 2b. Git hook PATH (/usr/lib/git-core ahead of /usr/bin) resolves cleanly to /usr/bin/git
+        if Path::new("/usr/lib/git-core/git").exists() && Path::new("/usr/bin/git").is_file() {
+            let git_hook_cfg = ExecutableResolutionConfig::with_overrides(
+                vec![PathBuf::from("/usr/bin"), PathBuf::from("/bin")],
+                Some("/usr/lib/git-core:/usr/bin".to_string()),
+                false,
+            );
+            let git_hook_ctx = AgentNormalizationContext {
+                workspace_anchor: None,
+                workspace_root: None,
+                exec_config: git_hook_cfg,
+            };
+            let git_eval = CommandPolicy::evaluate_for_agent_with_context("git status", &git_hook_ctx);
+            assert_eq!(git_eval.action, AgentPolicyAction::AgentSafe);
+            assert_eq!(
+                git_eval.normalized_command.as_deref(),
+                Some("/usr/bin/git status")
+            );
+            assert_eq!(
+                git_eval.normalized_executable.as_ref().unwrap().resolved_path,
+                PathBuf::from("/usr/bin/git")
+            );
+        }
 
         // 3. Shell-only builtins excluded (D-P0-06)
         for builtin in ["cd /tmp", "export FOO=bar", "alias ls=echo", "source ~/.bashrc"] {
