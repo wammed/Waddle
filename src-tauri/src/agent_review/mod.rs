@@ -10,6 +10,7 @@
 
 pub mod approval;
 pub mod argv_schema;
+pub mod block_policy;
 pub mod git_isolation;
 pub mod normalization;
 
@@ -23,6 +24,10 @@ pub use approval::{
 };
 pub use argv_schema::{
     validate_command_argv_schema, CommandArgvSchemaDoc, ALLOWLIST_ARGV_SCHEMAS,
+};
+pub use block_policy::{
+    classify_block_pattern, inspect_build_or_test_command, is_safe_build_artifact_target,
+    AgentBlockCategory, AgentBlockClassification, BuildTestArtifactInspection,
 };
 pub use git_isolation::{
     build_isolated_git_env_for_workspace, inspect_git_config_text, is_dangerous_git_config_key,

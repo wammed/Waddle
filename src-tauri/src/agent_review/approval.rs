@@ -14,6 +14,7 @@ use crate::agent::delegation::DelegationResult;
 use crate::agent::result_aggregation::{AggregatedOutcomeStatus, AggregatedRunResult};
 use crate::agent::task_planner::{PlannedStep, PlannedStepGate, TaskPlan};
 use crate::agent::types::{EvaluatedAgentCommand, Phase4ExecutionGate};
+use crate::agent_review::block_policy::inspect_build_or_test_command;
 use crate::agent_review::normalization::{
     evaluate_workspace_boundary, pin_any_executable, verify_any_executable_unchanged,
     verify_workspace_boundary_unchanged, AgentNormalizationContext, BoundaryDecision, CwdAnchor,
@@ -161,6 +162,8 @@ pub struct SideEffectSummary {
     pub may_spawn_external_process: bool,
     pub summary_text: String,
     pub warnings: Vec<String>,
+    #[serde(default)]
+    pub artifact_destinations: Vec<String>,
 }
 
 /// Single-use, non-deserializable proof of user approval bound to `(run_id, step_index, sha256, issued_at)`.
@@ -1141,11 +1144,16 @@ pub fn assess_command_side_effects(
             may_spawn_external_process: true,
             summary_text: format!("AgentBlock 禁止操作（承認不可）: {}", evaluation.reason),
             warnings: vec![evaluation.reason.clone()],
+            artifact_destinations: Vec::new(),
         };
     }
 
     let lower = raw_command.to_ascii_lowercase();
     let tokens: Vec<&str> = lower.split_whitespace().collect();
+    let raw_tokens: Vec<String> = raw_command
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
     let first_base = tokens
         .first()
         .and_then(|t| t.rsplit('/').next())
@@ -1154,6 +1162,7 @@ pub fn assess_command_side_effects(
 
     let mut categories = Vec::new();
     let mut warnings = Vec::new();
+    let mut artifact_destinations = Vec::new();
     let mut may_modify_workspace = false;
     let mut may_access_network = false;
     let mut may_spawn_external_process = false;
@@ -1174,16 +1183,35 @@ pub fn assess_command_side_effects(
         may_modify_workspace = true;
     }
 
+    let build_inspection = if raw_tokens.is_empty() {
+        None
+    } else {
+        Some(inspect_build_or_test_command(first_base, &raw_tokens[1..]))
+    };
+
     if matches!(
         first_base,
         "cargo" | "npm" | "pnpm" | "yarn" | "bun" | "make" | "cmake" | "ninja" | "pytest" | "go"
-    ) {
+    ) || build_inspection
+        .as_ref()
+        .is_some_and(|i| i.is_build_or_test_command)
+    {
         push_unique_cat(&mut categories, SideEffectCategory::BuildOrTestMutation);
         may_modify_workspace = true;
         may_spawn_external_process = true;
-        warnings.push(
-            "ビルド成果物やロック／キャッシュの生成・テストスクリプト実行を伴います".to_string(),
-        );
+        if let Some(insp) = &build_inspection {
+            if !insp.expected_artifact_destinations.is_empty() {
+                artifact_destinations.extend(insp.expected_artifact_destinations.clone());
+                warnings.push(format!(
+                    "承認済み Build/Test 成果物・キャッシュの想定保存先: {}（D-B4 によりユーザー管理ファイルへの直接書き込み対象外）",
+                    insp.expected_artifact_destinations.join(", ")
+                ));
+            } else {
+                warnings.push(
+                    "ビルド成果物やロック／キャッシュの生成・テストスクリプト実行を伴います".to_string(),
+                );
+            }
+        }
     }
 
     if matches!(
@@ -1286,6 +1314,7 @@ pub fn assess_command_side_effects(
         may_spawn_external_process,
         summary_text,
         warnings,
+        artifact_destinations,
     }
 }
 
