@@ -42,7 +42,7 @@
   },
   "devDependencies": {
     "@commitlint/cli": "^21.3.0",
-    "@commitlint/config-conventional": "^19.8.1",
+    "@commitlint/config-conventional": "^21.3.0",
     "@playwright/test": "^1.66.0",
     "@secretlint/secretlint-rule-preset-recommend": "^13.1.0",
     "@tauri-apps/cli": "^2",
