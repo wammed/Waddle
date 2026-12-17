@@ -34,6 +34,7 @@ import {
 } from '../types';
 import { THEMES } from '../theme';
 import { TauriApi } from '../services/tauriApi';
+import { aiConnectionStore } from '../services/aiConnectionStatus';
 import {
   migrateLocalhostEndpointLocally,
   validateLocalAiEndpoint,
@@ -236,6 +237,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         if (auth) {
           setAuthStatus(auth);
         }
+        aiConnectionStore.applyBackendStatusPayload(status);
         setFormData((prev) => ({
           ...prev,
           ai: applyFetchedModelSelection(prev.ai, targetBackend, status),
@@ -244,6 +246,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       onFailure: (failureStatus) => {
         setAiStatus(failureStatus);
         setAuthStatus(failureStatus.auth_status);
+        aiConnectionStore.applyBackendStatusPayload(failureStatus);
       },
       onDone: () => {
         if (checkRequestSeqRef.current === requestId) {

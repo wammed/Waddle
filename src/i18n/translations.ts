@@ -292,6 +292,17 @@ export interface Translations {
     gitConflicted: (count: number) => string;
     aiPromptTooltip: string;
     aiSettingsTooltip: string;
+    aiStatusOnline: string;
+    aiStatusOffline: string;
+    aiStatusUnknown: string;
+    aiStatusChecking: string;
+    aiConnectionTooltipHeader: (status: string) => string;
+    aiConnectionEndpoint: (endpoint: string) => string;
+    aiConnectionLastChecked: (time: string) => string;
+    aiConnectionNotChecked: string;
+    aiConnectionError: (error: string) => string;
+    aiConnectionLatency: (ms: number) => string;
+    aiConnectionClickHint: string;
   };
   gitPopover: {
     title: string;
@@ -775,6 +786,17 @@ export const translations: Record<Language, Translations> = {
       gitConflicted: (count) => `${count} merge conflict(s)`,
       aiPromptTooltip: 'Open AI Command Generator (Ctrl+K)',
       aiSettingsTooltip: 'Click to change AI settings',
+      aiStatusOnline: 'Online',
+      aiStatusOffline: 'Offline',
+      aiStatusUnknown: 'Unknown',
+      aiStatusChecking: 'Checking...',
+      aiConnectionTooltipHeader: (status) => `AI Connection: ${status}`,
+      aiConnectionEndpoint: (endpoint) => `Endpoint: ${endpoint}`,
+      aiConnectionLastChecked: (time) => `Last checked: ${time}`,
+      aiConnectionNotChecked: 'Not checked yet',
+      aiConnectionError: (error) => `Error: ${error}`,
+      aiConnectionLatency: (ms) => `Latency: ${ms}ms`,
+      aiConnectionClickHint: 'Click to check connection',
     },
     gitPopover: {
       title: 'Git Status & Staging',
@@ -1265,6 +1287,17 @@ export const translations: Record<Language, Translations> = {
       gitConflicted: (count) => `${count} merge conflict(s)`,
       aiPromptTooltip: 'Open AI Command Generator (Ctrl+K)',
       aiSettingsTooltip: 'Click to change AI settings',
+      aiStatusOnline: 'Online',
+      aiStatusOffline: 'Offline',
+      aiStatusUnknown: 'Unknown',
+      aiStatusChecking: 'Checking...',
+      aiConnectionTooltipHeader: (status) => `AI Connection: ${status}`,
+      aiConnectionEndpoint: (endpoint) => `Endpoint: ${endpoint}`,
+      aiConnectionLastChecked: (time) => `Last checked: ${time}`,
+      aiConnectionNotChecked: 'Not checked yet',
+      aiConnectionError: (error) => `Error: ${error}`,
+      aiConnectionLatency: (ms) => `Latency: ${ms}ms`,
+      aiConnectionClickHint: 'Click to check connection',
     },
     gitPopover: {
       title: 'Git Status & Staging',
@@ -1755,6 +1788,17 @@ export const translations: Record<Language, Translations> = {
       gitConflicted: (count) => `${count}件の競合 (マージコンフリクト)`,
       aiPromptTooltip: 'AI コマンド生成を開く (Ctrl+K)',
       aiSettingsTooltip: 'クリックしてAI設定を変更',
+      aiStatusOnline: 'Online',
+      aiStatusOffline: 'Offline',
+      aiStatusUnknown: 'Unknown',
+      aiStatusChecking: 'Checking...',
+      aiConnectionTooltipHeader: (status) => `AI接続状態: ${status}`,
+      aiConnectionEndpoint: (endpoint) => `エンドポイント: ${endpoint}`,
+      aiConnectionLastChecked: (time) => `最終確認: ${time}`,
+      aiConnectionNotChecked: '未確認',
+      aiConnectionError: (error) => `エラー: ${error}`,
+      aiConnectionLatency: (ms) => `レイテンシ: ${ms}ms`,
+      aiConnectionClickHint: 'クリックして接続確認',
     },
     gitPopover: {
       title: 'Git ステータス & ステージング',

@@ -10,11 +10,20 @@ import {
   ShieldCheck,
   BookOpen,
   Terminal,
+  RefreshCw,
 } from 'lucide-react';
 import { AppConfig, GitStatus, SystemInfo, ProjectRulesInfo, ShellIntegrationStatus } from '../types';
 import { useI18n } from '../i18n';
+import type { Translations } from '../i18n/translations';
 import { TauriApi } from '../services/tauriApi';
 import { getAiProviderStatusLabel } from '../services/aiSettingsState';
+import {
+  AiConnectionBadgeState,
+  AiConnectionStatusSnapshot,
+  createInitialAiConnectionSnapshot,
+  getAiConnectionTarget,
+  resolveDisplayedAiConnectionStatus,
+} from '../services/aiConnectionStatus';
 export { getAiProviderStatusLabel };
 
 interface StatusBarProps {
@@ -28,6 +37,8 @@ interface StatusBarProps {
   onToggleGitPopover?: () => void;
   isGitPopoverOpen?: boolean;
   isAiActive?: boolean;
+  aiConnectionStatus?: AiConnectionStatusSnapshot;
+  onCheckAiConnection?: () => void;
 }
 
 export interface ShellIntegrationBadgeInfo {
@@ -88,6 +99,126 @@ export function getShellIntegrationBadgeInfo(
   }
 }
 
+export interface AiConnectionBadgeInfo {
+  state: AiConnectionBadgeState;
+  label: string;
+  isChecking: boolean;
+  endpoint: string;
+  tooltip: string;
+}
+
+export function getAiConnectionBadgeInfo(
+  snapshot: AiConnectionStatusSnapshot,
+  ai: AppConfig['ai'],
+  statusBarTranslations: Translations['statusBar']
+): AiConnectionBadgeInfo {
+  const resolved = resolveDisplayedAiConnectionStatus(snapshot, ai);
+  const stateLabel =
+    resolved.state === 'online'
+      ? statusBarTranslations.aiStatusOnline
+      : resolved.state === 'offline'
+        ? statusBarTranslations.aiStatusOffline
+        : statusBarTranslations.aiStatusUnknown;
+  const displayLabel = resolved.isChecking
+    ? statusBarTranslations.aiStatusChecking
+    : stateLabel;
+  const lastCheckedTime =
+    resolved.lastCheckedAt !== null
+      ? new Date(resolved.lastCheckedAt).toLocaleTimeString([], {
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+        })
+      : statusBarTranslations.aiConnectionNotChecked;
+
+  const tooltipLines = [
+    statusBarTranslations.aiConnectionTooltipHeader(displayLabel),
+    statusBarTranslations.aiConnectionEndpoint(resolved.target.endpoint),
+    statusBarTranslations.aiConnectionLastChecked(lastCheckedTime),
+  ];
+
+  if (resolved.state === 'online' && resolved.latencyMs !== null) {
+    tooltipLines.push(statusBarTranslations.aiConnectionLatency(resolved.latencyMs));
+  }
+  if (resolved.state === 'offline' && resolved.lastError) {
+    tooltipLines.push(statusBarTranslations.aiConnectionError(resolved.lastError));
+  }
+  tooltipLines.push(statusBarTranslations.aiConnectionClickHint);
+
+  return {
+    state: resolved.state,
+    label: displayLabel,
+    isChecking: resolved.isChecking,
+    endpoint: resolved.target.endpoint,
+    tooltip: tooltipLines.join('\n'),
+  };
+}
+
+export interface StatusBarAiIndicatorProps {
+  config: AppConfig;
+  aiConnectionStatus?: AiConnectionStatusSnapshot;
+  isAiActive?: boolean;
+  onOpenSettings: () => void;
+  onCheckAiConnection?: () => void;
+  statusBarTranslations: Translations['statusBar'];
+}
+
+export const StatusBarAiIndicator: React.FC<StatusBarAiIndicatorProps> = ({
+  config,
+  aiConnectionStatus,
+  isAiActive = false,
+  onOpenSettings,
+  onCheckAiConnection,
+  statusBarTranslations,
+}) => {
+  const effectiveSnapshot =
+    aiConnectionStatus ??
+    createInitialAiConnectionSnapshot(getAiConnectionTarget(config.ai));
+  const badge = getAiConnectionBadgeInfo(
+    effectiveSnapshot,
+    config.ai,
+    statusBarTranslations
+  );
+
+  return (
+    <div className="ai-status-group" data-testid="statusbar-ai-group">
+      <button
+        type="button"
+        className={`status-item ai-status-indicator ai-state-${badge.state} ${isAiActive ? 'active' : ''}`}
+        data-testid="statusbar-ai-provider"
+        data-state={badge.state}
+        onClick={onOpenSettings}
+        title={statusBarTranslations.aiSettingsTooltip}
+      >
+        <span className={`pulse-dot ai-dot-${badge.state} ${isAiActive ? 'active' : ''}`} />
+        <span className="ai-provider-label">{getAiProviderStatusLabel(config.ai)}</span>
+      </button>
+
+      <button
+        type="button"
+        className={`ai-connection-badge ai-badge-${badge.state}${badge.isChecking ? ' checking' : ''}`}
+        data-testid="statusbar-ai-connection-badge"
+        data-state={badge.state}
+        data-checking={badge.isChecking ? 'true' : 'false'}
+        aria-busy={badge.isChecking}
+        disabled={badge.isChecking}
+        onClick={(e) => {
+          e.stopPropagation();
+          onCheckAiConnection?.();
+        }}
+        title={badge.tooltip}
+      >
+        {badge.isChecking ? (
+          <RefreshCw size={10} className="animate-spin" aria-hidden="true" />
+        ) : (
+          <span className={`ai-badge-dot ai-dot-${badge.state}`} aria-hidden="true" />
+        )}
+        <span>{badge.label}</span>
+      </button>
+    </div>
+  );
+};
+
 export const StatusBar: React.FC<StatusBarProps> = ({
   cwd,
   gitStatus,
@@ -99,6 +230,8 @@ export const StatusBar: React.FC<StatusBarProps> = ({
   onToggleGitPopover,
   isGitPopoverOpen,
   isAiActive = false,
+  aiConnectionStatus,
+  onCheckAiConnection,
 }) => {
   const { t, language } = useI18n();
   const [copied, setCopied] = useState(false);
@@ -124,8 +257,6 @@ export const StatusBar: React.FC<StatusBarProps> = ({
       setTimeout(() => setCopied(false), 2000);
     }
   };
-
-  const getProviderName = () => getAiProviderStatusLabel(config.ai);
 
   const isGitEnabled = config.git?.enabled !== false;
 
@@ -297,15 +428,14 @@ export const StatusBar: React.FC<StatusBarProps> = ({
           </div>
         )}
 
-        <div
-          className={`status-item ai-status-indicator ${isAiActive ? 'active' : ''}`}
-          data-testid="statusbar-ai-provider"
-          onClick={onOpenSettings}
-          title={t.statusBar.aiSettingsTooltip}
-        >
-          <span className={`pulse-dot ${isAiActive ? 'active' : ''}`} />
-          <span>{getProviderName()}</span>
-        </div>
+        <StatusBarAiIndicator
+          config={config}
+          aiConnectionStatus={aiConnectionStatus}
+          isAiActive={isAiActive}
+          onOpenSettings={onOpenSettings}
+          onCheckAiConnection={onCheckAiConnection}
+          statusBarTranslations={t.statusBar}
+        />
       </div>
     </footer>
   );

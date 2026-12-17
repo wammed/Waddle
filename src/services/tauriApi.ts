@@ -31,6 +31,24 @@ import {
   AiHistoryContext,
 } from '../types';
 import { formatAiChatConnectionError } from './aiSettingsState';
+import { aiConnectionStore } from './aiConnectionStatus';
+
+async function invokeTrackedAiCall<T>(
+  operation: () => Promise<T>,
+  shouldIgnoreError?: (err: unknown) => boolean
+): Promise<T> {
+  const callToken = aiConnectionStore.captureCallToken();
+  try {
+    const result = await operation();
+    aiConnectionStore.recordCallSuccess(callToken);
+    return result;
+  } catch (err) {
+    if (!shouldIgnoreError?.(err)) {
+      aiConnectionStore.recordCallFailure(callToken, err);
+    }
+    throw err;
+  }
+}
 
 export const isTauri = () => {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -253,7 +271,15 @@ export const TauriApi = {
     if (!isTauri()) {
       return 'feat(git): add interactive git popover and diff viewer';
     }
-    return await invoke<string>('git_generate_commit_message', { repoPath });
+    return await invokeTrackedAiCall(
+      () => invoke<string>('git_generate_commit_message', { repoPath }),
+      (err) => {
+        const msg =
+          typeof err === 'string' ? err : err instanceof Error ? err.message : String(err ?? '');
+        // Local git precondition error happens before any AI backend call.
+        return msg.includes('No staged, modified, or untracked changes found');
+      }
+    );
   },
 
   async gitPush(repoPath: string): Promise<string> {
@@ -424,14 +450,16 @@ export const TauriApi = {
       const target = options?.selectedCode || code;
       return `# AI Refactored Code\necho "Modified according to: ${instruction}"\n${target}`;
     }
-    return await invoke<string>('ai_edit_code', {
-      instruction,
-      code,
-      fileName,
-      context,
-      editMode: options?.editMode,
-      selectedCode: options?.selectedCode,
-    });
+    return await invokeTrackedAiCall(() =>
+      invoke<string>('ai_edit_code', {
+        instruction,
+        code,
+        fileName,
+        context,
+        editMode: options?.editMode,
+        selectedCode: options?.selectedCode,
+      })
+    );
   },
 
   // AI Operations (Ollama)
@@ -458,10 +486,12 @@ export const TauriApi = {
         alternatives: [`locate ${prompt}`, `fd ${prompt}`],
       };
     }
-    return await invoke<CommandSuggestion>('generate_command', {
-      prompt,
-      context,
-    });
+    return await invokeTrackedAiCall(() =>
+      invoke<CommandSuggestion>('generate_command', {
+        prompt,
+        context,
+      })
+    );
   },
 
   async explainError(
@@ -478,12 +508,14 @@ export const TauriApi = {
         explanation: 'Try elevating permissions or check the file path spelling.',
       };
     }
-    return await invoke<ErrorExplanation>('explain_error', {
-      command,
-      output,
-      exitCode,
-      context,
-    });
+    return await invokeTrackedAiCall(() =>
+      invoke<ErrorExplanation>('explain_error', {
+        command,
+        output,
+        exitCode,
+        context,
+      })
+    );
   },
 
   async streamAiChat(
@@ -519,13 +551,16 @@ export const TauriApi = {
       unlistenDone();
     });
 
+    const callToken = aiConnectionStore.captureCallToken();
     try {
       await invoke('stream_ai_chat', {
         chatId,
         messages: messages.map((m) => ({ role: m.role, content: m.content })),
         context,
       });
+      aiConnectionStore.recordCallSuccess(callToken);
     } catch (err) {
+      aiConnectionStore.recordCallFailure(callToken, err);
       console.error('stream_ai_chat error:', err);
       let resolvedAi = aiConfig;
       if (!resolvedAi) {

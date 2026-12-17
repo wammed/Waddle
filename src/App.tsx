@@ -15,6 +15,7 @@ import { RichPreviewModal } from './components/RichPreviewModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { AppConfig, SystemInfo, TerminalContext } from './types';
 import { TauriApi } from './services/tauriApi';
+import { aiConnectionStore, useAiConnectionStatus } from './services/aiConnectionStatus';
 import { migrateLegacySessionHistoryToSqlite } from './services/sessionHistory';
 import { THEMES, hexToRgbString } from './theme';
 import { convertFileSrc } from '@tauri-apps/api/core';
@@ -71,11 +72,20 @@ const getCachedConfig = (): AppConfig => {
   return DEFAULT_CONFIG;
 };
 
+const AI_CHECK_CLIENT = {
+  checkConnection: (backend: AppConfig['ai']['provider'], endpoint: string) =>
+    TauriApi.aiBackendCheckConnection(backend, endpoint),
+  getAuthStatus: (backend: AppConfig['ai']['provider']) => TauriApi.aiBackendGetAuthStatus(backend),
+};
+
 export function App() {
   const [config, setConfig] = useState<AppConfig>(getCachedConfig);
   const [systemInfo, setSystemInfo] = useState<SystemInfo | null>(null);
+  const { snapshot: aiConnectionStatus, checkConnection: handleCheckAiConnection } =
+    useAiConnectionStatus(config.ai, AI_CHECK_CLIENT);
 
   const handleUpdateConfig = useCallback((newConfig: AppConfig) => {
+    aiConnectionStore.syncConfig(newConfig.ai);
     setConfig((prev) => {
       if (JSON.stringify(prev) === JSON.stringify(newConfig)) {
         return prev;
@@ -516,6 +526,8 @@ export function App() {
         onToggleGitPopover={() => setIsGitPopoverOpen((prev) => !prev)}
         isGitPopoverOpen={isGitPopoverOpen}
         isAiActive={isAiCommandOpen || isAiSidebarOpen}
+        aiConnectionStatus={aiConnectionStatus}
+        onCheckAiConnection={handleCheckAiConnection}
       />
 
       {/* Git Quick Popover */}
