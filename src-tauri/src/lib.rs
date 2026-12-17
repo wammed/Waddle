@@ -1,4 +1,5 @@
 pub mod agent;
+pub mod agent_review;
 pub mod ai_backend;
 pub mod clipboard_ops;
 pub mod command_policy;
