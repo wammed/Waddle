@@ -34,6 +34,9 @@ import {
   WatchdogDiagnosisTrigger,
   WatchdogIngestResponse,
   WatchdogSuppressionMetrics,
+  ApprovalDisplayInfo,
+  AgentApprovalSnapshot,
+  AgentApprovalSubmitResult,
 } from '../types';
 import { formatAiChatConnectionError } from './aiSettingsState';
 import { aiConnectionStore } from './aiConnectionStatus';
@@ -957,6 +960,104 @@ export const TauriApi = {
       };
     }
     return await invoke<WatchdogSuppressionMetrics>('watchdog_get_metrics');
+  },
+
+  // Phase 6 (Step 6.1 / 6.6): Strict per-step Agent Approval IPC
+  async agentCreateApprovalRequest(params: {
+    approvalId: string;
+    runId: string;
+    stepIndex: number;
+    sessionId: string;
+    paneId?: string | null;
+    workspaceRoot?: string | null;
+    cwd: string;
+    rawCommand: string;
+    timeoutMs?: number | null;
+  }): Promise<AgentApprovalSubmitResult> {
+    if (!isTauri()) {
+      return {
+        status: 'pending',
+        display: {
+          approval_id: params.approvalId,
+          run_id: params.runId,
+          step_index: params.stepIndex,
+          cwd: params.cwd,
+          full_command: params.rawCommand,
+          command_masked: params.rawCommand,
+          policy_action: 'AgentReview',
+          policy_reason: 'Non-Tauri browser preview (AgentReview approval required)',
+          matched_pattern: null,
+          side_effects: {
+            categories: ['read_only_or_unknown'],
+            risk_level: 'low',
+            may_modify_workspace: false,
+            may_access_network: false,
+            may_spawn_external_process: false,
+            summary_text: 'AgentReview 対象（低リスク／要確認）: 承認待ち',
+            warnings: ['実行前に内容を確認してください（Phase 6 では未実行）'],
+            artifact_destinations: [],
+          },
+          state: 'pending',
+          state_notice:
+            '承認待ち（未実行）: 内容確認後にこのステップのみ承認または拒否できます',
+          can_execute_phase7_handoff: false,
+          was_executed: false,
+        },
+      };
+    }
+    return await invoke<AgentApprovalSubmitResult>('agent_create_approval_request', {
+      approvalId: params.approvalId,
+      runId: params.runId,
+      stepIndex: params.stepIndex,
+      sessionId: params.sessionId,
+      paneId: params.paneId ?? null,
+      workspaceRoot: params.workspaceRoot ?? null,
+      cwd: params.cwd,
+      rawCommand: params.rawCommand,
+      timeoutMs: params.timeoutMs ?? null,
+    });
+  },
+
+  async agentListApprovalItems(runId?: string | null): Promise<AgentApprovalSnapshot> {
+    if (!isTauri()) {
+      return {
+        items: [],
+        blocked_notices: [],
+        allows_batch_approval: false,
+        allows_preapproval_list: false,
+      };
+    }
+    return await invoke<AgentApprovalSnapshot>('agent_list_approval_items', {
+      runId: runId ?? null,
+    });
+  },
+
+  async agentApproveApprovalRequest(params: {
+    approvalId: string;
+    note?: string | null;
+    workspaceRoot?: string | null;
+  }): Promise<ApprovalDisplayInfo> {
+    if (!isTauri()) {
+      throw new Error('Step 6.1 approval IPC requires Tauri backend runtime');
+    }
+    return await invoke<ApprovalDisplayInfo>('agent_approve_approval_request', {
+      approvalId: params.approvalId,
+      note: params.note ?? null,
+      workspaceRoot: params.workspaceRoot ?? null,
+    });
+  },
+
+  async agentDenyApprovalRequest(params: {
+    approvalId: string;
+    note?: string | null;
+  }): Promise<ApprovalDisplayInfo> {
+    if (!isTauri()) {
+      throw new Error('Step 6.1 approval IPC requires Tauri backend runtime');
+    }
+    return await invoke<ApprovalDisplayInfo>('agent_deny_approval_request', {
+      approvalId: params.approvalId,
+      note: params.note ?? null,
+    });
   },
 };
 

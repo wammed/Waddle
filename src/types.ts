@@ -682,3 +682,92 @@ export interface WatchdogAlert {
   initialResult?: WatchdogDiagnosisResult | null;
 }
 
+// Phase 6 (Step 6.1 / 6.5 / 6.6): Strict per-step Agent Approval UI contracts
+export type AgentPolicyAction = 'AgentSafe' | 'AgentReview' | 'AgentBlock';
+
+export type ApprovalState =
+  | 'pending'
+  | 'approved_not_executed'
+  | 'consumed'
+  | 'denied'
+  | 'timed_out';
+
+export type SideEffectCategory =
+  | 'file_mutation'
+  | 'build_or_test_mutation'
+  | 'package_or_system_change'
+  | 'network_or_remote_access'
+  | 'git_state_change'
+  | 'process_or_shell_control'
+  | 'read_only_or_unknown';
+
+export type SideEffectRiskLevel = 'low' | 'medium' | 'high' | 'prohibited';
+
+export interface SideEffectSummary {
+  categories: SideEffectCategory[];
+  risk_level: SideEffectRiskLevel;
+  may_modify_workspace: boolean;
+  may_access_network: boolean;
+  may_spawn_external_process: boolean;
+  summary_text: string;
+  warnings: string[];
+  artifact_destinations: string[];
+}
+
+export type AgentBlockCategory =
+  | 'PermanentDestructive'
+  | 'FileModification'
+  | 'InteractiveOrTtyBlocking'
+  | 'ShellInjectionOrControlSyntax'
+  | 'SensitiveOrVirtualFsBoundary'
+  | 'BuildArtifactEscapeOrUserWrite';
+
+export interface AgentBlockClassification {
+  category: AgentBlockCategory;
+  rule_id: string;
+  policy_ref: string;
+  permanent: boolean;
+  summary: string;
+}
+
+export interface ApprovalDisplayInfo {
+  approval_id: string;
+  run_id: string;
+  step_index: number;
+  cwd: string;
+  full_command: string;
+  command_masked: string;
+  policy_action: AgentPolicyAction;
+  policy_reason: string;
+  matched_pattern?: string | null;
+  side_effects: SideEffectSummary;
+  state: ApprovalState;
+  state_notice: string;
+  can_execute_phase7_handoff: boolean;
+  was_executed: boolean;
+}
+
+export interface AgentBlockedDisplayNotice {
+  notice_id: string;
+  run_id: string;
+  step_index: number;
+  cwd: string;
+  command_masked: string;
+  reason: string;
+  matched_pattern?: string | null;
+  block_classification?: AgentBlockClassification | null;
+  created_at_ms: number;
+}
+
+export type AgentApprovalSubmitResult =
+  | { status: 'pending'; display: ApprovalDisplayInfo }
+  | { status: 'blocked'; blocked: AgentBlockedDisplayNotice }
+  | { status: 'safe'; command_masked: string; reason: string };
+
+export interface AgentApprovalSnapshot {
+  items: ApprovalDisplayInfo[];
+  blocked_notices: AgentBlockedDisplayNotice[];
+  allows_batch_approval: boolean;
+  allows_preapproval_list: boolean;
+}
+

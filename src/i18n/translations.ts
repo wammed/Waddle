@@ -200,6 +200,30 @@ export interface Translations {
       title: string;
       description: string;
       statusBadge: string;
+      refresh: string;
+      emptyState: string;
+      strictPolicyHint: string;
+      phase6UnexecutedBadge: string;
+      approveStepBtn: string;
+      denyStepBtn: string;
+      approvingBtn: string;
+      denyingBtn: string;
+      commandLabel: string;
+      reasonLabel: string;
+      sideEffectsLabel: string;
+      artifactsLabel: string;
+      cwdLabel: string;
+      ticketNoReuseHint: string;
+      blockedNoApproveHint: string;
+      permanentBlockBadge: string;
+      v1BlockBadge: string;
+      stateLabels: {
+        pending: string;
+        approved_not_executed: string;
+        consumed: string;
+        denied: string;
+        timed_out: string;
+      };
     };
     pipelineTab: {
       title: string;
@@ -686,8 +710,33 @@ export const translations: Record<Language, Translations> = {
       agentTab: {
         title: 'Autonomous Agent Mode',
         description:
-          'Step-by-step guarded terminal automation (AgentSafe / AgentReview) will run in this workspace panel.',
-        statusBadge: 'Coming in Phase 6–7',
+          'Strict per-step AgentReview approval flow (D-A3). Approved commands stay unexecuted until Phase 7.',
+        statusBadge: 'Phase 6 Step 6.6 Approval UI',
+        refresh: 'Refresh',
+        emptyState: 'No approval requests or blocked commands for this session yet.',
+        strictPolicyHint:
+          'Strict single-step, single-use approval only (no batch approval or pre-approval list). Approving does NOT execute in Phase 6.',
+        phase6UnexecutedBadge: 'Unexecuted (Phase 6)',
+        approveStepBtn: 'Approve This Step',
+        denyStepBtn: 'Deny',
+        approvingBtn: 'Approving...',
+        denyingBtn: 'Denying...',
+        commandLabel: 'Command',
+        reasonLabel: 'Policy Reason',
+        sideEffectsLabel: 'Side Effects',
+        artifactsLabel: 'Expected Artifact / Cache Destinations',
+        cwdLabel: 'CWD',
+        ticketNoReuseHint: 'Single-use ticket issued in Rust; cannot be reused or re-approved.',
+        blockedNoApproveHint: 'AgentBlock (D-B4): Approval forbidden — no approve action available.',
+        permanentBlockBadge: 'Permanent Block',
+        v1BlockBadge: 'v1 Restricted',
+        stateLabels: {
+          pending: 'Pending Approval (Unexecuted)',
+          approved_not_executed: 'Approved · Not Executed',
+          consumed: 'Ticket Consumed (Non-reusable)',
+          denied: 'Denied (Unexecuted)',
+          timed_out: 'Timed Out (Unexecuted)',
+        },
       },
       pipelineTab: {
         title: 'Multi-Step Pipelines',
@@ -1187,8 +1236,33 @@ export const translations: Record<Language, Translations> = {
       agentTab: {
         title: 'Autonomous Agent Mode',
         description:
-          'Step-by-step guarded terminal automation (AgentSafe / AgentReview) will run in this workspace panel.',
-        statusBadge: 'Coming in Phase 6–7',
+          'Strict per-step AgentReview approval flow (D-A3). Approved commands stay unexecuted until Phase 7.',
+        statusBadge: 'Phase 6 Step 6.6 Approval UI',
+        refresh: 'Refresh',
+        emptyState: 'No approval requests or blocked commands for this session yet.',
+        strictPolicyHint:
+          'Strict single-step, single-use approval only (no batch approval or pre-approval list). Approving does NOT execute in Phase 6.',
+        phase6UnexecutedBadge: 'Unexecuted (Phase 6)',
+        approveStepBtn: 'Approve This Step',
+        denyStepBtn: 'Deny',
+        approvingBtn: 'Approving...',
+        denyingBtn: 'Denying...',
+        commandLabel: 'Command',
+        reasonLabel: 'Policy Reason',
+        sideEffectsLabel: 'Side Effects',
+        artifactsLabel: 'Expected Artifact / Cache Destinations',
+        cwdLabel: 'CWD',
+        ticketNoReuseHint: 'Single-use ticket issued in Rust; cannot be reused or re-approved.',
+        blockedNoApproveHint: 'AgentBlock (D-B4): Approval forbidden — no approve action available.',
+        permanentBlockBadge: 'Permanent Block',
+        v1BlockBadge: 'v1 Restricted',
+        stateLabels: {
+          pending: 'Pending Approval (Unexecuted)',
+          approved_not_executed: 'Approved · Not Executed',
+          consumed: 'Ticket Consumed (Non-reusable)',
+          denied: 'Denied (Unexecuted)',
+          timed_out: 'Timed Out (Unexecuted)',
+        },
       },
       pipelineTab: {
         title: 'Multi-Step Pipelines',
@@ -1688,8 +1762,33 @@ export const translations: Record<Language, Translations> = {
       agentTab: {
         title: '自律 Agent モード',
         description:
-          '段階的なポリシー審査（AgentSafe / AgentReview）を伴う自律操作がこのパネルで実行されます。',
-        statusBadge: 'Phase 6〜7 で実装予定',
+          'ステップ単位の厳格な AgentReview 承認フロー（D-A3）。Phase 6 では承認しても「承認済み・未実行」となり実実行されません。',
+        statusBadge: 'Phase 6 Step 6.6 承認 UI',
+        refresh: '再読み込み',
+        emptyState: '承認待ちまたは AgentBlock のステップはまだありません。',
+        strictPolicyHint:
+          'ステップ毎の単回承認のみ有効（一括承認・事前許可なし）。承認のみでは実行されません。',
+        phase6UnexecutedBadge: '未実行 (Phase 6)',
+        approveStepBtn: 'このステップを承認',
+        denyStepBtn: '拒否',
+        approvingBtn: '承認中...',
+        denyingBtn: '拒否中...',
+        commandLabel: '対象コマンド全文',
+        reasonLabel: '評価理由',
+        sideEffectsLabel: '想定副作用',
+        artifactsLabel: '想定成果物・キャッシュ保存先',
+        cwdLabel: '作業ディレクトリ (CWD)',
+        ticketNoReuseHint: '単回チケット発行済み（Rust 側保持・再利用や再承認は不可）',
+        blockedNoApproveHint: 'AgentBlock (D-B4): 承認対象外のため承認ボタンは表示されません。',
+        permanentBlockBadge: '恒久禁止',
+        v1BlockBadge: 'v1 制限',
+        stateLabels: {
+          pending: '承認待ち（未実行）',
+          approved_not_executed: '承認済み・未実行',
+          consumed: 'チケット消費済み（再利用不可）',
+          denied: '拒否済み（未実行）',
+          timed_out: 'タイムアウト（未実行）',
+        },
       },
       pipelineTab: {
         title: 'マルチステップ・パイプライン',

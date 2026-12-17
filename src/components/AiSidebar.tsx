@@ -20,12 +20,13 @@ import {
 } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { AppConfig, ChatMessage, ExecutionRecord, TerminalContext } from '../types';
+import { AppConfig, ChatMessage, ExecutionRecord, TerminalContext, AgentApprovalSnapshot } from '../types';
 import { TauriApi } from '../services/tauriApi';
 import { useI18n } from '../i18n';
 import { DangerousCommandModal, isDangerousCommand } from './DangerousCommandModal';
 import { maskSecrets } from '../services/secretMasker';
 import { HistoryPanelTab } from './HistoryPanelTab';
+import { AgentApprovalPanel } from './AgentApprovalPanel';
 
 export type CopilotTab = 'chat' | 'agent' | 'history' | 'pipeline';
 
@@ -41,6 +42,7 @@ export interface AiSidebarProps {
   onOpenPipelineBuilder?: () => void;
   onDiagnoseRecord?: (record: ExecutionRecord) => void;
   aiConfig?: AppConfig['ai'];
+  initialAgentSnapshot?: AgentApprovalSnapshot;
 }
 
 export const AiSidebar: React.FC<AiSidebarProps> = ({
@@ -55,6 +57,7 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({
   onOpenPipelineBuilder,
   onDiagnoseRecord,
   aiConfig,
+  initialAgentSnapshot,
 }) => {
   const { t } = useI18n();
   const [internalTab, setInternalTab] = useState<CopilotTab>('chat');
@@ -545,12 +548,11 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({
       )}
 
       {currentTab === 'agent' && (
-        <div className="copilot-tab-placeholder">
-          <Bot size={28} color="var(--accent)" />
-          <h3>{t.copilot.agentTab.title}</h3>
-          <p>{t.copilot.agentTab.description}</p>
-          <span className="history-meta-chip">{t.copilot.agentTab.statusBadge}</span>
-        </div>
+        <AgentApprovalPanel
+          cwd={context.cwd}
+          activeSessionId={activeSessionId}
+          initialSnapshot={initialAgentSnapshot}
+        />
       )}
 
       {currentTab === 'pipeline' && (

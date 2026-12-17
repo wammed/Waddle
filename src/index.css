@@ -1563,6 +1563,138 @@ body, html {
   gap: 4px;
 }
 
+/* Phase 6 Step 6.6: Strict Per-Step Agent Approval Panel (inside 430px Copilot panel) */
+.agent-approval-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  overflow-y: auto;
+  flex: 1;
+  min-height: 0;
+}
+
+.agent-approval-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.agent-approval-header h3 {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--fg-main);
+}
+
+.agent-approval-desc {
+  margin: 4px 0 0;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--fg-muted);
+}
+
+.agent-approval-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.agent-approval-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.agent-approval-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  align-items: stretch;
+  padding: 10px;
+}
+
+.agent-approval-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.agent-approval-step-tag {
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.agent-approval-state-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  border: 1px solid currentColor;
+}
+
+.agent-approval-state-badge.unexecuted {
+  background: rgba(15, 23, 42, 0.45);
+}
+
+.agent-approval-section-label {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  opacity: 0.85;
+  margin-bottom: 2px;
+}
+
+.agent-approval-cmd {
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: 4px;
+  background: rgba(0, 0, 0, 0.32);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  white-space: pre-wrap;
+  word-break: break-all;
+  color: var(--fg-main);
+}
+
+.agent-approval-detail-line {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--fg-main);
+}
+
+.agent-approval-warning-list {
+  margin: 3px 0 0;
+  padding-left: 16px;
+  font-size: 10.5px;
+  line-height: 1.35;
+}
+
+.agent-approval-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-top: 4px;
+}
+
+.agent-approval-empty {
+  padding: 16px 12px;
+  border-radius: 6px;
+  border: 1px dashed var(--border);
+  text-align: center;
+  font-size: 11.5px;
+  color: var(--fg-muted);
+}
+
 .history-audit-container {
   flex: 1;
   min-height: 0;

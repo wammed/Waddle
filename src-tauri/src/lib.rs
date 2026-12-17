@@ -17,6 +17,10 @@ pub mod shell_integration;
 pub mod system;
 pub mod watchdog;
 
+use agent_review::{
+    AgentApprovalSnapshot, AgentApprovalSubmitResult, AgentNormalizationContext, ApprovalDisplayInfo,
+    ApprovalRegistry, ApprovalRequestParams,
+};
 use ai_backend::service::{
     check_ollama_status_for_config, edit_code_with_mode_and_backend, explain_error_with_backend,
     generate_command_with_backend, resolve_configured_backend, resolve_effective_model,
@@ -58,6 +62,7 @@ pub struct AppState {
     pub shell_integration_manager: ShellIntegrationManager,
     pub history_store: HistoryStore,
     pub watchdog_service: WatchdogService,
+    pub approval_registry: std::sync::Mutex<ApprovalRegistry>,
 }
 
 // --- PTY Commands ---
@@ -682,6 +687,118 @@ fn watchdog_get_metrics(state: State<'_, AppState>) -> WatchdogSuppressionMetric
     state.watchdog_service.metrics()
 }
 
+// --- Phase 6 (Step 6.1 / 6.6): Strict Per-Step Agent Approval Commands ---
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+fn agent_create_approval_request(
+    state: State<'_, AppState>,
+    approval_id: String,
+    run_id: String,
+    step_index: u32,
+    session_id: String,
+    pane_id: Option<String>,
+    workspace_root: Option<String>,
+    cwd: String,
+    raw_command: String,
+    timeout_ms: Option<i64>,
+) -> Result<AgentApprovalSubmitResult, String> {
+    let now_ms = current_epoch_ms();
+    let ws_path = workspace_root
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from);
+    let cwd_path = std::path::Path::new(&cwd);
+    let ctx = AgentNormalizationContext::with_workspace_and_cwd_paths(
+        ws_path.as_deref(),
+        Some(cwd_path),
+        false,
+    );
+    let mut registry = state
+        .approval_registry
+        .lock()
+        .map_err(|_| "Approval registry lock poisoned".to_string())?;
+    registry
+        .submit_step_command(
+            ApprovalRequestParams {
+                approval_id,
+                run_id,
+                step_index,
+                session_id,
+                pane_id,
+                workspace_root,
+                cwd: cwd.clone(),
+                raw_command,
+                created_at_ms: now_ms,
+                timeout_ms,
+            },
+            &ctx,
+        )
+        .map_err(|e| format!("{:?}", e))
+}
+
+#[tauri::command]
+fn agent_list_approval_items(
+    state: State<'_, AppState>,
+    run_id: Option<String>,
+) -> Result<AgentApprovalSnapshot, String> {
+    let now_ms = current_epoch_ms();
+    let mut registry = state
+        .approval_registry
+        .lock()
+        .map_err(|_| "Approval registry lock poisoned".to_string())?;
+    Ok(registry.list_snapshot(now_ms, run_id.as_deref()))
+}
+
+#[tauri::command]
+fn agent_approve_approval_request(
+    state: State<'_, AppState>,
+    approval_id: String,
+    note: Option<String>,
+    workspace_root: Option<String>,
+) -> Result<ApprovalDisplayInfo, String> {
+    let now_ms = current_epoch_ms();
+    let ws_path = workspace_root
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from);
+    let mut registry = state
+        .approval_registry
+        .lock()
+        .map_err(|_| "Approval registry lock poisoned".to_string())?;
+    let cwd_owned = registry
+        .get(&approval_id)
+        .map(|r| r.cwd.clone())
+        .unwrap_or_default();
+    let cwd_opt = (!cwd_owned.is_empty()).then(|| std::path::Path::new(&cwd_owned));
+    let ctx = AgentNormalizationContext::with_workspace_and_cwd_paths(
+        ws_path.as_deref(),
+        cwd_opt,
+        false,
+    );
+    registry
+        .approve_single_step_display(&approval_id, now_ms, note, &ctx)
+        .map_err(|e| format!("{:?}", e))
+}
+
+#[tauri::command]
+fn agent_deny_approval_request(
+    state: State<'_, AppState>,
+    approval_id: String,
+    note: Option<String>,
+) -> Result<ApprovalDisplayInfo, String> {
+    let now_ms = current_epoch_ms();
+    let mut registry = state
+        .approval_registry
+        .lock()
+        .map_err(|_| "Approval registry lock poisoned".to_string())?;
+    registry
+        .deny_single_step_display(&approval_id, now_ms, note)
+        .map_err(|e| format!("{:?}", e))
+}
+
 // --- Kitty Graphics Commands ---
 
 #[tauri::command]
@@ -712,6 +829,7 @@ pub fn run() {
     let shell_integration_manager = ShellIntegrationManager::new();
     let history_store = HistoryStore::open_default();
     let watchdog_service = WatchdogService::new();
+    let approval_registry = std::sync::Mutex::new(ApprovalRegistry::new());
     let startup_cfg = config_manager.load();
     history_store.set_retention_policy((&startup_cfg.history).into());
     let _ = history_store.prune_expired_and_oversized();
@@ -727,6 +845,7 @@ pub fn run() {
         shell_integration_manager,
         history_store,
         watchdog_service,
+        approval_registry,
     };
 
     tauri::Builder::default()
@@ -806,6 +925,10 @@ pub fn run() {
             watchdog_ingest_terminal_event,
             watchdog_run_diagnosis,
             watchdog_get_metrics,
+            agent_create_approval_request,
+            agent_list_approval_items,
+            agent_approve_approval_request,
+            agent_deny_approval_request,
             editor_open_file,
             editor_save_file,
             editor_save_autosave,

@@ -1,0 +1,309 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { invoke } from '@tauri-apps/api/core';
+import { I18nProvider } from '../../i18n';
+import { TauriApi } from '../../services/tauriApi';
+import {
+  approveSingleStepViaIpc,
+  canApproveNotice,
+  canShowPerStepDecisionButtons,
+  createStepApprovalViaIpc,
+  denySingleStepViaIpc,
+} from '../../services/agentApprovalState';
+import { AgentApprovalPanel } from '../AgentApprovalPanel';
+import { AiSidebar } from '../AiSidebar';
+import type {
+  AgentApprovalSnapshot,
+  AgentBlockedDisplayNotice,
+  ApprovalDisplayInfo,
+  TerminalContext,
+} from '../../types';
+
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: vi.fn(),
+}));
+
+const mockedInvoke = vi.mocked(invoke);
+
+function makeDisplayInfo(
+  overrides: Partial<ApprovalDisplayInfo> = {}
+): ApprovalDisplayInfo {
+  return {
+    approval_id: 'apr_step_1',
+    run_id: 'run_66',
+    step_index: 1,
+    cwd: '/home/user/projects/waddle',
+    full_command: 'cargo test --lib',
+    command_masked: 'cargo test --lib',
+    policy_action: 'AgentReview',
+    policy_reason: 'Build/test execution requires explicit step approval',
+    matched_pattern: null,
+    side_effects: {
+      categories: ['build_or_test_mutation'],
+      risk_level: 'medium',
+      may_modify_workspace: true,
+      may_access_network: false,
+      may_spawn_external_process: true,
+      summary_text: 'AgentReview 対象（中リスク／副作用あり）',
+      warnings: ['ビルド成果物・テスト実行を伴います'],
+      artifact_destinations: ['target/ (ビルド成果物・コンパイルキャッシュ)'],
+    },
+    state: 'pending',
+    state_notice: '承認待ち（未実行）: 内容確認後にこのステップのみ承認または拒否できます',
+    can_execute_phase7_handoff: false,
+    was_executed: false,
+    ...overrides,
+  };
+}
+
+function makeBlockedNotice(
+  overrides: Partial<AgentBlockedDisplayNotice> = {}
+): AgentBlockedDisplayNotice {
+  return {
+    notice_id: 'blk_step_0',
+    run_id: 'run_66',
+    step_index: 0,
+    cwd: '/home/user/projects/waddle',
+    command_masked: 'rm -rf /',
+    reason: 'Catastrophic root/system recursive deletion is permanently blocked',
+    matched_pattern: 'rm -rf /',
+    block_classification: {
+      category: 'PermanentDestructive',
+      rule_id: 'rm -rf /',
+      policy_ref: 'D-B4',
+      permanent: true,
+      summary: 'Catastrophic root/system recursive deletion is permanently blocked',
+    },
+    created_at_ms: 1_766_000_000_000,
+    ...overrides,
+  };
+}
+
+const baseContext: TerminalContext = {
+  os: 'linux',
+  shell: 'bash',
+  cwd: '/home/user/projects/waddle',
+};
+
+describe('Phase 6 Step 6.6: AgentApprovalPanel & strict per-step approval UI', () => {
+  beforeEach(() => {
+    mockedInvoke.mockReset();
+    (globalThis as unknown as { window?: unknown }).window = {
+      __TAURI_INTERNALS__: {},
+    };
+  });
+
+  it('reuses Phase 2 CSS policy color tokens (--policy-safe-* / --policy-review-* / --policy-block-*)', () => {
+    const css = fs.readFileSync(path.resolve(process.cwd(), 'src/index.css'), 'utf8');
+    expect(css).toContain('--policy-safe-bg');
+    expect(css).toContain('--policy-review-bg');
+    expect(css).toContain('--policy-block-bg');
+    expect(css).toContain('.agent-approval-panel');
+  });
+
+  it('renders ApprovalDisplayInfo fields, per-step buttons ONLY on Pending, and hides all approve actions on AgentBlock', () => {
+    const snapshot: AgentApprovalSnapshot = {
+      items: [
+        makeDisplayInfo({
+          approval_id: 'apr_pending_1',
+          step_index: 1,
+          state: 'pending',
+        }),
+        makeDisplayInfo({
+          approval_id: 'apr_approved_2',
+          step_index: 2,
+          full_command: 'npm run build',
+          state: 'approved_not_executed',
+          state_notice: '承認済み・未実行: Phase 7 へ引き渡されるまで実行されません',
+          can_execute_phase7_handoff: true,
+          was_executed: false,
+        }),
+        makeDisplayInfo({
+          approval_id: 'apr_denied_3',
+          step_index: 3,
+          full_command: 'git push origin feature',
+          state: 'denied',
+          state_notice: '拒否済み（未実行）: このステップは実行されません',
+          was_executed: false,
+        }),
+        makeDisplayInfo({
+          approval_id: 'apr_timeout_4',
+          step_index: 4,
+          full_command: 'make check',
+          state: 'timed_out',
+          state_notice: 'タイムアウト（未実行）: 承認期限切れのため実行されません',
+          was_executed: false,
+        }),
+      ],
+      blocked_notices: [makeBlockedNotice()],
+      allows_batch_approval: false,
+      allows_preapproval_list: false,
+    };
+
+    const htmlJa = renderToStaticMarkup(
+      <I18nProvider language="ja">
+        <AgentApprovalPanel cwd={baseContext.cwd} initialSnapshot={snapshot} />
+      </I18nProvider>
+    );
+
+    // Displays ApprovalDisplayInfo fields
+    expect(htmlJa).toContain('cargo test --lib');
+    expect(htmlJa).toContain('Build/test execution requires explicit step approval');
+    expect(htmlJa).toContain('target/ (ビルド成果物・コンパイルキャッシュ)');
+    expect(htmlJa).toContain('/home/user/projects/waddle');
+
+    // Explicitly distinguishes Approved vs Executed ("承認済み・未実行", was_executed = false)
+    expect(htmlJa).toContain('承認済み・未実行');
+    expect(htmlJa).toContain('data-was-executed="false"');
+    expect(htmlJa).toContain('未実行 (Phase 6)');
+    expect(htmlJa).toContain('拒否済み（未実行）');
+    expect(htmlJa).toContain('タイムアウト（未実行）');
+    expect(htmlJa).toContain('単回チケット発行済み');
+
+    // Exactly ONE approve button and ONE deny button (strictly for the single pending item;
+    // zero on approved_not_executed, denied, timed_out, or AgentBlock, and no batch approve).
+    const approveBtnMatches = htmlJa.match(/data-testid="agent-approve-btn"/g) ?? [];
+    const denyBtnMatches = htmlJa.match(/data-testid="agent-deny-btn"/g) ?? [];
+    expect(approveBtnMatches.length).toBe(1);
+    expect(denyBtnMatches.length).toBe(1);
+    expect(htmlJa).not.toMatch(/<button[^>]*>[^<]*一括承認/);
+
+    // AgentBlock card displays masked command and policy classification WITHOUT any approve button
+    expect(htmlJa).toContain('data-policy-action="AgentBlock"');
+    expect(htmlJa).toContain('rm -rf /');
+    expect(htmlJa).toContain('PermanentDestructive');
+    expect(htmlJa).toContain('承認ボタンは表示されません');
+
+    // Verify rendering inside 430px Copilot AiSidebar Agent tab
+    const sidebarHtml = renderToStaticMarkup(
+      <I18nProvider language="en-US">
+        <AiSidebar
+          isOpen={true}
+          onClose={vi.fn()}
+          context={baseContext}
+          onInsertCommand={vi.fn()}
+          onExecuteCommand={vi.fn()}
+          activeTab="agent"
+          initialAgentSnapshot={{
+            items: [],
+            blocked_notices: [makeBlockedNotice()],
+            allows_batch_approval: false,
+            allows_preapproval_list: false,
+          }}
+        />
+      </I18nProvider>
+    );
+    expect(sidebarHtml).toContain('Autonomous Agent Mode');
+    expect(sidebarHtml).toContain('data-active-tab="agent"');
+    expect(sidebarHtml).toContain('data-policy-action="AgentBlock"');
+    expect(sidebarHtml).not.toContain('data-testid="agent-approve-btn"');
+  });
+
+  it('invokes Step 6.1 approval IPC for approve/deny, updates state to unexecuted/denied, and blocks ticket reuse', async () => {
+    const pendingItem = makeDisplayInfo({ approval_id: 'apr_ipc_1', state: 'pending' });
+    let snapshot: AgentApprovalSnapshot = {
+      items: [pendingItem],
+      blocked_notices: [makeBlockedNotice()],
+      allows_batch_approval: false,
+      allows_preapproval_list: false,
+    };
+
+    expect(canShowPerStepDecisionButtons(pendingItem)).toBe(true);
+    expect(canApproveNotice(snapshot.blocked_notices[0])).toBe(false);
+
+    // 1. Approve single step -> ApprovedNotExecuted (still unexecuted in Phase 6)
+    const approvedReturn = makeDisplayInfo({
+      approval_id: 'apr_ipc_1',
+      state: 'approved_not_executed',
+      state_notice: '承認済み・未実行: Phase 7 へ引き渡されるまで実行されません',
+      can_execute_phase7_handoff: true,
+      was_executed: false,
+    });
+    mockedInvoke.mockResolvedValueOnce(approvedReturn);
+
+    snapshot = await approveSingleStepViaIpc(snapshot, 'apr_ipc_1', {
+      workspaceRoot: '/home/user/projects/waddle',
+    });
+
+    expect(mockedInvoke).toHaveBeenCalledWith('agent_approve_approval_request', {
+      approvalId: 'apr_ipc_1',
+      note: null,
+      workspaceRoot: '/home/user/projects/waddle',
+    });
+    expect(snapshot.items[0].state).toBe('approved_not_executed');
+    expect(snapshot.items[0].was_executed).toBe(false);
+    expect(canShowPerStepDecisionButtons(snapshot.items[0])).toBe(false);
+
+    // 2. Attempting to re-approve / reuse an already approved or consumed ticket MUST throw client-side & never call IPC
+    await expect(approveSingleStepViaIpc(snapshot, 'apr_ipc_1')).rejects.toThrow(
+      /cannot be approved or reused/
+    );
+    const consumedSnap: AgentApprovalSnapshot = {
+      ...snapshot,
+      items: [makeDisplayInfo({ approval_id: 'apr_ipc_consumed', state: 'consumed' })],
+    };
+    expect(canShowPerStepDecisionButtons(consumedSnap.items[0])).toBe(false);
+    await expect(approveSingleStepViaIpc(consumedSnap, 'apr_ipc_consumed')).rejects.toThrow(
+      /cannot be approved or reused/
+    );
+
+    // 3. Deny single step -> Denied
+    let snapDeny: AgentApprovalSnapshot = {
+      items: [makeDisplayInfo({ approval_id: 'apr_ipc_2', step_index: 2, state: 'pending' })],
+      blocked_notices: [],
+      allows_batch_approval: false,
+      allows_preapproval_list: false,
+    };
+    mockedInvoke.mockResolvedValueOnce(
+      makeDisplayInfo({
+        approval_id: 'apr_ipc_2',
+        step_index: 2,
+        state: 'denied',
+        state_notice: '拒否済み（未実行）: このステップは実行されません',
+        was_executed: false,
+      })
+    );
+    snapDeny = await denySingleStepViaIpc(snapDeny, 'apr_ipc_2');
+    expect(mockedInvoke).toHaveBeenCalledWith('agent_deny_approval_request', {
+      approvalId: 'apr_ipc_2',
+      note: null,
+    });
+    expect(snapDeny.items[0].state).toBe('denied');
+    expect(snapDeny.items[0].was_executed).toBe(false);
+    expect(canShowPerStepDecisionButtons(snapDeny.items[0])).toBe(false);
+
+    // 4. Timeout status from backend snapshot cannot be approved
+    const timedOutSnap: AgentApprovalSnapshot = {
+      items: [makeDisplayInfo({ approval_id: 'apr_to_1', state: 'timed_out', was_executed: false })],
+      blocked_notices: [],
+      allows_batch_approval: false,
+      allows_preapproval_list: false,
+    };
+    mockedInvoke.mockResolvedValueOnce(timedOutSnap);
+    const refreshed = await TauriApi.agentListApprovalItems();
+    expect(refreshed.items[0].state).toBe('timed_out');
+    expect(canShowPerStepDecisionButtons(refreshed.items[0])).toBe(false);
+
+    // 5. Creating an AgentBlock command produces blocked_notices ONLY, never items
+    mockedInvoke.mockResolvedValueOnce({
+      status: 'blocked',
+      blocked: makeBlockedNotice({ notice_id: 'blk_new', command_masked: 'vim src/main.rs' }),
+    });
+    const afterCreateBlock = await createStepApprovalViaIpc(
+      { items: [], blocked_notices: [], allows_batch_approval: false, allows_preapproval_list: false },
+      {
+        approvalId: 'blk_new',
+        runId: 'run_66',
+        stepIndex: 5,
+        sessionId: 'sess-1',
+        cwd: '/home/user/projects/waddle',
+        rawCommand: 'vim src/main.rs',
+      }
+    );
+    expect(afterCreateBlock.items).toHaveLength(0);
+    expect(afterCreateBlock.blocked_notices).toHaveLength(1);
+    expect(afterCreateBlock.blocked_notices[0].command_masked).toBe('vim src/main.rs');
+  });
+});

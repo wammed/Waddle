@@ -15,6 +15,7 @@ use crate::agent::result_aggregation::{AggregatedOutcomeStatus, AggregatedRunRes
 use crate::agent::task_planner::{PlannedStep, PlannedStepGate, TaskPlan};
 use crate::agent::types::{EvaluatedAgentCommand, Phase4ExecutionGate};
 use crate::agent_review::block_policy::inspect_build_or_test_command;
+use crate::agent_review::block_policy::AgentBlockClassification;
 use crate::agent_review::normalization::{
     evaluate_workspace_boundary, pin_any_executable, verify_any_executable_unchanged,
     verify_workspace_boundary_unchanged, AgentNormalizationContext, BoundaryDecision, CwdAnchor,
@@ -856,12 +857,53 @@ fn verify_live_policy_and_toctou_anchors(
     Ok(())
 }
 
+/// Display payload for `AgentBlock` commands surfaced in Step 6.6 UI (approval buttons forbidden).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentBlockedDisplayNotice {
+    pub notice_id: String,
+    pub run_id: String,
+    pub step_index: u32,
+    pub cwd: String,
+    pub command_masked: String,
+    pub reason: String,
+    pub matched_pattern: Option<String>,
+    pub block_classification: Option<AgentBlockClassification>,
+    pub created_at_ms: i64,
+}
+
+/// Structured outcome of submitting a step command to the Step 6.1 approval registry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum AgentApprovalSubmitResult {
+    Pending {
+        display: ApprovalDisplayInfo,
+    },
+    Blocked {
+        blocked: AgentBlockedDisplayNotice,
+    },
+    Safe {
+        command_masked: String,
+        reason: String,
+    },
+}
+
+/// Step 6.6 snapshot returned to the Approval UI (`D-A3`: batch/preapproval flags always `false`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentApprovalSnapshot {
+    pub items: Vec<ApprovalDisplayInfo>,
+    pub blocked_notices: Vec<AgentBlockedDisplayNotice>,
+    pub allows_batch_approval: bool,
+    pub allows_preapproval_list: bool,
+}
+
 /// Registry enforcing strict per-step `D-A3` invariants across multiple requests/runs.
 ///
 /// Contains NO pre-approval list and NO batch-approval API.
 #[derive(Debug, Default)]
 pub struct ApprovalRegistry {
     requests: HashMap<String, ApprovalRequest>,
+    blocked_notices: Vec<AgentBlockedDisplayNotice>,
+    issued_tickets: HashMap<String, ApprovalTicket>,
 }
 
 impl ApprovalRegistry {
@@ -939,6 +981,143 @@ impl ApprovalRegistry {
             expected_raw_command,
             now_ms,
         )
+    }
+
+    /// Submits a step command to the Step 6.1 registry using `ctx` (`AgentReview` -> `Pending`,
+    /// `AgentBlock` -> `Blocked` notice only and never approvable, `AgentSafe` -> `Safe`).
+    pub fn submit_step_command(
+        &mut self,
+        params: ApprovalRequestParams,
+        ctx: &AgentNormalizationContext<'_>,
+    ) -> Result<AgentApprovalSubmitResult, ApprovalModelError> {
+        let notice_id = params.approval_id.clone();
+        let run_id = params.run_id.clone();
+        let step_index = params.step_index;
+        let cwd = params.cwd.clone();
+        let raw_command = params.raw_command.clone();
+        let created_at_ms = params.created_at_ms;
+
+        match ApprovalRequest::create_with_context(params, ctx) {
+            Ok(req) => {
+                let display = req.to_display_info();
+                self.register(req)?;
+                Ok(AgentApprovalSubmitResult::Pending { display })
+            }
+            Err(ApprovalModelError::BlockedPolicyCannotBeApproved {
+                command_masked,
+                reason,
+            }) => {
+                let eval = CommandPolicy::evaluate_for_agent_with_context(&raw_command, ctx);
+                let blocked = AgentBlockedDisplayNotice {
+                    notice_id: notice_id.clone(),
+                    run_id,
+                    step_index,
+                    cwd,
+                    command_masked,
+                    reason,
+                    matched_pattern: eval.matched_pattern,
+                    block_classification: eval.block_classification,
+                    created_at_ms,
+                };
+                if !self.blocked_notices.iter().any(|n| n.notice_id == notice_id) {
+                    self.blocked_notices.push(blocked.clone());
+                }
+                Ok(AgentApprovalSubmitResult::Blocked { blocked })
+            }
+            Err(ApprovalModelError::AgentSafeDoesNotRequireApproval { command_masked }) => {
+                Ok(AgentApprovalSubmitResult::Safe {
+                    command_masked,
+                    reason: "AgentSafe コマンドのため承認不要です（Phase 7 実行対象）".to_string(),
+                })
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Expires any overdue non-terminal requests as of `now_ms`.
+    pub fn sweep_timeouts(&mut self, now_ms: i64) -> usize {
+        let mut transitioned = 0usize;
+        for req in self.requests.values_mut() {
+            if req.expire_if_timed_out(now_ms) {
+                transitioned += 1;
+            }
+        }
+        transitioned
+    }
+
+    /// Returns deterministically ordered Step 6.6 display snapshot after sweeping timeouts.
+    pub fn list_snapshot(
+        &mut self,
+        now_ms: i64,
+        run_id: Option<&str>,
+    ) -> AgentApprovalSnapshot {
+        self.sweep_timeouts(now_ms);
+        let mut requests: Vec<&ApprovalRequest> = self
+            .requests
+            .values()
+            .filter(|r| run_id.is_none_or(|rid| r.run_id == rid))
+            .collect();
+        requests.sort_by(|a, b| {
+            a.created_at_ms
+                .cmp(&b.created_at_ms)
+                .then_with(|| a.step_index.cmp(&b.step_index))
+                .then_with(|| a.approval_id.cmp(&b.approval_id))
+        });
+
+        let mut blocked: Vec<AgentBlockedDisplayNotice> = self
+            .blocked_notices
+            .iter()
+            .filter(|n| run_id.is_none_or(|rid| n.run_id == rid))
+            .cloned()
+            .collect();
+        blocked.sort_by(|a, b| {
+            a.created_at_ms
+                .cmp(&b.created_at_ms)
+                .then_with(|| a.step_index.cmp(&b.step_index))
+                .then_with(|| a.notice_id.cmp(&b.notice_id))
+        });
+
+        AgentApprovalSnapshot {
+            items: requests.into_iter().map(|r| r.to_display_info()).collect(),
+            blocked_notices: blocked,
+            allows_batch_approval: self.allows_batch_approval(),
+            allows_preapproval_list: self.allows_preapproval_list(),
+        }
+    }
+
+    /// Approves a single `Pending` step via Step 6.1 IPC and retains the single-use `ApprovalTicket`
+    /// exclusively inside Rust (`ApprovedNotExecuted`; never serialized to the frontend).
+    pub fn approve_single_step_display(
+        &mut self,
+        approval_id: &str,
+        now_ms: i64,
+        note: Option<String>,
+        ctx: &AgentNormalizationContext<'_>,
+    ) -> Result<ApprovalDisplayInfo, ApprovalModelError> {
+        let req = self.requests.get_mut(approval_id).ok_or_else(|| {
+            ApprovalModelError::UnknownApprovalId {
+                approval_id: approval_id.to_string(),
+            }
+        })?;
+        let ticket = req.approve_with_context(now_ms, note, ctx)?;
+        self.issued_tickets.insert(approval_id.to_string(), ticket);
+        Ok(req.to_display_info())
+    }
+
+    /// Denies a single `Pending` step and returns its updated display payload (`Denied`, unexecuted).
+    pub fn deny_single_step_display(
+        &mut self,
+        approval_id: &str,
+        now_ms: i64,
+        note: Option<String>,
+    ) -> Result<ApprovalDisplayInfo, ApprovalModelError> {
+        self.deny_single_step(approval_id, now_ms, note)?;
+        let req = self.requests.get(approval_id).ok_or_else(|| {
+            ApprovalModelError::UnknownApprovalId {
+                approval_id: approval_id.to_string(),
+            }
+        })?;
+        Ok(req.to_display_info())
     }
 }
 
@@ -1778,5 +1957,96 @@ mod tests {
             ),
             Some(AuditApprovalVocabulary::LimitStopped)
         );
+    }
+
+    #[test]
+    fn test_step6_6_approval_registry_ipc_lifecycle_no_reuse_timeout_and_block_rejection() {
+        let mut registry = ApprovalRegistry::new();
+        let ctx = AgentNormalizationContext::with_workspace_and_cwd_paths(None, None, false);
+
+        // 1. AgentBlock command becomes Blocked notice only (never registered for approval)
+        let blocked_res = registry
+            .submit_step_command(base_params("apr_blk_ui", 1, "rm -rf /"), &ctx)
+            .unwrap();
+        assert!(matches!(
+            blocked_res,
+            AgentApprovalSubmitResult::Blocked { .. }
+        ));
+        let approve_blocked_err = registry
+            .approve_single_step_display("apr_blk_ui", 1_766_000_001_000, None, &ctx)
+            .unwrap_err();
+        assert!(matches!(
+            approve_blocked_err,
+            ApprovalModelError::UnknownApprovalId { .. }
+        ));
+
+        // 2. AgentReview Build/Test command creates Pending request with artifact destinations
+        let pending_res = registry
+            .submit_step_command(base_params("apr_rev_1", 2, "cargo test --lib"), &ctx)
+            .unwrap();
+        match pending_res {
+            AgentApprovalSubmitResult::Pending { display } => {
+                assert_eq!(display.state, ApprovalState::Pending);
+                assert!(!display.was_executed);
+                assert!(display
+                    .side_effects
+                    .artifact_destinations
+                    .iter()
+                    .any(|d| d.contains("target/")));
+            }
+            other => panic!("Expected Pending result, got {:?}", other),
+        }
+
+        // Approve once -> ApprovedNotExecuted (unexecuted!)
+        let approved = registry
+            .approve_single_step_display("apr_rev_1", 1_766_000_002_000, None, &ctx)
+            .unwrap();
+        assert_eq!(approved.state, ApprovalState::ApprovedNotExecuted);
+        assert!(!approved.was_executed);
+        assert!(approved.state_notice.contains("承認済み・未実行"));
+
+        // Re-approving the same step fails (D-A3 single-use)
+        let reapprove_err = registry
+            .approve_single_step_display("apr_rev_1", 1_766_000_003_000, None, &ctx)
+            .unwrap_err();
+        assert!(matches!(
+            reapprove_err,
+            ApprovalModelError::InvalidStateTransition {
+                current_state: ApprovalState::ApprovedNotExecuted,
+                ..
+            }
+        ));
+
+        // 3. Deny transitions Pending -> Denied (unexecuted)
+        registry
+            .submit_step_command(base_params("apr_rev_2", 3, "npm run build"), &ctx)
+            .unwrap();
+        let denied = registry
+            .deny_single_step_display(
+                "apr_rev_2",
+                1_766_000_004_000,
+                Some("declined in UI".to_string()),
+            )
+            .unwrap();
+        assert_eq!(denied.state, ApprovalState::Denied);
+        assert!(!denied.was_executed);
+
+        // 4. Overdue request sweeps cleanly to TimedOut on list_snapshot
+        let mut timeout_params = base_params("apr_rev_3", 4, "git push");
+        timeout_params.timeout_ms = Some(1_000);
+        registry.submit_step_command(timeout_params, &ctx).unwrap();
+
+        let snap = registry.list_snapshot(1_766_000_005_000, None);
+        assert!(!snap.allows_batch_approval);
+        assert!(!snap.allows_preapproval_list);
+        assert_eq!(snap.blocked_notices.len(), 1);
+        assert_eq!(snap.items.len(), 3);
+        let timed_out_item = snap
+            .items
+            .iter()
+            .find(|i| i.approval_id == "apr_rev_3")
+            .unwrap();
+        assert_eq!(timed_out_item.state, ApprovalState::TimedOut);
+        assert!(!timed_out_item.was_executed);
     }
 }
