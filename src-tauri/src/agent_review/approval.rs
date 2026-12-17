@@ -661,7 +661,7 @@ impl ApprovalRequest {
         now_ms: i64,
         ctx: &AgentNormalizationContext<'_>,
     ) -> Result<(), ApprovalModelError> {
-        if self.state == ApprovalState::Consumed {
+        if self.executed || self.state == ApprovalState::Consumed {
             return Err(ApprovalModelError::TicketAlreadyConsumed {
                 approval_id: self.approval_id.clone(),
             });
@@ -813,6 +813,23 @@ fn verify_live_policy_and_toctou_anchors(
         if let Err(err) = anchor.verify_unchanged() {
             return Err(map_anchor_error(approval_id, command_masked, err));
         }
+        if let Some(req_ws) = ctx.workspace_root {
+            let matches_pinned = req_ws == anchor.raw_path
+                || req_ws == anchor.canonical_path
+                || std::fs::canonicalize(req_ws)
+                    .map(|c| c == anchor.canonical_path)
+                    .unwrap_or(false);
+            if !matches_pinned {
+                return Err(ApprovalModelError::NormalizationIntegrityViolation {
+                    approval_id: approval_id.to_string(),
+                    reason: format!(
+                        "Caller workspace_root '{}' conflicts with pinned workspace '{}'",
+                        req_ws.display(),
+                        anchor.canonical_path.display()
+                    ),
+                });
+            }
+        }
         if let Some(cwd_a) = pinned_cwd_anchor {
             if let Err(err) = cwd_a.verify_unchanged(anchor) {
                 return Err(map_anchor_error(approval_id, command_masked, err));
@@ -855,6 +872,66 @@ fn verify_live_policy_and_toctou_anchors(
         });
     }
     Ok(())
+}
+
+/// Non-serializable Rust-internal permit produced solely when `ApprovalRegistry` consumes a
+/// single-use `ApprovalTicket` for a verified `AgentReview` step (`D-A3` / Step 6.7).
+///
+/// Omits both `Serialize` and `Deserialize` so neither IPC callers nor JSON payloads can mint it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Phase7ApprovedExecutionPermit {
+    approval_id: String,
+    run_id: String,
+    step_index: u32,
+    cwd: String,
+    raw_command: String,
+    verified_command_sha256: String,
+    pinned_workspace_anchor: Option<WorkspaceAnchor>,
+    pinned_cwd_anchor: Option<CwdAnchor>,
+    pinned_executable_integrity: Option<ExecutableIntegrityPin>,
+    consumed_at_ms: i64,
+}
+
+impl Phase7ApprovedExecutionPermit {
+    pub fn approval_id(&self) -> &str {
+        &self.approval_id
+    }
+
+    pub fn run_id(&self) -> &str {
+        &self.run_id
+    }
+
+    pub const fn step_index(&self) -> u32 {
+        self.step_index
+    }
+
+    pub fn cwd(&self) -> &str {
+        &self.cwd
+    }
+
+    pub fn raw_command(&self) -> &str {
+        &self.raw_command
+    }
+
+    pub fn verified_command_sha256(&self) -> &str {
+        &self.verified_command_sha256
+    }
+
+    pub fn pinned_workspace_anchor(&self) -> Option<&WorkspaceAnchor> {
+        self.pinned_workspace_anchor.as_ref()
+    }
+
+    pub fn pinned_cwd_anchor(&self) -> Option<&CwdAnchor> {
+        self.pinned_cwd_anchor.as_ref()
+    }
+
+    pub fn pinned_executable_integrity(&self) -> Option<&ExecutableIntegrityPin> {
+        self.pinned_executable_integrity.as_ref()
+    }
+
+    pub const fn consumed_at_ms(&self) -> i64 {
+        self.consumed_at_ms
+    }
 }
 
 /// Display payload for `AgentBlock` commands surfaced in Step 6.6 UI (approval buttons forbidden).
@@ -1118,6 +1195,88 @@ impl ApprovalRegistry {
             }
         })?;
         Ok(req.to_display_info())
+    }
+
+    /// Consumes a Rust-held single-use `ApprovalTicket` from `issued_tickets` as the sole
+    /// authorized Phase 7 handoff gate for `AgentReview` commands (`D-A3` / Step 6.7).
+    ///
+    /// Does NOT spawn or execute any command; Phase 7 Execution Engine calls this only at the
+    /// moment of handoff and must pass expected `(run_id, step_index, raw_command)` and context.
+    pub fn consume_issued_ticket_for_phase7(
+        &mut self,
+        approval_id: &str,
+        expected_run_id: &str,
+        expected_step_index: u32,
+        expected_raw_command: &str,
+        now_ms: i64,
+        ctx: &AgentNormalizationContext<'_>,
+    ) -> Result<Phase7ApprovedExecutionPermit, ApprovalModelError> {
+        let req = self.requests.get_mut(approval_id).ok_or_else(|| {
+            ApprovalModelError::UnknownApprovalId {
+                approval_id: approval_id.to_string(),
+            }
+        })?;
+
+        if req.executed || req.state == ApprovalState::Consumed {
+            self.issued_tickets.remove(approval_id);
+            return Err(ApprovalModelError::TicketAlreadyConsumed {
+                approval_id: approval_id.to_string(),
+            });
+        }
+        if req.expire_if_timed_out(now_ms) || req.state == ApprovalState::TimedOut {
+            self.issued_tickets.remove(approval_id);
+            return Err(ApprovalModelError::RequestTimedOut {
+                approval_id: approval_id.to_string(),
+                expired_at_ms: req.expires_at_ms,
+                observed_at_ms: now_ms,
+            });
+        }
+        if req.state != ApprovalState::ApprovedNotExecuted {
+            return Err(ApprovalModelError::InvalidStateTransition {
+                approval_id: approval_id.to_string(),
+                current_state: req.state,
+                attempted_action: "consume_ticket".to_string(),
+            });
+        }
+
+        let ticket = self
+            .issued_tickets
+            .get(approval_id)
+            .cloned()
+            .ok_or_else(|| ApprovalModelError::TicketScopeMismatch {
+                approval_id: approval_id.to_string(),
+                reason: "No Rust-issued approval ticket exists for this request".to_string(),
+            })?;
+
+        match req.consume_ticket_with_context(
+            &ticket,
+            expected_run_id,
+            expected_step_index,
+            expected_raw_command,
+            now_ms,
+            ctx,
+        ) {
+            Ok(()) => {
+                self.issued_tickets.remove(approval_id);
+                Ok(Phase7ApprovedExecutionPermit {
+                    approval_id: req.approval_id.clone(),
+                    run_id: req.run_id.clone(),
+                    step_index: req.step_index,
+                    cwd: req.cwd.clone(),
+                    raw_command: req.raw_command.clone(),
+                    verified_command_sha256: req.verified_command_sha256.clone(),
+                    pinned_workspace_anchor: req.pinned_workspace_anchor.clone(),
+                    pinned_cwd_anchor: req.pinned_cwd_anchor.clone(),
+                    pinned_executable_integrity: req.pinned_executable_integrity.clone(),
+                    consumed_at_ms: now_ms,
+                })
+            }
+            Err(err @ ApprovalModelError::RequestTimedOut { .. }) => {
+                self.issued_tickets.remove(approval_id);
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
     }
 }
 
@@ -2048,5 +2207,255 @@ mod tests {
             .unwrap();
         assert_eq!(timed_out_item.state, ApprovalState::TimedOut);
         assert!(!timed_out_item.was_executed);
+    }
+
+    #[test]
+    fn test_step6_7_rust_enforcement_blocks_unapproved_reused_expired_scope_mismatch_and_agent_block() {
+        use crate::agent::types::AgentSafeCommand;
+        use crate::agent_review::normalization::WorkspaceAnchor;
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!(
+            "waddle_s67_enforce_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let ws_a = base.join("ws_a");
+        let ws_b = base.join("ws_b");
+        std::fs::create_dir_all(&ws_a).unwrap();
+        std::fs::create_dir_all(&ws_b).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&ws_a, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&ws_b, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let anchor_a = WorkspaceAnchor::pin(&ws_a).unwrap();
+        let cwd_a = crate::agent_review::normalization::CwdAnchor::pin_under_workspace(&anchor_a, &ws_a)
+            .unwrap();
+        let exec_cfg = crate::agent_review::normalization::ExecutableResolutionConfig::from_env(false);
+        let ctx_a = AgentNormalizationContext::with_workspace_and_cwd(&anchor_a, &cwd_a, exec_cfg);
+
+        let mut registry = ApprovalRegistry::new();
+        let base_t = 1_766_000_000_000;
+
+        let mk_params = |id: &str, step: u32, cmd: &str, timeout_ms: Option<i64>| ApprovalRequestParams {
+            approval_id: id.to_string(),
+            run_id: "run_s67".to_string(),
+            step_index: step,
+            session_id: "sess_s67".to_string(),
+            pane_id: None,
+            workspace_root: Some(ws_a.to_string_lossy().to_string()),
+            cwd: ws_a.to_string_lossy().to_string(),
+            raw_command: cmd.to_string(),
+            created_at_ms: base_t,
+            timeout_ms,
+        };
+
+        // 1. AgentBlock bypass attempt (direct create / approve / consume)
+        let blk = registry
+            .submit_step_command(mk_params("apr_blk_67", 1, "rm -rf /", None), &ctx_a)
+            .unwrap();
+        assert!(matches!(blk, AgentApprovalSubmitResult::Blocked { .. }));
+        assert!(matches!(
+            registry.approve_single_step_display("apr_blk_67", base_t + 10, None, &ctx_a),
+            Err(ApprovalModelError::UnknownApprovalId { .. })
+        ));
+        assert!(matches!(
+            registry.consume_issued_ticket_for_phase7(
+                "apr_blk_67",
+                "run_s67",
+                1,
+                "rm -rf /",
+                base_t + 20,
+                &ctx_a
+            ),
+            Err(ApprovalModelError::UnknownApprovalId { .. })
+        ));
+        assert!(matches!(
+            ApprovalRequest::create_with_context(
+                mk_params("apr_blk_direct", 1, "cargo build --target-dir src", None),
+                &ctx_a
+            ),
+            Err(ApprovalModelError::BlockedPolicyCannotBeApproved { .. })
+        ));
+
+        // 2. Unapproved AgentReview step cannot be consumed by Phase 7
+        registry
+            .submit_step_command(mk_params("apr_pend_67", 2, "cargo test --lib", None), &ctx_a)
+            .unwrap();
+        assert!(matches!(
+            registry.consume_issued_ticket_for_phase7(
+                "apr_pend_67",
+                "run_s67",
+                2,
+                "cargo test --lib",
+                base_t + 10,
+                &ctx_a
+            ),
+            Err(ApprovalModelError::InvalidStateTransition {
+                current_state: ApprovalState::Pending,
+                ..
+            })
+        ));
+
+        // 3. Conflicting workspace_root during approve IPC bypass attempt must fail
+        let ctx_conflict = AgentNormalizationContext::with_workspace_and_cwd_paths(
+            Some(&ws_b),
+            Some(&ws_a),
+            false,
+        );
+        assert!(matches!(
+            registry.approve_single_step_display("apr_pend_67", base_t + 15, None, &ctx_conflict),
+            Err(ApprovalModelError::NormalizationIntegrityViolation { .. })
+        ));
+
+        // Approve legitimately -> ApprovedNotExecuted (still not executed!)
+        let disp = registry
+            .approve_single_step_display("apr_pend_67", base_t + 20, None, &ctx_a)
+            .unwrap();
+        assert_eq!(disp.state, ApprovalState::ApprovedNotExecuted);
+        assert!(!disp.was_executed);
+
+        // 4. Scope mismatches on Phase 7 consume (wrong run_id, wrong step_index, modified command, wrong workspace)
+        assert!(matches!(
+            registry.consume_issued_ticket_for_phase7(
+                "apr_pend_67",
+                "run_forged",
+                2,
+                "cargo test --lib",
+                base_t + 30,
+                &ctx_a
+            ),
+            Err(ApprovalModelError::TicketScopeMismatch { .. })
+        ));
+        assert!(matches!(
+            registry.consume_issued_ticket_for_phase7(
+                "apr_pend_67",
+                "run_s67",
+                99,
+                "cargo test --lib",
+                base_t + 30,
+                &ctx_a
+            ),
+            Err(ApprovalModelError::TicketScopeMismatch { .. })
+        ));
+        assert!(matches!(
+            registry.consume_issued_ticket_for_phase7(
+                "apr_pend_67",
+                "run_s67",
+                2,
+                "cargo test --lib -- --nocapture",
+                base_t + 30,
+                &ctx_a
+            ),
+            Err(ApprovalModelError::TicketScopeMismatch { .. })
+        ));
+        assert!(matches!(
+            registry.consume_issued_ticket_for_phase7(
+                "apr_pend_67",
+                "run_s67",
+                2,
+                "cargo test --lib",
+                base_t + 30,
+                &ctx_conflict
+            ),
+            Err(ApprovalModelError::NormalizationIntegrityViolation { .. })
+        ));
+
+        // 5. Valid single-use consumption succeeds once -> Permit returned, second reuse rejected!
+        let permit = registry
+            .consume_issued_ticket_for_phase7(
+                "apr_pend_67",
+                "run_s67",
+                2,
+                "cargo test --lib",
+                base_t + 40,
+                &ctx_a,
+            )
+            .unwrap();
+        assert_eq!(permit.approval_id(), "apr_pend_67");
+        assert_eq!(permit.run_id(), "run_s67");
+        assert_eq!(permit.step_index(), 2);
+        assert_eq!(permit.raw_command(), "cargo test --lib");
+        assert!(!registry.get("apr_pend_67").unwrap().executed);
+
+        assert!(matches!(
+            registry.consume_issued_ticket_for_phase7(
+                "apr_pend_67",
+                "run_s67",
+                2,
+                "cargo test --lib",
+                base_t + 50,
+                &ctx_a
+            ),
+            Err(ApprovalModelError::TicketAlreadyConsumed { .. })
+        ));
+        assert!(matches!(
+            registry.approve_single_step_display("apr_pend_67", base_t + 60, None, &ctx_a),
+            Err(ApprovalModelError::InvalidStateTransition {
+                current_state: ApprovalState::Consumed,
+                ..
+            })
+        ));
+
+        // 6. Expired ticket rejected at consumption time even after valid prior approval
+        registry
+            .submit_step_command(
+                mk_params("apr_exp_67", 3, "npm run build", Some(1_000)),
+                &ctx_a,
+            )
+            .unwrap();
+        registry
+            .approve_single_step_display("apr_exp_67", base_t + 100, None, &ctx_a)
+            .unwrap();
+        assert!(matches!(
+            registry.consume_issued_ticket_for_phase7(
+                "apr_exp_67",
+                "run_s67",
+                3,
+                "npm run build",
+                base_t + 2_000,
+                &ctx_a
+            ),
+            Err(ApprovalModelError::RequestTimedOut { .. })
+        ));
+
+        // 7. Denied request cannot be approved or consumed
+        registry
+            .submit_step_command(mk_params("apr_deny_67", 4, "git push", None), &ctx_a)
+            .unwrap();
+        registry
+            .deny_single_step_display("apr_deny_67", base_t + 100, None)
+            .unwrap();
+        assert!(matches!(
+            registry.approve_single_step_display("apr_deny_67", base_t + 110, None, &ctx_a),
+            Err(ApprovalModelError::InvalidStateTransition {
+                current_state: ApprovalState::Denied,
+                ..
+            })
+        ));
+        assert!(matches!(
+            registry.consume_issued_ticket_for_phase7(
+                "apr_deny_67",
+                "run_s67",
+                4,
+                "git push",
+                base_t + 120,
+                &ctx_a
+            ),
+            Err(ApprovalModelError::InvalidStateTransition {
+                current_state: ApprovalState::Denied,
+                ..
+            })
+        ));
+
+        // 8. Forged AgentSafeCommand / EvaluatedAgentCommand JSON cannot bypass Rust gate
+        assert!(AgentSafeCommand::try_new("cargo test --lib", Some(&ws_a)).is_err());
+        assert!(AgentSafeCommand::try_new("rm -rf /", Some(&ws_a)).is_err());
+
+        // 9. Frontend snapshot never exposes serialized ApprovalTicket tokens
+        let snap_json = serde_json::to_string(&registry.list_snapshot(base_t + 2_500, None)).unwrap();
+        assert!(!snap_json.contains("verified_command_sha256"));
+        assert!(!snap_json.contains("issued_tickets"));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

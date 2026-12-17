@@ -151,24 +151,18 @@ async fn resume_pty(state: State<'_, AppState>, session_id: String) -> Result<()
     state.pty_manager.resume_pty(&session_id).await
 }
 
-#[tauri::command]
-async fn write_pty(
-    state: State<'_, AppState>,
-    session_id: String,
-    data: String,
-    confirmed: Option<bool>,
-) -> Result<(), String> {
-    let eval = CommandPolicy::evaluate(&data);
+pub(crate) fn enforce_pty_write_policy(data: &str, confirmed: Option<bool>) -> Result<(), String> {
+    let eval = CommandPolicy::evaluate(data);
     match eval.action {
         PolicyAction::Block => {
             eprintln!(
                 "[CommandPolicy::Block] Blocked execution of destructive command: {}",
                 eval.reason
             );
-            return Err(format!(
+            Err(format!(
                 "Command blocked by Rust security policy: {}",
                 eval.reason
-            ));
+            ))
         }
         PolicyAction::Review => {
             if confirmed != Some(true) {
@@ -181,10 +175,20 @@ async fn write_pty(
                     eval.reason
                 ));
             }
+            Ok(())
         }
-        PolicyAction::Safe => {}
+        PolicyAction::Safe => Ok(()),
     }
+}
 
+#[tauri::command]
+async fn write_pty(
+    state: State<'_, AppState>,
+    session_id: String,
+    data: String,
+    confirmed: Option<bool>,
+) -> Result<(), String> {
+    enforce_pty_write_policy(&data, confirmed)?;
     state.pty_manager.write(&session_id, &data).await
 }
 
@@ -941,4 +945,29 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running Waddle terminal application");
+}
+
+#[cfg(test)]
+mod step6_7_tests {
+    use super::enforce_pty_write_policy;
+
+    #[test]
+    fn test_step6_7_write_pty_enforces_rust_policy_even_when_ui_bypassed() {
+        // PolicyAction::Block MUST fail even if caller passes confirmed: Some(true)
+        let err_block = enforce_pty_write_policy("rm -rf /\n", Some(true)).unwrap_err();
+        assert!(err_block.contains("blocked by Rust security policy"));
+
+        let err_mkfs = enforce_pty_write_policy("mkfs.ext4 /dev/sda1\n", Some(true)).unwrap_err();
+        assert!(err_mkfs.contains("blocked by Rust security policy"));
+
+        // PolicyAction::Review MUST fail if UI modal confirmation is omitted or false
+        assert!(enforce_pty_write_policy("sudo systemctl restart nginx\n", None).is_err());
+        assert!(enforce_pty_write_policy("sudo systemctl restart nginx\n", Some(false)).is_err());
+
+        // PolicyAction::Review succeeds ONLY when confirmed == Some(true)
+        assert!(enforce_pty_write_policy("sudo systemctl restart nginx\n", Some(true)).is_ok());
+
+        // PolicyAction::Safe is allowed directly
+        assert!(enforce_pty_write_policy("git status\n", None).is_ok());
+    }
 }

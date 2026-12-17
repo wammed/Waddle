@@ -20,8 +20,8 @@ pub use approval::{
     AgentApprovalSubmitResult, AgentBlockedDisplayNotice, ApprovalDisplayInfo, ApprovalModelError,
     ApprovalRegistry, ApprovalRequest, ApprovalRequestParams, ApprovalState, ApprovalTicket,
     AuditApprovalVocabulary, Phase4ApprovalExtraction, Phase4BlockedCommandNotice,
-    SideEffectCategory, SideEffectRiskLevel, SideEffectSummary, DEFAULT_APPROVAL_TIMEOUT_MS,
-    MAX_APPROVAL_TIMEOUT_MS,
+    Phase7ApprovedExecutionPermit, SideEffectCategory, SideEffectRiskLevel, SideEffectSummary,
+    DEFAULT_APPROVAL_TIMEOUT_MS, MAX_APPROVAL_TIMEOUT_MS,
 };
 pub use argv_schema::{
     validate_command_argv_schema, CommandArgvSchemaDoc, ALLOWLIST_ARGV_SCHEMAS,
