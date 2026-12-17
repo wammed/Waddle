@@ -1132,7 +1132,11 @@ impl ApprovalRegistry {
                     block_classification: eval.block_classification,
                     created_at_ms,
                 };
-                if !self.blocked_notices.iter().any(|n| n.notice_id == notice_id) {
+                if !self
+                    .blocked_notices
+                    .iter()
+                    .any(|n| n.notice_id == notice_id)
+                {
                     if let Some(store) = history_store {
                         let entry = build_masked_audit_entry(
                             "aud_blk",
@@ -1210,8 +1214,7 @@ impl ApprovalRegistry {
             return Ok(0);
         }
         if let Some(store) = history_store {
-            let entries: Vec<AgentAuditEntry> =
-                staged.iter().map(|(_, _, e)| e.clone()).collect();
+            let entries: Vec<AgentAuditEntry> = staged.iter().map(|(_, _, e)| e.clone()).collect();
             store
                 .insert_audit_entries_atomic(&entries)
                 .map_err(|reason| ApprovalModelError::AuditLogWriteFailed { reason })?;
@@ -1225,11 +1228,7 @@ impl ApprovalRegistry {
     }
 
     /// Returns deterministically ordered Step 6.6 display snapshot after sweeping timeouts.
-    pub fn list_snapshot(
-        &mut self,
-        now_ms: i64,
-        run_id: Option<&str>,
-    ) -> AgentApprovalSnapshot {
+    pub fn list_snapshot(&mut self, now_ms: i64, run_id: Option<&str>) -> AgentApprovalSnapshot {
         let _ = self.sweep_timeouts(now_ms);
         self.collect_snapshot_view(run_id)
     }
@@ -1684,10 +1683,7 @@ pub fn record_phase4_outcome_audit(
                         *actual_steps as u32,
                         "[delegation:step_limit_exceeded]",
                         AgentPolicyAction::AgentReview,
-                        &format!(
-                            "Step limit exceeded ({}/{} steps)",
-                            actual_steps, max_steps
-                        ),
+                        &format!("Step limit exceeded ({}/{} steps)", actual_steps, max_steps),
                         vocab,
                         created_at_ms,
                     ));
@@ -1987,10 +1983,7 @@ pub fn assess_command_side_effects(
 
     let lower = raw_command.to_ascii_lowercase();
     let tokens: Vec<&str> = lower.split_whitespace().collect();
-    let raw_tokens: Vec<String> = raw_command
-        .split_whitespace()
-        .map(str::to_string)
-        .collect();
+    let raw_tokens: Vec<String> = raw_command.split_whitespace().map(str::to_string).collect();
     let first_base = tokens
         .first()
         .and_then(|t| t.rsplit('/').next())
@@ -2045,7 +2038,8 @@ pub fn assess_command_side_effects(
                 ));
             } else {
                 warnings.push(
-                    "ビルド成果物やロック／キャッシュの生成・テストスクリプト実行を伴います".to_string(),
+                    "ビルド成果物やロック／キャッシュの生成・テストスクリプト実行を伴います"
+                        .to_string(),
                 );
             }
         }
@@ -2709,7 +2703,8 @@ mod tests {
     }
 
     #[test]
-    fn test_step6_7_rust_enforcement_blocks_unapproved_reused_expired_scope_mismatch_and_agent_block() {
+    fn test_step6_7_rust_enforcement_blocks_unapproved_reused_expired_scope_mismatch_and_agent_block(
+    ) {
         use crate::agent::types::AgentSafeCommand;
         use crate::agent_review::normalization::WorkspaceAnchor;
         use std::os::unix::fs::PermissionsExt;
@@ -2727,26 +2722,29 @@ mod tests {
         std::fs::set_permissions(&ws_b, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let anchor_a = WorkspaceAnchor::pin(&ws_a).unwrap();
-        let cwd_a = crate::agent_review::normalization::CwdAnchor::pin_under_workspace(&anchor_a, &ws_a)
-            .unwrap();
-        let exec_cfg = crate::agent_review::normalization::ExecutableResolutionConfig::from_env(false);
+        let cwd_a =
+            crate::agent_review::normalization::CwdAnchor::pin_under_workspace(&anchor_a, &ws_a)
+                .unwrap();
+        let exec_cfg =
+            crate::agent_review::normalization::ExecutableResolutionConfig::from_env(false);
         let ctx_a = AgentNormalizationContext::with_workspace_and_cwd(&anchor_a, &cwd_a, exec_cfg);
 
         let mut registry = ApprovalRegistry::new();
         let base_t = 1_766_000_000_000;
 
-        let mk_params = |id: &str, step: u32, cmd: &str, timeout_ms: Option<i64>| ApprovalRequestParams {
-            approval_id: id.to_string(),
-            run_id: "run_s67".to_string(),
-            step_index: step,
-            session_id: "sess_s67".to_string(),
-            pane_id: None,
-            workspace_root: Some(ws_a.to_string_lossy().to_string()),
-            cwd: ws_a.to_string_lossy().to_string(),
-            raw_command: cmd.to_string(),
-            created_at_ms: base_t,
-            timeout_ms,
-        };
+        let mk_params =
+            |id: &str, step: u32, cmd: &str, timeout_ms: Option<i64>| ApprovalRequestParams {
+                approval_id: id.to_string(),
+                run_id: "run_s67".to_string(),
+                step_index: step,
+                session_id: "sess_s67".to_string(),
+                pane_id: None,
+                workspace_root: Some(ws_a.to_string_lossy().to_string()),
+                cwd: ws_a.to_string_lossy().to_string(),
+                raw_command: cmd.to_string(),
+                created_at_ms: base_t,
+                timeout_ms,
+            };
 
         // 1. AgentBlock bypass attempt (direct create / approve / consume)
         let blk = registry
@@ -2778,7 +2776,10 @@ mod tests {
 
         // 2. Unapproved AgentReview step cannot be consumed by Phase 7
         registry
-            .submit_step_command(mk_params("apr_pend_67", 2, "cargo test --lib", None), &ctx_a)
+            .submit_step_command(
+                mk_params("apr_pend_67", 2, "cargo test --lib", None),
+                &ctx_a,
+            )
             .unwrap();
         assert!(matches!(
             registry.consume_issued_ticket_for_phase7(
@@ -2951,7 +2952,8 @@ mod tests {
         assert!(AgentSafeCommand::try_new("rm -rf /", Some(&ws_a)).is_err());
 
         // 9. Frontend snapshot never exposes serialized ApprovalTicket tokens
-        let snap_json = serde_json::to_string(&registry.list_snapshot(base_t + 2_500, None)).unwrap();
+        let snap_json =
+            serde_json::to_string(&registry.list_snapshot(base_t + 2_500, None)).unwrap();
         assert!(!snap_json.contains("verified_command_sha256"));
         assert!(!snap_json.contains("issued_tickets"));
 
@@ -2979,23 +2981,29 @@ mod tests {
         let base_t = 1_766_000_000_000;
         let fake_gh = format!("ghp_{}", "123456789abc".repeat(3));
 
-        let mk_params = |id: &str, step: u32, cmd: &str, timeout_ms: Option<i64>| ApprovalRequestParams {
-            approval_id: id.to_string(),
-            run_id: "run_s68".to_string(),
-            step_index: step,
-            session_id: "sess_s68".to_string(),
-            pane_id: None,
-            workspace_root: None,
-            cwd: "/tmp/ws_s68".to_string(),
-            raw_command: cmd.to_string(),
-            created_at_ms: base_t,
-            timeout_ms,
-        };
+        let mk_params =
+            |id: &str, step: u32, cmd: &str, timeout_ms: Option<i64>| ApprovalRequestParams {
+                approval_id: id.to_string(),
+                run_id: "run_s68".to_string(),
+                step_index: step,
+                session_id: "sess_s68".to_string(),
+                pane_id: None,
+                workspace_root: None,
+                cwd: "/tmp/ws_s68".to_string(),
+                raw_command: cmd.to_string(),
+                created_at_ms: base_t,
+                timeout_ms,
+            };
 
         // 1. AgentSafe -> 'auto' (masked)
         registry
             .submit_step_command_with_audit(
-                mk_params("apr_s68_safe", 1, &format!("grep '{fake_gh}' Cargo.toml"), None),
+                mk_params(
+                    "apr_s68_safe",
+                    1,
+                    &format!("grep '{fake_gh}' Cargo.toml"),
+                    None,
+                ),
                 &ctx,
                 Some(&store),
             )
@@ -3145,13 +3153,11 @@ mod tests {
             older_step_summaries: vec![],
         };
         let aggregated = aggregate_delegation_result(&delegation);
-        record_phase4_outcome_audit(&delegation, Some(&aggregated), &store, base_t + 3_000).unwrap();
+        record_phase4_outcome_audit(&delegation, Some(&aggregated), &store, base_t + 3_000)
+            .unwrap();
 
         let entries = store.query_audit_entries(Some("run_s68"), None).unwrap();
-        let statuses: HashSet<&str> = entries
-            .iter()
-            .map(|e| e.approval_status.as_str())
-            .collect();
+        let statuses: HashSet<&str> = entries.iter().map(|e| e.approval_status.as_str()).collect();
         for expected in [
             "auto",
             "awaiting_approval",
@@ -3199,7 +3205,10 @@ mod tests {
                 Some(&store),
             )
             .unwrap_err();
-        assert!(matches!(err_sub, ApprovalModelError::AuditLogWriteFailed { .. }));
+        assert!(matches!(
+            err_sub,
+            ApprovalModelError::AuditLogWriteFailed { .. }
+        ));
         assert!(registry.get("apr_s68_tx_fail").is_none());
 
         // 7b. Approving Pending request fails audit insert -> state stays Pending, NO ticket minted!
@@ -3212,7 +3221,10 @@ mod tests {
                 Some(&store),
             )
             .unwrap_err();
-        assert!(matches!(err_apr, ApprovalModelError::AuditLogWriteFailed { .. }));
+        assert!(matches!(
+            err_apr,
+            ApprovalModelError::AuditLogWriteFailed { .. }
+        ));
         assert_eq!(
             registry.get("apr_s68_tx_ok").unwrap().state,
             ApprovalState::Pending

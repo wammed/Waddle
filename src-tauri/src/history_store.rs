@@ -2877,16 +2877,42 @@ mod tests {
         let dir_rows = TempDirGuard::new();
         let path_rows = dir_rows.db_path();
         let seeds = [
-            ("v1_1", "run_old", 1, "/usr/bin/ls -la", "AgentSafe", "read-only", "auto"),
-            ("v1_2", "run_old", 2, "cargo test", "AgentReview", "build/test", "approved"),
-            ("v1_3", "run_old", 3, "rm -rf /", "AgentBlock", "destructive", "blocked"),
+            (
+                "v1_1",
+                "run_old",
+                1,
+                "/usr/bin/ls -la",
+                "AgentSafe",
+                "read-only",
+                "auto",
+            ),
+            (
+                "v1_2",
+                "run_old",
+                2,
+                "cargo test",
+                "AgentReview",
+                "build/test",
+                "approved",
+            ),
+            (
+                "v1_3",
+                "run_old",
+                3,
+                "rm -rf /",
+                "AgentBlock",
+                "destructive",
+                "blocked",
+            ),
         ];
         create_v1_audit_db(&path_rows, &seeds);
 
         let store_rows = HistoryStore::open_at(path_rows.clone()).unwrap();
         assert_eq!(store_rows.user_version().unwrap(), 2);
         assert_eq!(store_rows.get_stats().unwrap().audit_records, seeds.len());
-        let migrated = store_rows.query_audit_entries(Some("run_old"), None).unwrap();
+        let migrated = store_rows
+            .query_audit_entries(Some("run_old"), None)
+            .unwrap();
         assert_eq!(migrated.len(), 3);
         assert_eq!(migrated[0].id, "v1_1");
         assert_eq!(migrated[1].approval_status, "approved");
@@ -2935,7 +2961,9 @@ mod tests {
                 id: "aud_sec_1".to_string(),
                 run_id: "run_sec".to_string(),
                 step_index: 1,
-                command_masked: format!("curl -H '{fake_bearer}' https://example.com --token {fake_gh}"),
+                command_masked: format!(
+                    "curl -H '{fake_bearer}' https://example.com --token {fake_gh}"
+                ),
                 policy_action: "AgentReview".to_string(),
                 policy_reason: format!("Matched token {fake_gh} in argument"),
                 approval_status: "awaiting_approval".to_string(),

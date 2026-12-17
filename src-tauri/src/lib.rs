@@ -18,8 +18,8 @@ pub mod system;
 pub mod watchdog;
 
 use agent_review::{
-    AgentApprovalSnapshot, AgentApprovalSubmitResult, AgentNormalizationContext, ApprovalDisplayInfo,
-    ApprovalRegistry, ApprovalRequestParams,
+    AgentApprovalSnapshot, AgentApprovalSubmitResult, AgentNormalizationContext,
+    ApprovalDisplayInfo, ApprovalRegistry, ApprovalRequestParams,
 };
 use ai_backend::service::{
     check_ollama_status_for_config, edit_code_with_mode_and_backend, explain_error_with_backend,
@@ -780,11 +780,8 @@ fn agent_approve_approval_request(
         .map(|r| r.cwd.clone())
         .unwrap_or_default();
     let cwd_opt = (!cwd_owned.is_empty()).then(|| std::path::Path::new(&cwd_owned));
-    let ctx = AgentNormalizationContext::with_workspace_and_cwd_paths(
-        ws_path.as_deref(),
-        cwd_opt,
-        false,
-    );
+    let ctx =
+        AgentNormalizationContext::with_workspace_and_cwd_paths(ws_path.as_deref(), cwd_opt, false);
     registry
         .approve_single_step_display_with_audit(
             &approval_id,

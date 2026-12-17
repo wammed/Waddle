@@ -64,7 +64,9 @@ pub const AGENT_GIT_ISOLATION_ENV: &[(&str, &str)] = &[
 
 /// Builds the full Git isolation environment variable list, adding `GIT_CEILING_DIRECTORIES`
 /// when `workspace_root` has a parent directory so `git` cannot climb outside the workspace.
-pub fn build_isolated_git_env_for_workspace(workspace_root: Option<&Path>) -> Vec<(String, String)> {
+pub fn build_isolated_git_env_for_workspace(
+    workspace_root: Option<&Path>,
+) -> Vec<(String, String)> {
     let mut env: Vec<(String, String)> = AGENT_GIT_ISOLATION_ENV
         .iter()
         .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
@@ -357,10 +359,7 @@ pub fn verify_git_repo_isolation(
             exists: true,
             is_dir: false,
             identity: Some(cfg_id),
-            deepest_existing_ancestor: Some((
-                anchor.canonical_path.join(".git"),
-                git_dir_id,
-            )),
+            deepest_existing_ancestor: Some((anchor.canonical_path.join(".git"), git_dir_id)),
         })
     }
 
@@ -399,7 +398,8 @@ mod tests {
             .output()
             .unwrap();
         assert!(out.status.success());
-        std::fs::set_permissions(repo.join(".git"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(repo.join(".git"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
         let _ = std::process::Command::new("/usr/bin/git")
             .args(["config", "user.email", "test@example.com"])
             .current_dir(repo)
@@ -428,10 +428,8 @@ mod tests {
         if !Path::new("/usr/bin/git").is_file() {
             return;
         }
-        let base = std::env::temp_dir().join(format!(
-            "waddle_s63_git_{}",
-            uuid::Uuid::new_v4().simple()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("waddle_s63_git_{}", uuid::Uuid::new_v4().simple()));
         let repo = base.join("repo");
         let outside = base.join("outside");
         make_dir_0755(&base);
@@ -520,7 +518,10 @@ mod tests {
         std::os::unix::fs::symlink(outside.join("ext.cfg"), repo.join(".git/config")).unwrap();
         let ev_sym = CommandPolicy::evaluate_for_agent_with_context("git status", &ctx);
         assert_eq!(ev_sym.action, AgentPolicyAction::AgentReview);
-        assert_eq!(ev_sym.matched_pattern.as_deref(), Some("git_unverified_config"));
+        assert_eq!(
+            ev_sym.matched_pattern.as_deref(),
+            Some("git_unverified_config")
+        );
 
         // 5. Missing .git (e.g., workspace subdir without .git) is rejected so git cannot climb above workspace
         let sub_no_git = base.join("no_git_ws");

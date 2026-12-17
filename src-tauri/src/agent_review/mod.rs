@@ -24,9 +24,7 @@ pub use approval::{
     SideEffectCategory, SideEffectRiskLevel, SideEffectSummary, DEFAULT_APPROVAL_TIMEOUT_MS,
     MAX_APPROVAL_TIMEOUT_MS,
 };
-pub use argv_schema::{
-    validate_command_argv_schema, CommandArgvSchemaDoc, ALLOWLIST_ARGV_SCHEMAS,
-};
+pub use argv_schema::{validate_command_argv_schema, CommandArgvSchemaDoc, ALLOWLIST_ARGV_SCHEMAS};
 pub use block_policy::{
     classify_block_pattern, inspect_build_or_test_command, is_safe_build_artifact_target,
     AgentBlockCategory, AgentBlockClassification, BuildTestArtifactInspection,
@@ -36,13 +34,12 @@ pub use git_isolation::{
     verify_git_repo_isolation, AGENT_GIT_ISOLATION_ENV,
 };
 pub use normalization::{
-    args_contain_path_candidates, build_normalized_command_string,
-    check_cwd_lexical_boundary, check_lexical_d_p0_08_block_targets,
-    check_workspace_paths_d_p0_08, check_workspace_paths_d_p0_08_with_cwd,
-    evaluate_workspace_boundary, is_virtual_fs_path, matches_sensitive_credential_path,
-    normalize_allowlisted_executable, pin_any_executable, read_verified_workspace_directory_nofollow,
-    read_verified_workspace_file_nofollow, verify_any_executable_unchanged,
-    verify_executable_unchanged, verify_path_records_unchanged,
+    args_contain_path_candidates, build_normalized_command_string, check_cwd_lexical_boundary,
+    check_lexical_d_p0_08_block_targets, check_workspace_paths_d_p0_08,
+    check_workspace_paths_d_p0_08_with_cwd, evaluate_workspace_boundary, is_virtual_fs_path,
+    matches_sensitive_credential_path, normalize_allowlisted_executable, pin_any_executable,
+    read_verified_workspace_directory_nofollow, read_verified_workspace_file_nofollow,
+    verify_any_executable_unchanged, verify_executable_unchanged, verify_path_records_unchanged,
     verify_workspace_boundary_unchanged, AgentNormalizationContext, BoundaryDecision, CwdAnchor,
     EntityIdentity, ExecutableIntegrityPin, ExecutableNormalizationError,
     ExecutableResolutionConfig, NormalizedExecutable, PathNormalizationError, VerifiedDirEntry,

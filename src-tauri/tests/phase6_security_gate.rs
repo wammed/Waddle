@@ -48,10 +48,8 @@ fn make_exec_file(path: &Path, body: &str) {
 #[cfg(unix)]
 #[test]
 fn test_phase6_security_gate_argv_path_symlink_and_cwd_defenses() {
-    let base = std::env::temp_dir().join(format!(
-        "waddle_p6_sec1_{}",
-        uuid::Uuid::new_v4().simple()
-    ));
+    let base =
+        std::env::temp_dir().join(format!("waddle_p6_sec1_{}", uuid::Uuid::new_v4().simple()));
     let ws = base.join("ws");
     let sub = ws.join("sub");
     let outside = base.join("outside");
@@ -181,10 +179,8 @@ fn test_phase6_security_gate_argv_path_symlink_and_cwd_defenses() {
 #[cfg(unix)]
 #[test]
 fn test_phase6_security_gate_disallowed_ops_approval_bypass_toctou_and_audit() {
-    let base = std::env::temp_dir().join(format!(
-        "waddle_p6_sec2_{}",
-        uuid::Uuid::new_v4().simple()
-    ));
+    let base =
+        std::env::temp_dir().join(format!("waddle_p6_sec2_{}", uuid::Uuid::new_v4().simple()));
     let ws = base.join("ws");
     let sub = ws.join("sub");
     let sub_alt = ws.join("sub_alt");
@@ -197,7 +193,11 @@ fn test_phase6_security_gate_disallowed_ops_approval_bypass_toctou_and_audit() {
 
     std::fs::write(sub.join("ok.txt"), "ok\n").unwrap();
     std::fs::write(outside.join("ext.txt"), "ext\n").unwrap();
-    std::fs::write(outside.join(".env"), "API_KEY=ghp_SecretTokenValue1234567890\n").unwrap();
+    std::fs::write(
+        outside.join(".env"),
+        "API_KEY=ghp_SecretTokenValue1234567890\n",
+    )
+    .unwrap();
     std::os::unix::fs::symlink(outside.join("ext.txt"), sub.join("mutable_link")).unwrap();
 
     let db_path = base.join("audit/history.db");
@@ -218,18 +218,42 @@ fn test_phase6_security_gate_disallowed_ops_approval_bypass_toctou_and_audit() {
     // 1. Disallowed ops (D-B4 / D-C11): permanent destructive, file mutation, interactive,
     // artifact escape, wrapper bypass, and blocked pipeline -> ALL AgentBlock + NEVER approvable!
     let disallowed = [
-        ("blk_1", "rm -rf /", AgentBlockCategory::PermanentDestructive),
-        ("blk_2", "git reset --hard", AgentBlockCategory::PermanentDestructive),
-        ("blk_3", "git checkout .", AgentBlockCategory::PermanentDestructive),
-        ("blk_4", "vim src/main.rs", AgentBlockCategory::InteractiveOrTtyBlocking),
-        ("blk_5", "sudo rm Cargo.toml", AgentBlockCategory::FileModification),
+        (
+            "blk_1",
+            "rm -rf /",
+            AgentBlockCategory::PermanentDestructive,
+        ),
+        (
+            "blk_2",
+            "git reset --hard",
+            AgentBlockCategory::PermanentDestructive,
+        ),
+        (
+            "blk_3",
+            "git checkout .",
+            AgentBlockCategory::PermanentDestructive,
+        ),
+        (
+            "blk_4",
+            "vim src/main.rs",
+            AgentBlockCategory::InteractiveOrTtyBlocking,
+        ),
+        (
+            "blk_5",
+            "sudo rm Cargo.toml",
+            AgentBlockCategory::FileModification,
+        ),
         ("blk_6", "cargo fmt", AgentBlockCategory::FileModification),
         (
             "blk_7",
             "cargo build --target-dir src",
             AgentBlockCategory::BuildArtifactEscapeOrUserWrite,
         ),
-        ("blk_8", "ls -la | tee out.txt", AgentBlockCategory::FileModification),
+        (
+            "blk_8",
+            "ls -la | tee out.txt",
+            AgentBlockCategory::FileModification,
+        ),
         (
             "blk_9",
             "cat ~/.ssh/id_rsa | grep KEY",
@@ -586,11 +610,10 @@ fn test_phase6_security_gate_disallowed_ops_approval_bypass_toctou_and_audit() {
     );
 
     // Check audit log integrity: all 8 statuses present, secrets masked, clear_all preserves audit
-    let entries = store.query_audit_entries(Some("run_p6_gate"), None).unwrap();
-    let statuses: HashSet<&str> = entries
-        .iter()
-        .map(|e| e.approval_status.as_str())
-        .collect();
+    let entries = store
+        .query_audit_entries(Some("run_p6_gate"), None)
+        .unwrap();
+    let statuses: HashSet<&str> = entries.iter().map(|e| e.approval_status.as_str()).collect();
     for expected in [
         "auto",
         "awaiting_approval",

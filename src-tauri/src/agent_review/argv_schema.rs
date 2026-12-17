@@ -308,7 +308,13 @@ fn validate_head_or_tail(args: &[String], is_tail: bool) -> Result<(), (String, 
     let mut path_count = 0usize;
     let mut i = 0usize;
 
-    let valid_count = |v: &str| if is_tail { is_tail_count(v) } else { is_uint(v) };
+    let valid_count = |v: &str| {
+        if is_tail {
+            is_tail_count(v)
+        } else {
+            is_uint(v)
+        }
+    };
 
     while i < args.len() {
         let arg = &args[i];
@@ -606,8 +612,15 @@ fn validate_rg(args: &[String]) -> Result<(), (String, &'static str)> {
 
             if matches!(
                 arg.as_str(),
-                "-A" | "-B" | "-C" | "-m" | "-d" | "--after-context" | "--before-context"
-                    | "--context" | "--max-count" | "--max-depth"
+                "-A" | "-B"
+                    | "-C"
+                    | "-m"
+                    | "-d"
+                    | "--after-context"
+                    | "--before-context"
+                    | "--context"
+                    | "--max-count"
+                    | "--max-depth"
             ) {
                 let Some(val) = args.get(i + 1) else {
                     return Err(reject_unsupported_flag("rg", arg));
@@ -633,8 +646,16 @@ fn validate_rg(args: &[String]) -> Result<(), (String, &'static str)> {
             }
             if matches!(
                 arg.as_str(),
-                "-e" | "--regexp" | "-g" | "--glob" | "--iglob" | "-t" | "--type" | "-T"
-                    | "--type-not" | "-E" | "--encoding"
+                "-e" | "--regexp"
+                    | "-g"
+                    | "--glob"
+                    | "--iglob"
+                    | "-t"
+                    | "--type"
+                    | "-T"
+                    | "--type-not"
+                    | "-E"
+                    | "--encoding"
             ) {
                 let Some(val) = args.get(i + 1) else {
                     return Err(reject_unsupported_flag("rg", arg));
@@ -768,10 +789,7 @@ fn validate_grep(args: &[String]) -> Result<(), (String, &'static str)> {
                 || arg.starts_with("--exclude-from=")
             {
                 return Err((
-                    format!(
-                        "File-input option '{}' on 'grep' requires approval",
-                        arg
-                    ),
+                    format!("File-input option '{}' on 'grep' requires approval", arg),
                     "grep_unsafe_flag",
                 ));
             }
@@ -929,9 +947,9 @@ fn validate_find(args: &[String]) -> Result<(), (String, &'static str)> {
                 }
                 i += 2;
             }
-            "-name" | "-iname" | "-path" | "-ipath" | "-wholename" | "-iwholename"
-            | "-size" | "-mtime" | "-mmin" | "-ctime" | "-atime" | "-perm" | "-links"
-            | "-user" | "-group" => {
+            "-name" | "-iname" | "-path" | "-ipath" | "-wholename" | "-iwholename" | "-size"
+            | "-mtime" | "-mmin" | "-ctime" | "-atime" | "-perm" | "-links" | "-user"
+            | "-group" => {
                 let Some(val) = args.get(i + 1) else {
                     return Err(reject_unsupported_flag("find", arg));
                 };
@@ -1295,10 +1313,7 @@ fn validate_git_rev_parse(args: &[String]) -> Result<(), (String, &'static str)>
         if !after_ddash && arg.starts_with('-') {
             if matches!(
                 arg.as_str(),
-                "--show-toplevel"
-                    | "--git-dir"
-                    | "--is-inside-work-tree"
-                    | "--is-bare-repository"
+                "--show-toplevel" | "--git-dir" | "--is-inside-work-tree" | "--is-bare-repository"
             ) {
                 has_query_flag = true;
             } else if !matches!(
@@ -1324,7 +1339,10 @@ mod tests {
 
     #[test]
     fn test_step6_3_allowlist_schema_catalog_covers_all_initial_commands() {
-        assert_eq!(ALLOWLIST_ARGV_SCHEMAS.len(), AGENT_SAFE_INITIAL_ALLOWLIST.len());
+        assert_eq!(
+            ALLOWLIST_ARGV_SCHEMAS.len(),
+            AGENT_SAFE_INITIAL_ALLOWLIST.len()
+        );
         for cmd in AGENT_SAFE_INITIAL_ALLOWLIST {
             assert!(
                 ALLOWLIST_ARGV_SCHEMAS.iter().any(|doc| doc.command == *cmd),

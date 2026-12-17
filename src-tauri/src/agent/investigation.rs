@@ -444,9 +444,9 @@ pub async fn run_investigation(
             anchored_ws.as_ref().ok().and_then(|o| o.as_ref()),
             anchored_cwd.as_ref().ok().and_then(|o| o.as_ref()),
         ) {
-            (Some(ws_a), Some(cwd_a)) => {
-                Some(AgentNormalizationContext::with_workspace_and_cwd(ws_a, cwd_a, exec_cfg))
-            }
+            (Some(ws_a), Some(cwd_a)) => Some(AgentNormalizationContext::with_workspace_and_cwd(
+                ws_a, cwd_a, exec_cfg,
+            )),
             (Some(ws_a), None) => Some(AgentNormalizationContext::with_anchor(ws_a, exec_cfg)),
             _ if anchored_ws.is_err() || anchored_cwd.is_err() => None,
             _ => Some(AgentNormalizationContext::with_workspace_and_cwd_paths(
@@ -478,8 +478,10 @@ pub async fn run_investigation(
                             let (normalized, norm_trunc) =
                                 normalize_terminal_output(&cmd_res.output_masked);
                             let masked = mask_all(&normalized).masked_text;
-                            let (excerpt, exp_trunc) =
-                                compress_excerpt_head_tail(&masked, MAX_INVESTIGATION_EXCERPT_CHARS);
+                            let (excerpt, exp_trunc) = compress_excerpt_head_tail(
+                                &masked,
+                                MAX_INVESTIGATION_EXCERPT_CHARS,
+                            );
                             artifacts.push(CollectedReadOnlyArtifact {
                                 source_kind: "agent_safe_command_output".to_string(),
                                 source_label: safe_cmd.as_str().to_string(),

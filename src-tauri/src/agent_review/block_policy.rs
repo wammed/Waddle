@@ -332,11 +332,7 @@ pub fn is_safe_build_artifact_target(raw_target: &str) -> bool {
     }
 
     let cleaned = trimmed.trim_start_matches("./");
-    let first_seg = cleaned
-        .split('/')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let first_seg = cleaned.split('/').next().unwrap_or("").to_ascii_lowercase();
     if first_seg.is_empty() || first_seg == "." {
         return false;
     }
@@ -391,7 +387,10 @@ pub fn is_safe_build_artifact_target(raw_target: &str) -> bool {
 }
 
 /// Inspects a command segment's executable base + arguments for Build/Test artifact exception compliance.
-pub fn inspect_build_or_test_command(exec_base: &str, args: &[String]) -> BuildTestArtifactInspection {
+pub fn inspect_build_or_test_command(
+    exec_base: &str,
+    args: &[String],
+) -> BuildTestArtifactInspection {
     let first_sub = args
         .iter()
         .find(|a| !a.starts_with('-'))
@@ -482,8 +481,7 @@ pub fn inspect_build_or_test_command(exec_base: &str, args: &[String]) -> BuildT
     }
 
     if exec_base == "ruff"
-        && ((first_sub == "format"
-            && !args.iter().any(|a| a == "--check" || a == "--diff"))
+        && ((first_sub == "format" && !args.iter().any(|a| a == "--check" || a == "--diff"))
             || (first_sub == "check" && args.iter().any(|a| a == "--fix")))
     {
         return BuildTestArtifactInspection {
@@ -604,14 +602,16 @@ pub fn inspect_build_or_test_command(exec_base: &str, args: &[String]) -> BuildT
             ) =>
         {
             is_build_or_test = true;
-            expected_artifact_destinations.push("target/ (ビルド成果物・コンパイルキャッシュ)".to_string());
+            expected_artifact_destinations
+                .push("target/ (ビルド成果物・コンパイルキャッシュ)".to_string());
         }
         "npm" | "pnpm" | "yarn" | "bun"
             if matches!(first_sub.as_str(), "test" | "build" | "run") =>
         {
             is_build_or_test = true;
-            expected_artifact_destinations
-                .push("node_modules/.cache/・dist/・build/ (依存キャッシュ・バンドル出力)".to_string());
+            expected_artifact_destinations.push(
+                "node_modules/.cache/・dist/・build/ (依存キャッシュ・バンドル出力)".to_string(),
+            );
         }
         "make" | "cmake" | "ninja" => {
             is_build_or_test = true;
