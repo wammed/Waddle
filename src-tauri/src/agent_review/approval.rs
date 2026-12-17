@@ -14,6 +14,10 @@ use crate::agent::delegation::DelegationResult;
 use crate::agent::result_aggregation::{AggregatedOutcomeStatus, AggregatedRunResult};
 use crate::agent::task_planner::{PlannedStep, PlannedStepGate, TaskPlan};
 use crate::agent::types::{EvaluatedAgentCommand, Phase4ExecutionGate};
+use crate::agent_review::normalization::{
+    pin_any_executable, verify_any_executable_unchanged, AgentNormalizationContext,
+    ExecutableIntegrityPin, PathNormalizationError, WorkspaceAnchor,
+};
 use crate::command_policy::{AgentPolicyAction, AgentPolicyEvaluation, CommandPolicy};
 use crate::secret_masker::mask_all;
 use serde::{Deserialize, Serialize};
@@ -251,6 +255,10 @@ pub enum ApprovalModelError {
     UnknownApprovalId {
         approval_id: String,
     },
+    NormalizationIntegrityViolation {
+        approval_id: String,
+        reason: String,
+    },
 }
 
 /// Input parameters for constructing a strict per-step `ApprovalRequest`.
@@ -298,14 +306,32 @@ pub struct ApprovalRequest {
     pub single_use_only: bool,
     /// Explicit Phase 6 invariant: approval never implies execution (`false` until Phase 7).
     pub executed: bool,
+    /// Step 6.2 (`D-P0-08`): pinned `workspace_root` canonical path + `(st_dev, st_ino)` if present.
+    #[serde(default)]
+    pub pinned_workspace_anchor: Option<WorkspaceAnchor>,
+    /// Step 6.2 (`D-P0-06`): pinned executable identity + `PATH` digest for TOCTOU detection.
+    #[serde(default)]
+    pub pinned_executable_integrity: Option<ExecutableIntegrityPin>,
 }
 
 impl ApprovalRequest {
-    /// Constructs a new `Pending` approval request after live Step 1.8 policy evaluation.
+    /// Constructs a new `Pending` approval request after live Step 1.8 / Step 6.2 policy evaluation.
     ///
     /// - Rejects `AgentBlock` (`D-B4`: blocked commands can never be approved).
     /// - Rejects `AgentSafe` (read-only allowlisted commands do not need `AgentReview`).
     pub fn create(params: ApprovalRequestParams) -> Result<Self, ApprovalModelError> {
+        let cwd_owned = params.cwd.clone();
+        let ctx =
+            AgentNormalizationContext::from_workspace_path_opt(Some(Path::new(&cwd_owned)), false);
+        Self::create_with_context(params, &ctx)
+    }
+
+    /// Constructs a new `Pending` approval request using an explicit Step 6.2
+    /// `AgentNormalizationContext` (shared with Step 1.8 evaluation and re-evaluation).
+    pub fn create_with_context(
+        params: ApprovalRequestParams,
+        ctx: &AgentNormalizationContext<'_>,
+    ) -> Result<Self, ApprovalModelError> {
         if params.approval_id.trim().is_empty()
             || params.run_id.trim().is_empty()
             || params.session_id.trim().is_empty()
@@ -326,8 +352,45 @@ impl ApprovalRequest {
         }
 
         let command_masked = mask_all(&params.raw_command).masked_text;
+
+        let pinned_workspace_anchor = if let Some(anchor) = ctx.workspace_anchor {
+            if let Err(err) = anchor.verify_unchanged() {
+                return Err(map_anchor_error(
+                    &params.approval_id,
+                    &command_masked,
+                    err,
+                ));
+            }
+            Some(anchor.clone())
+        } else {
+            let root = ctx
+                .workspace_root
+                .unwrap_or_else(|| Path::new(&params.cwd));
+            match WorkspaceAnchor::pin(root) {
+                Ok(anchor) => Some(anchor),
+                Err(PathNormalizationError::WorkspaceNotFound { .. }) => None,
+                Err(err) => {
+                    return Err(map_anchor_error(
+                        &params.approval_id,
+                        &command_masked,
+                        err,
+                    ));
+                }
+            }
+        };
+
+        let eval_ctx = AgentNormalizationContext {
+            workspace_anchor: pinned_workspace_anchor.as_ref(),
+            workspace_root: pinned_workspace_anchor
+                .as_ref()
+                .map(|a| a.canonical_path.as_path())
+                .or(ctx.workspace_root)
+                .or_else(|| Some(Path::new(&params.cwd))),
+            exec_config: ctx.exec_config.clone(),
+        };
+
         let evaluation =
-            CommandPolicy::evaluate_for_agent(&params.raw_command, Some(Path::new(&params.cwd)));
+            CommandPolicy::evaluate_for_agent_with_context(&params.raw_command, &eval_ctx);
 
         match evaluation.action {
             AgentPolicyAction::AgentBlock => {
@@ -341,6 +404,12 @@ impl ApprovalRequest {
             }
             AgentPolicyAction::AgentReview => {}
         }
+
+        let pinned_executable_integrity = params
+            .raw_command
+            .split_whitespace()
+            .next()
+            .map(|tok| pin_any_executable(tok, &ctx.exec_config));
 
         let side_effects = assess_command_side_effects(&params.raw_command, &evaluation);
         let verified_command_sha256 = sha256_hex(params.raw_command.as_bytes());
@@ -368,6 +437,8 @@ impl ApprovalRequest {
             allows_preapproval_list: false,
             single_use_only: true,
             executed: false,
+            pinned_workspace_anchor,
+            pinned_executable_integrity,
         })
     }
 
@@ -431,6 +502,20 @@ impl ApprovalRequest {
         now_ms: i64,
         note: Option<String>,
     ) -> Result<ApprovalTicket, ApprovalModelError> {
+        let cwd_owned = self.cwd.clone();
+        let ctx =
+            AgentNormalizationContext::from_workspace_path_opt(Some(Path::new(&cwd_owned)), false);
+        self.approve_with_context(now_ms, note, &ctx)
+    }
+
+    /// Explicitly approves this single step using an explicit Step 6.2 `AgentNormalizationContext`
+    /// for shared path/executable/TOCTOU re-evaluation.
+    pub fn approve_with_context(
+        &mut self,
+        now_ms: i64,
+        note: Option<String>,
+        ctx: &AgentNormalizationContext<'_>,
+    ) -> Result<ApprovalTicket, ApprovalModelError> {
         if self.expire_if_timed_out(now_ms) {
             return Err(ApprovalModelError::RequestTimedOut {
                 approval_id: self.approval_id.clone(),
@@ -446,7 +531,7 @@ impl ApprovalRequest {
             });
         }
 
-        // Re-verify digest & live policy before issuing ticket (D-B4).
+        // Re-verify digest, TOCTOU anchors, and live policy before issuing ticket (D-B4 / D-P0-08).
         let current_sha = sha256_hex(self.raw_command.as_bytes());
         if current_sha != self.verified_command_sha256 {
             return Err(ApprovalModelError::TicketScopeMismatch {
@@ -454,14 +539,14 @@ impl ApprovalRequest {
                 reason: "stored command digest mismatch".to_string(),
             });
         }
-        let live_eval =
-            CommandPolicy::evaluate_for_agent(&self.raw_command, Some(Path::new(&self.cwd)));
-        if live_eval.action == AgentPolicyAction::AgentBlock {
-            return Err(ApprovalModelError::BlockedPolicyCannotBeApproved {
-                command_masked: self.command_masked.clone(),
-                reason: live_eval.reason,
-            });
-        }
+        verify_live_policy_and_toctou_anchors(
+            &self.approval_id,
+            &self.raw_command,
+            &self.command_masked,
+            self.pinned_workspace_anchor.as_ref(),
+            self.pinned_executable_integrity.as_ref(),
+            ctx,
+        )?;
 
         self.state = ApprovalState::ApprovedNotExecuted;
         self.decided_at_ms = Some(now_ms);
@@ -480,7 +565,8 @@ impl ApprovalRequest {
     /// Consumes a single-use `ApprovalTicket` for Phase 7 handoff (`ApprovedNotExecuted -> Consumed`).
     ///
     /// Enforces exact `(approval_id, run_id, step_index, verified_command_sha256)` binding,
-    /// expiration, live non-`AgentBlock` check, and strict one-time consumption (`D-A3`).
+    /// expiration, live non-`AgentBlock` check, Step 6.2 TOCTOU verification, and strict one-time
+    /// consumption (`D-A3`).
     pub fn consume_ticket(
         &mut self,
         ticket: &ApprovalTicket,
@@ -488,6 +574,30 @@ impl ApprovalRequest {
         expected_step_index: u32,
         expected_raw_command: &str,
         now_ms: i64,
+    ) -> Result<(), ApprovalModelError> {
+        let cwd_owned = self.cwd.clone();
+        let ctx =
+            AgentNormalizationContext::from_workspace_path_opt(Some(Path::new(&cwd_owned)), false);
+        self.consume_ticket_with_context(
+            ticket,
+            expected_run_id,
+            expected_step_index,
+            expected_raw_command,
+            now_ms,
+            &ctx,
+        )
+    }
+
+    /// Consumes a single-use `ApprovalTicket` using an explicit Step 6.2 `AgentNormalizationContext`
+    /// for shared path/executable/TOCTOU re-evaluation.
+    pub fn consume_ticket_with_context(
+        &mut self,
+        ticket: &ApprovalTicket,
+        expected_run_id: &str,
+        expected_step_index: u32,
+        expected_raw_command: &str,
+        now_ms: i64,
+        ctx: &AgentNormalizationContext<'_>,
     ) -> Result<(), ApprovalModelError> {
         if self.state == ApprovalState::Consumed {
             return Err(ApprovalModelError::TicketAlreadyConsumed {
@@ -546,14 +656,15 @@ impl ApprovalRequest {
             });
         }
 
-        let live_eval =
-            CommandPolicy::evaluate_for_agent(expected_raw_command, Some(Path::new(&self.cwd)));
-        if live_eval.action == AgentPolicyAction::AgentBlock {
-            return Err(ApprovalModelError::BlockedPolicyCannotBeApproved {
-                command_masked: mask_all(expected_raw_command).masked_text,
-                reason: live_eval.reason,
-            });
-        }
+        let masked = mask_all(expected_raw_command).masked_text;
+        verify_live_policy_and_toctou_anchors(
+            &self.approval_id,
+            expected_raw_command,
+            &masked,
+            self.pinned_workspace_anchor.as_ref(),
+            self.pinned_executable_integrity.as_ref(),
+            ctx,
+        )?;
 
         self.state = ApprovalState::Consumed;
         self.consumed_at_ms = Some(now_ms);
@@ -599,6 +710,67 @@ impl ApprovalRequest {
             was_executed: self.executed,
         }
     }
+}
+
+fn map_anchor_error(
+    approval_id: &str,
+    command_masked: &str,
+    err: PathNormalizationError,
+) -> ApprovalModelError {
+    if err.is_block() {
+        let (_, reason, _) = err.into_action_reason_pattern();
+        ApprovalModelError::BlockedPolicyCannotBeApproved {
+            command_masked: command_masked.to_string(),
+            reason,
+        }
+    } else {
+        let (_, reason, _) = err.into_action_reason_pattern();
+        ApprovalModelError::NormalizationIntegrityViolation {
+            approval_id: approval_id.to_string(),
+            reason,
+        }
+    }
+}
+
+fn verify_live_policy_and_toctou_anchors(
+    approval_id: &str,
+    raw_command: &str,
+    command_masked: &str,
+    pinned_workspace_anchor: Option<&WorkspaceAnchor>,
+    pinned_executable_integrity: Option<&ExecutableIntegrityPin>,
+    ctx: &AgentNormalizationContext<'_>,
+) -> Result<(), ApprovalModelError> {
+    if let Some(anchor) = pinned_workspace_anchor {
+        if let Err(err) = anchor.verify_unchanged() {
+            return Err(map_anchor_error(approval_id, command_masked, err));
+        }
+    }
+    if let Some(pin) = pinned_executable_integrity {
+        if let Err(reason) = verify_any_executable_unchanged(pin, &ctx.exec_config) {
+            return Err(ApprovalModelError::NormalizationIntegrityViolation {
+                approval_id: approval_id.to_string(),
+                reason,
+            });
+        }
+    }
+
+    let eval_ctx = AgentNormalizationContext {
+        workspace_anchor: ctx.workspace_anchor.or(pinned_workspace_anchor),
+        workspace_root: ctx
+            .workspace_anchor
+            .or(pinned_workspace_anchor)
+            .map(|a| a.canonical_path.as_path())
+            .or(ctx.workspace_root),
+        exec_config: ctx.exec_config.clone(),
+    };
+    let live_eval = CommandPolicy::evaluate_for_agent_with_context(raw_command, &eval_ctx);
+    if live_eval.action == AgentPolicyAction::AgentBlock {
+        return Err(ApprovalModelError::BlockedPolicyCannotBeApproved {
+            command_masked: command_masked.to_string(),
+            reason: live_eval.reason,
+        });
+    }
+    Ok(())
 }
 
 /// Registry enforcing strict per-step `D-A3` invariants across multiple requests/runs.

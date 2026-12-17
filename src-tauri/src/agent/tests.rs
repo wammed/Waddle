@@ -1062,6 +1062,11 @@ impl AgentSafeCommandExecutor for PanicSafeExecutor {
 async fn test_investigation_subagent_reads_safe_files_masks_secrets_and_isolates_untrusted_data() {
     let ws = std::env::temp_dir().join(format!("waddle_inv_ws_{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&ws).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&ws, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
 
     let synthetic_secret = format!("ghp_{}", "XyZ012345678".repeat(3));
     let safe_file = ws.join("Cargo.toml");

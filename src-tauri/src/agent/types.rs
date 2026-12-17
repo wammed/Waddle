@@ -1,4 +1,7 @@
 use crate::ai_backend::BackendKind;
+use crate::agent_review::normalization::{
+    NormalizedExecutable, VerifiedPathRecord, WorkspaceAnchor,
+};
 use crate::command_policy::{AgentPolicyAction, AgentPolicyEvaluation, CommandPolicy};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -167,6 +170,10 @@ pub enum Phase4ExecutionGate {
 pub struct AgentSafeCommand {
     raw_command: String,
     parsed_argv: Vec<String>,
+    normalized_command: String,
+    normalized_executable: Option<NormalizedExecutable>,
+    workspace_anchor: Option<WorkspaceAnchor>,
+    verified_paths: Vec<VerifiedPathRecord>,
 }
 
 impl AgentSafeCommand {
@@ -187,8 +194,24 @@ impl AgentSafeCommand {
         &self.raw_command
     }
 
+    pub fn normalized_as_str(&self) -> &str {
+        &self.normalized_command
+    }
+
     pub fn parsed_argv(&self) -> &[String] {
         &self.parsed_argv
+    }
+
+    pub fn normalized_executable(&self) -> Option<&NormalizedExecutable> {
+        self.normalized_executable.as_ref()
+    }
+
+    pub fn workspace_anchor(&self) -> Option<&WorkspaceAnchor> {
+        self.workspace_anchor.as_ref()
+    }
+
+    pub fn verified_paths(&self) -> &[VerifiedPathRecord] {
+        &self.verified_paths
     }
 }
 
@@ -220,9 +243,16 @@ impl EvaluatedAgentCommand {
         if parsed_argv.is_empty() {
             return None;
         }
+        let normalized_command = re_evaluated
+            .normalized_command
+            .unwrap_or_else(|| self.raw_command.clone());
         Some(AgentSafeCommand {
             raw_command: self.raw_command,
             parsed_argv,
+            normalized_command,
+            normalized_executable: re_evaluated.normalized_executable,
+            workspace_anchor: re_evaluated.workspace_anchor,
+            verified_paths: re_evaluated.verified_paths,
         })
     }
 

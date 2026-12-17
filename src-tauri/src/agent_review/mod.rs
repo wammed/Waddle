@@ -9,6 +9,7 @@
 //! No real command execution or approval UI is implemented in Step 6.1.
 
 pub mod approval;
+pub mod normalization;
 
 pub use approval::{
     assess_command_side_effects, extract_approval_requests_from_aggregated_run,
@@ -17,4 +18,14 @@ pub use approval::{
     AuditApprovalVocabulary, Phase4ApprovalExtraction, Phase4BlockedCommandNotice,
     SideEffectCategory, SideEffectRiskLevel, SideEffectSummary, DEFAULT_APPROVAL_TIMEOUT_MS,
     MAX_APPROVAL_TIMEOUT_MS,
+};
+pub use normalization::{
+    args_contain_path_candidates, build_normalized_command_string,
+    check_lexical_d_p0_08_block_targets, check_workspace_paths_d_p0_08,
+    is_virtual_fs_path, matches_sensitive_credential_path, normalize_allowlisted_executable,
+    pin_any_executable, verify_any_executable_unchanged, verify_executable_unchanged,
+    verify_path_records_unchanged, AgentNormalizationContext, EntityIdentity,
+    ExecutableIntegrityPin, ExecutableNormalizationError, ExecutableResolutionConfig,
+    NormalizedExecutable, PathNormalizationError, VerifiedPathRecord, WorkspaceAnchor,
+    SHELL_BUILTINS_EXCLUDED, TRUSTED_SYSTEM_BIN_DIRS,
 };

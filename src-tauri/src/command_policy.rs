@@ -1,5 +1,15 @@
+use crate::agent_review::normalization::{
+    build_normalized_command_string, check_lexical_d_p0_08_block_targets,
+    check_workspace_paths_d_p0_08, normalize_allowlisted_executable, verify_executable_unchanged,
+    verify_path_records_unchanged, AgentNormalizationContext, NormalizedExecutable,
+    PathNormalizationError, VerifiedPathRecord, WorkspaceAnchor,
+};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+
+pub const AGENT_SAFE_INITIAL_ALLOWLIST: &[&str] = &[
+    "ls", "pwd", "cat", "head", "tail", "wc", "file", "stat", "which", "rg", "grep", "find", "git",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PolicyAction {
@@ -29,6 +39,14 @@ pub struct AgentPolicyEvaluation {
     pub matched_pattern: Option<String>,
     pub parsed_argv: Option<Vec<String>>,
     pub decompose_hint: Option<String>,
+    #[serde(default)]
+    pub normalized_command: Option<String>,
+    #[serde(default)]
+    pub normalized_executable: Option<NormalizedExecutable>,
+    #[serde(default)]
+    pub workspace_anchor: Option<WorkspaceAnchor>,
+    #[serde(default)]
+    pub verified_paths: Vec<VerifiedPathRecord>,
 }
 
 pub struct CommandPolicy;
@@ -568,6 +586,18 @@ impl CommandPolicy {
         workspace_root: Option<&Path>,
         require_abs_exec_path: bool,
     ) -> AgentPolicyEvaluation {
+        let ctx =
+            AgentNormalizationContext::from_workspace_path_opt(workspace_root, require_abs_exec_path);
+        Self::evaluate_for_agent_with_context(cmd, &ctx)
+    }
+
+    /// Evaluates a command using an explicit Step 6.2 `AgentNormalizationContext` (anchored
+    /// workspace `(st_dev, st_ino)`, injectable `PATH` / trusted dirs, and `openat` + `O_NOFOLLOW`
+    /// path normalization).
+    pub fn evaluate_for_agent_with_context(
+        cmd: &str,
+        ctx: &AgentNormalizationContext<'_>,
+    ) -> AgentPolicyEvaluation {
         const AGENT_CMD_MAX_LEN: usize = 4096;
 
         if cmd.bytes().any(|b| b < 0x20 || b == 0x7f) {
@@ -594,13 +624,17 @@ impl CommandPolicy {
                 matched_pattern: base_eval.matched_pattern,
                 parsed_argv: None,
                 decompose_hint: None,
+                normalized_command: None,
+                normalized_executable: None,
+                workspace_anchor: None,
+                verified_paths: Vec::new(),
             };
         }
 
         // 2. Scan syntax for command/process substitution, redirections, and metacharacters
         let scan = match scan_agent_syntax(trimmed) {
             Ok(s) => s,
-            Err(block_eval) => return block_eval,
+            Err(block_eval) => return *block_eval,
         };
 
         // 3. Split unquoted segments to catch piped remote execution & blocked operations in chains
@@ -614,6 +648,13 @@ impl CommandPolicy {
         for seg in &segments {
             if let Some(block_eval) = check_segment_agent_block(seg) {
                 return block_eval;
+            }
+            let loose_tokens = extract_loose_tokens(seg);
+            if let Some(path_block) =
+                check_lexical_d_p0_08_block_targets(loose_tokens.iter().map(String::as_str))
+            {
+                let (_, reason, pattern) = path_block.into_action_reason_pattern();
+                return agent_block(&reason, pattern);
             }
         }
 
@@ -630,12 +671,19 @@ impl CommandPolicy {
 
         // 5. Existing CommandPolicy::Review acts as a strict lower bound
         if base_eval.action == PolicyAction::Review {
+            if let Some(block_eval) = check_d_p0_08_block_on_loose_args(trimmed, ctx) {
+                return block_eval;
+            }
             return AgentPolicyEvaluation {
                 action: AgentPolicyAction::AgentReview,
                 reason: base_eval.reason,
                 matched_pattern: base_eval.matched_pattern,
                 parsed_argv: None,
                 decompose_hint: None,
+                normalized_command: None,
+                normalized_executable: None,
+                workspace_anchor: None,
+                verified_paths: Vec::new(),
             };
         }
 
@@ -643,37 +691,207 @@ impl CommandPolicy {
         let argv = match parse_strict_agent_argv(trimmed) {
             Ok(tokens) if !tokens.is_empty() => tokens,
             Ok(_) => return agent_review("Empty command", None, None),
-            Err(reason) => return agent_review(&reason, Some("strict_grammar"), None),
+            Err(reason) => {
+                if let Some(block_eval) = check_d_p0_08_block_on_loose_args(trimmed, ctx) {
+                    return block_eval;
+                }
+                return agent_review(&reason, Some("strict_grammar"), None);
+            }
         };
+        let raw_first_token = trimmed.split(' ').next().unwrap_or("");
+        if raw_first_token != argv[0] {
+            if let Some(block_eval) = check_d_p0_08_block_on_args(&argv[1..], ctx) {
+                return block_eval;
+            }
+            return agent_review(
+                "Quoted executable token is excluded from AgentSafe (D-P0-06)",
+                Some("quoted_exec"),
+                None,
+            );
+        }
 
-        // 7. Executable resolution & initial read-only allowlist check
-        let exec_name = match resolve_allowlisted_executable(&argv[0], require_abs_exec_path) {
-            Ok(name) => name,
-            Err((reason, pat)) => {
+        // 7. Executable normalization & PATH hijacking check (D-P0-06)
+        let norm_exec = match normalize_allowlisted_executable(
+            &argv[0],
+            AGENT_SAFE_INITIAL_ALLOWLIST,
+            &ctx.exec_config,
+        ) {
+            Ok(exec) => exec,
+            Err(err) => {
+                if let Some(block_eval) = check_d_p0_08_block_on_args(&argv[1..], ctx) {
+                    return block_eval;
+                }
+                let (reason, pat) = err.into_reason_and_pattern();
                 return agent_review(&reason, Some(pat), None);
             }
         };
 
         // 8. Command-specific argument / subcommand safety checks
-        if let Err((reason, pat)) = validate_allowlisted_command_args(exec_name, &argv[1..]) {
+        if let Err((reason, pat)) =
+            validate_allowlisted_command_args(&norm_exec.command_name, &argv[1..])
+        {
+            if let Some(block_eval) = check_d_p0_08_block_on_args(&argv[1..], ctx) {
+                return block_eval;
+            }
             return agent_review(&reason, Some(pat), None);
         }
 
-        // 9. Workspace boundary check
-        if let Err((reason, pat)) = check_workspace_paths(&argv[1..], workspace_root) {
-            return agent_review(&reason, Some(pat), None);
-        }
+        // 9. Workspace anchor & component-wise openat + O_NOFOLLOW path normalization (D-P0-08)
+        let owned_anchor: Option<WorkspaceAnchor>;
+        let active_anchor: Option<&WorkspaceAnchor> = if let Some(anchor) = ctx.workspace_anchor {
+            if let Err(err) = anchor.verify_unchanged() {
+                return path_error_to_agent_eval(err);
+            }
+            Some(anchor)
+        } else if let Some(root) = ctx.workspace_root {
+            match WorkspaceAnchor::pin(root) {
+                Ok(anchor) => {
+                    owned_anchor = Some(anchor);
+                    owned_anchor.as_ref()
+                }
+                Err(PathNormalizationError::WorkspaceNotFound { .. }) => None,
+                Err(err) => return path_error_to_agent_eval(err),
+            }
+        } else {
+            None
+        };
+
+        let verified_paths = match check_workspace_paths_d_p0_08(&argv[1..], active_anchor) {
+            Ok(records) => records,
+            Err(err) => return path_error_to_agent_eval(err),
+        };
+
+        let normalized_command =
+            build_normalized_command_string(trimmed, &norm_exec.resolved_path);
+        let mut normalized_argv = argv;
+        normalized_argv[0] = norm_exec.resolved_path.to_string_lossy().to_string();
 
         AgentPolicyEvaluation {
             action: AgentPolicyAction::AgentSafe,
             reason: format!(
-                "Verified read-only simple command '{}' within AgentSafe grammar",
-                exec_name
+                "Verified read-only simple command '{}' -> '{}' within AgentSafe grammar",
+                norm_exec.command_name,
+                norm_exec.resolved_path.display()
             ),
             matched_pattern: None,
-            parsed_argv: Some(argv),
+            parsed_argv: Some(normalized_argv),
             decompose_hint: None,
+            normalized_command: Some(normalized_command),
+            normalized_executable: Some(norm_exec),
+            workspace_anchor: active_anchor.cloned(),
+            verified_paths,
         }
+    }
+
+    /// Re-evaluates a previously checked command against pinned executable, PATH, workspace anchor,
+    /// and path `(st_dev, st_ino)` records to detect TOCTOU tampering before execution/handoff.
+    pub fn revalidate_agent_evaluation_with_context(
+        cmd: &str,
+        prior_eval: &AgentPolicyEvaluation,
+        ctx: &AgentNormalizationContext<'_>,
+    ) -> AgentPolicyEvaluation {
+        let fresh = Self::evaluate_for_agent_with_context(cmd, ctx);
+        if fresh.action != AgentPolicyAction::AgentSafe {
+            return fresh;
+        }
+
+        if let Some(prior_anchor) = prior_eval.workspace_anchor.as_ref() {
+            if let Err(err) = prior_anchor.verify_unchanged() {
+                return path_error_to_agent_eval(err);
+            }
+            match fresh.workspace_anchor.as_ref() {
+                Some(fresh_anchor)
+                    if fresh_anchor.canonical_path == prior_anchor.canonical_path
+                        && fresh_anchor.dev == prior_anchor.dev
+                        && fresh_anchor.ino == prior_anchor.ino => {}
+                _ => {
+                    return agent_review(
+                        "Workspace anchor changed between evaluation and re-verification (TOCTOU)",
+                        Some("workspace_toctou_mismatch"),
+                        None,
+                    );
+                }
+            }
+        }
+
+        if let Some(prior_exec) = prior_eval.normalized_executable.as_ref() {
+            if let Err(err) = verify_executable_unchanged(
+                prior_exec,
+                AGENT_SAFE_INITIAL_ALLOWLIST,
+                &ctx.exec_config,
+            ) {
+                let (reason, pat) = err.into_reason_and_pattern();
+                return agent_review(&reason, Some(pat), None);
+            }
+        }
+
+        if !prior_eval.verified_paths.is_empty() {
+            let Some(active_anchor) = fresh
+                .workspace_anchor
+                .as_ref()
+                .or(prior_eval.workspace_anchor.as_ref())
+            else {
+                return agent_review(
+                    "Verified path records cannot be re-verified without an anchored workspace",
+                    Some("workspace_toctou_mismatch"),
+                    None,
+                );
+            };
+            if let Err(err) = verify_path_records_unchanged(active_anchor, &prior_eval.verified_paths)
+            {
+                return path_error_to_agent_eval(err);
+            }
+        }
+
+        fresh
+    }
+}
+
+fn check_d_p0_08_block_on_loose_args(
+    trimmed: &str,
+    ctx: &AgentNormalizationContext<'_>,
+) -> Option<AgentPolicyEvaluation> {
+    let tokens = extract_loose_tokens(trimmed);
+    if tokens.len() <= 1 {
+        return None;
+    }
+    check_d_p0_08_block_on_args(&tokens[1..], ctx)
+}
+
+fn check_d_p0_08_block_on_args(
+    args: &[String],
+    ctx: &AgentNormalizationContext<'_>,
+) -> Option<AgentPolicyEvaluation> {
+    let owned_anchor: Option<WorkspaceAnchor>;
+    let active_anchor: Option<&WorkspaceAnchor> = if let Some(anchor) = ctx.workspace_anchor {
+        Some(anchor)
+    } else if let Some(root) = ctx.workspace_root {
+        match WorkspaceAnchor::pin(root) {
+            Ok(anchor) => {
+                owned_anchor = Some(anchor);
+                owned_anchor.as_ref()
+            }
+            Err(err) if err.is_block() => return Some(path_error_to_agent_eval(err)),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+
+    if let Err(err) = check_workspace_paths_d_p0_08(args, active_anchor) {
+        if err.is_block() {
+            return Some(path_error_to_agent_eval(err));
+        }
+    }
+    None
+}
+
+fn path_error_to_agent_eval(err: PathNormalizationError) -> AgentPolicyEvaluation {
+    let (is_block, reason, pat) = err.into_action_reason_pattern();
+    if is_block {
+        agent_block(&reason, pat)
+    } else {
+        agent_review(&reason, Some(pat), None)
     }
 }
 
@@ -684,6 +902,10 @@ fn agent_block(reason: &str, pattern: &str) -> AgentPolicyEvaluation {
         matched_pattern: Some(pattern.to_string()),
         parsed_argv: None,
         decompose_hint: None,
+        normalized_command: None,
+        normalized_executable: None,
+        workspace_anchor: None,
+        verified_paths: Vec::new(),
     }
 }
 
@@ -698,6 +920,10 @@ fn agent_review(
         matched_pattern: pattern.map(str::to_string),
         parsed_argv: None,
         decompose_hint: decompose_hint.map(str::to_string),
+        normalized_command: None,
+        normalized_executable: None,
+        workspace_anchor: None,
+        verified_paths: Vec::new(),
     }
 }
 
@@ -705,7 +931,7 @@ struct AgentSyntaxScan {
     has_metachar: bool,
 }
 
-fn scan_agent_syntax(cmd: &str) -> Result<AgentSyntaxScan, AgentPolicyEvaluation> {
+fn scan_agent_syntax(cmd: &str) -> Result<AgentSyntaxScan, Box<AgentPolicyEvaluation>> {
     let mut in_single = false;
     let mut in_double = false;
     let mut has_metachar = false;
@@ -726,16 +952,16 @@ fn scan_agent_syntax(cmd: &str) -> Result<AgentSyntaxScan, AgentPolicyEvaluation
 
         // Plain or double-quoted context: forbid command substitutions immediately
         if c == '$' && chars.peek() == Some(&'(') {
-            return Err(agent_block(
+            return Err(Box::new(agent_block(
                 "Command substitution '$(' is forbidden in Agent commands",
                 "command_substitution",
-            ));
+            )));
         }
         if c == '`' {
-            return Err(agent_block(
+            return Err(Box::new(agent_block(
                 "Backtick command substitution is forbidden in Agent commands",
                 "backtick_substitution",
-            ));
+            )));
         }
 
         if in_double {
@@ -752,34 +978,34 @@ fn scan_agent_syntax(cmd: &str) -> Result<AgentSyntaxScan, AgentPolicyEvaluation
         // Plain (unquoted) context
         match c {
             '<' if chars.peek() == Some(&'(') => {
-                return Err(agent_block(
+                return Err(Box::new(agent_block(
                     "Process substitution '<(' is forbidden in Agent commands",
                     "process_substitution",
-                ));
+                )));
             }
             '>' if chars.peek() == Some(&'(') => {
-                return Err(agent_block(
+                return Err(Box::new(agent_block(
                     "Process substitution '>(' is forbidden in Agent commands",
                     "process_substitution",
-                ));
+                )));
             }
             '(' | ')' => {
-                return Err(agent_block(
+                return Err(Box::new(agent_block(
                     "Subshell or Fish command substitution '(...)' is forbidden in Agent commands",
                     "subshell_or_fish_cmdsub",
-                ));
+                )));
             }
             '<' if chars.peek() == Some(&'<') => {
-                return Err(agent_block(
+                return Err(Box::new(agent_block(
                     "Here-document redirection '<<' is forbidden in Agent commands",
                     "heredoc",
-                ));
+                )));
             }
             '>' => {
-                return Err(agent_block(
+                return Err(Box::new(agent_block(
                     "Output redirection '>' is forbidden under AgentBlock (D-B4)",
                     "file_redirection",
-                ));
+                )));
             }
             '|' => {
                 has_metachar = true;
@@ -789,10 +1015,10 @@ fn scan_agent_syntax(cmd: &str) -> Result<AgentSyntaxScan, AgentPolicyEvaluation
             }
             '&' => {
                 if chars.peek() == Some(&'>') {
-                    return Err(agent_block(
+                    return Err(Box::new(agent_block(
                         "Output redirection '&>' is forbidden under AgentBlock (D-B4)",
                         "file_redirection",
-                    ));
+                    )));
                 }
                 has_metachar = true;
                 if chars.peek() == Some(&'&') {
@@ -1235,63 +1461,8 @@ fn parse_strict_agent_argv(cmd: &str) -> Result<Vec<String>, String> {
     Ok(argv)
 }
 
-fn resolve_allowlisted_executable(
-    exec_token: &str,
-    require_abs_exec_path: bool,
-) -> Result<&'static str, (String, &'static str)> {
-    const INITIAL_ALLOWLIST: &[&str] = &[
-        "ls", "pwd", "cat", "head", "tail", "wc", "file", "stat", "which", "rg", "grep", "find",
-        "git",
-    ];
-
-    let exec_name = if exec_token.contains('/') {
-        let name = if let Some(rest) = exec_token.strip_prefix("/usr/bin/") {
-            rest
-        } else if let Some(rest) = exec_token.strip_prefix("/bin/") {
-            rest
-        } else {
-            return Err((
-                format!(
-                    "Executable path '{}' is outside trusted system directories",
-                    exec_token
-                ),
-                "untrusted_exec_path",
-            ));
-        };
-        if name.is_empty() || name.contains('/') || name == "." || name == ".." {
-            return Err((
-                format!("Invalid executable path '{}'", exec_token),
-                "untrusted_exec_path",
-            ));
-        }
-        name
-    } else {
-        if require_abs_exec_path {
-            return Err((
-                format!(
-                    "Executable '{}' must be pre-resolved to a trusted system absolute path",
-                    exec_token
-                ),
-                "abs_exec_path_required",
-            ));
-        }
-        exec_token
-    };
-
-    INITIAL_ALLOWLIST
-        .iter()
-        .copied()
-        .find(|&allowed| allowed == exec_name)
-        .ok_or_else(|| {
-            (
-                format!(
-                    "Command '{}' is outside the AgentSafe read-only allowlist (D-A2)",
-                    exec_name
-                ),
-                "non_allowlisted_command",
-            )
-        })
-}
+// Executable resolution and workspace path normalization are handled by
+// `crate::agent_review::normalization` (Step 6.2).
 
 fn validate_allowlisted_command_args(
     exec_name: &str,
@@ -1450,109 +1621,8 @@ fn validate_allowlisted_command_args(
     Ok(())
 }
 
-fn has_symlink_component_under(root: &Path, rel: &Path) -> bool {
-    let mut cur = root.to_path_buf();
-    for comp in rel.components() {
-        if let std::path::Component::Normal(seg) = comp {
-            cur.push(seg);
-            if let Ok(meta) = std::fs::symlink_metadata(&cur) {
-                if meta.file_type().is_symlink() {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-fn is_canonical_inside_workspace(root: &Path, target: &Path) -> bool {
-    match (std::fs::canonicalize(root), std::fs::canonicalize(target)) {
-        (Ok(canon_root), Ok(canon_arg)) => {
-            let restricted_virtual = canon_arg.starts_with("/proc")
-                || canon_arg.starts_with("/sys")
-                || canon_arg.starts_with("/dev");
-            !restricted_virtual && canon_arg.starts_with(&canon_root)
-        }
-        _ => false,
-    }
-}
-
-fn check_workspace_paths(
-    args: &[String],
-    workspace_root: Option<&Path>,
-) -> Result<(), (String, &'static str)> {
-    for arg in args {
-        if arg.split('/').any(|seg| seg == "..") {
-            return Err((
-                format!(
-                    "Parent directory traversal '..' in '{}' requires approval",
-                    arg
-                ),
-                "parent_traversal",
-            ));
-        }
-        if arg.starts_with('/') {
-            let Some(root) = workspace_root else {
-                return Err((
-                    format!(
-                        "Absolute path '{}' without bound workspace requires approval",
-                        arg
-                    ),
-                    "abs_path_outside_workspace",
-                ));
-            };
-            let arg_path = Path::new(arg);
-            if !arg_path.starts_with(root) {
-                return Err((
-                    format!("Path '{}' is outside workspace root", arg),
-                    "abs_path_outside_workspace",
-                ));
-            }
-            if let Ok(rel) = arg_path.strip_prefix(root) {
-                if has_symlink_component_under(root, rel) {
-                    return Err((
-                        format!(
-                            "Symlink component in path '{}' requires approval (D-P0-08)",
-                            arg
-                        ),
-                        "symlink_in_path",
-                    ));
-                }
-            }
-            if (arg_path.exists() || std::fs::symlink_metadata(arg_path).is_ok())
-                && !is_canonical_inside_workspace(root, arg_path)
-            {
-                return Err((
-                    format!("Path '{}' resolves outside workspace root", arg),
-                    "abs_path_outside_workspace",
-                ));
-            }
-        } else if !arg.starts_with('-') && !arg.is_empty() {
-            if let Some(root) = workspace_root {
-                let rel_path = Path::new(arg);
-                if has_symlink_component_under(root, rel_path) {
-                    return Err((
-                        format!(
-                            "Symlink component in path '{}' requires approval (D-P0-08)",
-                            arg
-                        ),
-                        "symlink_in_path",
-                    ));
-                }
-                let candidate = root.join(rel_path);
-                if (candidate.exists() || std::fs::symlink_metadata(&candidate).is_ok())
-                    && !is_canonical_inside_workspace(root, &candidate)
-                {
-                    return Err((
-                        format!("Path '{}' resolves outside workspace root", arg),
-                        "abs_path_outside_workspace",
-                    ));
-                }
-            }
-        }
-    }
-    Ok(())
-}
+// Workspace path traversal and boundary verification are handled by
+// `crate::agent_review::normalization::check_workspace_paths_d_p0_08` (Step 6.2).
 
 /// Splits command line by unquoted statement delimiters (\n, ;, &&, ||).
 fn split_statements(cmd: &str) -> Vec<String> {
@@ -2118,6 +2188,12 @@ mod tests {
         ));
         let sub = ws.join("sub");
         std::fs::create_dir_all(&sub).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&ws, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
 
         // require_abs_exec_path enforcement
         let bare_eval = CommandPolicy::evaluate_for_agent_with_options("ls -la", Some(&ws), true);
@@ -2299,6 +2375,14 @@ mod tests {
         let outside = base.join("outside");
         std::fs::create_dir_all(&sub).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(&ws, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         std::fs::write(sub.join("ok.txt"), "ok").unwrap();
         std::fs::write(outside.join("secret.txt"), "secret").unwrap();
         std::os::unix::fs::symlink(&outside, ws.join("escape")).unwrap();
