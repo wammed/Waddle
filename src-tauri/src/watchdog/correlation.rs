@@ -27,7 +27,7 @@ pub const DEFAULT_DEDUP_WINDOW_MS: i64 = 10 * 60 * 1000;
 pub const DEFAULT_CORRELATION_WINDOW_MS: i64 = 10 * 60 * 1000;
 
 const MAX_CLUSTER_OUTPUT_SNIPPETS: usize = 5;
-const MAX_OUTPUT_SNIPPET_CHARS: usize = 1024;
+const MAX_OUTPUT_SNIPPET_CHARS: usize = 16_384;
 
 /// Type-level mode for Watchdog deduplication/correlation windows.
 ///
