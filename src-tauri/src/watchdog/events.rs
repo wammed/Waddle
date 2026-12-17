@@ -212,11 +212,7 @@ impl WatchdogCommandEvent {
             command_origin: None,
             command_masked: None,
             cwd: event.cwd.clone(),
-            termination: WatchdogTerminationKind::from_observation(
-                status,
-                event.exit_code,
-                false,
-            ),
+            termination: WatchdogTerminationKind::from_observation(status, event.exit_code, false),
             exit_code: event.exit_code,
             trust: event.trust,
             provenance,
@@ -470,12 +466,22 @@ mod tests {
         });
 
         let event = WatchdogCommandEvent::from_execution_record(&record, 1250);
-        assert_eq!(event.source_kind, WatchdogEventSourceKind::PtyCommandLifecycle);
-        assert_eq!(event.termination, WatchdogTerminationKind::NonZeroExit { code: 1 });
+        assert_eq!(
+            event.source_kind,
+            WatchdogEventSourceKind::PtyCommandLifecycle
+        );
+        assert_eq!(
+            event.termination,
+            WatchdogTerminationKind::NonZeroExit { code: 1 }
+        );
         assert_eq!(event.exit_code, Some(1));
         assert_eq!(event.duration_ms, Some(250));
         assert_eq!(event.provenance, Some(MeasurementProvenance::Osc));
-        assert!(!event.command_masked.as_deref().unwrap().contains(&fake_bearer));
+        assert!(!event
+            .command_masked
+            .as_deref()
+            .unwrap()
+            .contains(&fake_bearer));
 
         // Inconsistent record drops exit_code and becomes Unknown
         record.finalize(crate::execution_types::FinalizeExecution {
@@ -489,7 +495,10 @@ mod tests {
         });
         let inconsistent_ev = WatchdogCommandEvent::from_execution_record(&record, 1300);
         assert_eq!(inconsistent_ev.exit_code, None);
-        assert_eq!(inconsistent_ev.termination, WatchdogTerminationKind::Unknown);
+        assert_eq!(
+            inconsistent_ev.termination,
+            WatchdogTerminationKind::Unknown
+        );
         assert_eq!(inconsistent_ev.trust, TrustLevel::Unknown);
         assert!(inconsistent_ev.inconsistent);
     }
@@ -525,8 +534,14 @@ mod tests {
             detail: Some("completed".to_string()),
         };
         let mapped_end = WatchdogCommandEvent::from_terminal_event(&cmd_end).unwrap();
-        assert_eq!(mapped_end.source_kind, WatchdogEventSourceKind::PtyCommandLifecycle);
-        assert_eq!(mapped_end.termination, WatchdogTerminationKind::CompletedZero);
+        assert_eq!(
+            mapped_end.source_kind,
+            WatchdogEventSourceKind::PtyCommandLifecycle
+        );
+        assert_eq!(
+            mapped_end.termination,
+            WatchdogTerminationKind::CompletedZero
+        );
 
         let proc_exit = TerminalEvent {
             id: "ev-exit".to_string(),
@@ -542,8 +557,14 @@ mod tests {
             detail: Some("pty_process_exit".to_string()),
         };
         let mapped_exit = WatchdogCommandEvent::from_terminal_event(&proc_exit).unwrap();
-        assert_eq!(mapped_exit.source_kind, WatchdogEventSourceKind::PtyProcessExit);
-        assert_eq!(mapped_exit.termination, WatchdogTerminationKind::ProcessAborted);
+        assert_eq!(
+            mapped_exit.source_kind,
+            WatchdogEventSourceKind::PtyProcessExit
+        );
+        assert_eq!(
+            mapped_exit.termination,
+            WatchdogTerminationKind::ProcessAborted
+        );
     }
 
     #[test]
@@ -583,7 +604,11 @@ mod tests {
                 raw_exit_code: Some(139)
             }
         );
-        assert!(!event.command_masked.as_deref().unwrap().contains(&fake_api_key));
+        assert!(!event
+            .command_masked
+            .as_deref()
+            .unwrap()
+            .contains(&fake_api_key));
 
         let disabled_sink = RecordingBoundarySink::new(false);
         assert_eq!(
