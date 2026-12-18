@@ -2,6 +2,7 @@ pub mod analysis;
 pub mod approval_gate;
 pub mod context;
 pub mod delegation;
+pub mod execution_context;
 pub mod investigation;
 pub mod plan_manager;
 pub mod process_supervisor;
@@ -36,6 +37,11 @@ pub use delegation::{
     DelegationConfig, DelegationDriver, DelegationInput, DelegationResult, DelegationRunContext,
     DEFAULT_MAX_REPLANS_PER_RUN, MAX_CONFIGURABLE_REPLANS_PER_RUN,
     MAX_CONFIGURABLE_STEP_TIMEOUT_SECS,
+};
+pub use execution_context::{
+    apply_result_with_shell_exit, is_unexpected_shell_exit, wait_for_shell_exit,
+    AgentExecutionContext, BoundAgentSafeExecutor, ExecutionContextError, ExecutionContextRegistry,
+    ExecutionContextState,
 };
 pub use investigation::{
     investigation_json_schema, run_investigation, validate_investigation_output,

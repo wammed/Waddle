@@ -25,7 +25,7 @@
 
 use crate::agent::approval_gate::ApprovalGate;
 use crate::agent::investigation::AgentSafeCommandExecutor;
-use crate::agent::run_state::{AgentRun, AgentRunState, RunStateError};
+use crate::agent::run_state::{AgentRun, AgentRunState, RunStateError, RunTransitionReason};
 use crate::agent::types::{AgentSafeCommand, DEFAULT_STEP_TIMEOUT_SECS};
 use crate::agent_review::approval::{
     ApprovalModelError, ApprovalRegistry, Phase7ApprovedExecutionPermit,
@@ -675,6 +675,22 @@ impl ProcessSupervisor {
             .await?;
 
         apply_command_result_to_run(run, step_index, &result)?;
+        // §9.3: if the shell process itself exited unexpectedly during step execution,
+        // stop the run as Failed(ShellExitedUnexpectedly) with the step recorded Interrupted.
+        if result.status == CommandState::Interrupted
+            && result.provenance == MeasurementProvenance::OsExit
+            && !run.state().is_terminal()
+        {
+            run.transition(
+                AgentRunState::Failed,
+                RunTransitionReason::ShellExitedUnexpectedly {
+                    active_step_index: Some(step_index),
+                    step_state: Some(CommandState::Interrupted),
+                    exit_status: result.exit_code,
+                },
+                now_ms,
+            )?;
+        }
         Ok(result)
     }
 }
