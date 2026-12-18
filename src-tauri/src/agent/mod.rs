@@ -5,6 +5,7 @@ pub mod investigation;
 pub mod request_analysis;
 pub mod result_aggregation;
 pub mod review;
+pub mod run_state;
 pub mod task_planner;
 pub mod types;
 
@@ -53,6 +54,11 @@ pub use review::{
     map_verdict_to_loop_decision, review_json_schema, run_review, validate_review_output,
     DiscrepancyCategory, ReviewDiscrepancy, ReviewEvidenceItem, ReviewInput, ReviewModelOutput,
     ReviewResult, ReviewVerdict,
+};
+pub use run_state::{
+    check_approvals_ready, map_aggregated_outcome, map_delegation_result, map_plan_stop_reason,
+    AgentRun, AgentRunState, RunInconsistencyKind, RunLimitKind, RunStateError, RunStopMapping,
+    RunTimeoutKind, RunTransitionReason, RunTransitionRecord,
 };
 pub use task_planner::{
     create_task_plan, task_plan_json_schema, validate_task_plan_model_output, PlanLoopDecision,
