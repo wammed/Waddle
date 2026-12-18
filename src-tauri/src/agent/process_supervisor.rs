@@ -33,7 +33,7 @@ use crate::agent_review::approval::{
 use crate::agent_review::normalization::AgentNormalizationContext;
 use crate::execution_types::{CommandResult, CommandState, MeasurementProvenance, TrustLevel};
 use crate::history_store::HistoryStore;
-use crate::pty::PtyManager;
+use crate::pty::{PtyManager, SessionLockError};
 use crate::secret_masker::{sanitize_output_for_history, HISTORY_OUTPUT_MAX_BYTES};
 use futures_util::future::BoxFuture;
 use parking_lot::Mutex;
@@ -221,6 +221,8 @@ pub enum SupervisorError {
     SessionBusy { session_id: String },
     /// Underlying PTY error (missing session, write error, dead shell).
     Pty(String),
+    /// Session lock rejection on `PtyManager::write_for_agent` (Step 7.6).
+    SessionLock(SessionLockError),
     /// Waiting for shell prompt timed out before command injection.
     PromptTimeout { session_id: String },
     /// Approved command's pinned `cwd` did not match the session's live cwd.
@@ -243,6 +245,12 @@ pub enum SupervisorError {
     RunState(RunStateError),
 }
 
+impl From<SessionLockError> for SupervisorError {
+    fn from(value: SessionLockError) -> Self {
+        Self::SessionLock(value)
+    }
+}
+
 impl From<ApprovalModelError> for SupervisorError {
     fn from(value: ApprovalModelError) -> Self {
         Self::ApprovalConsume(value)
@@ -262,6 +270,7 @@ impl fmt::Display for SupervisorError {
                 write!(f, "session '{}' already has an active command", session_id)
             }
             Self::Pty(err) => write!(f, "PTY error: {}", err),
+            Self::SessionLock(err) => write!(f, "{}", err),
             Self::PromptTimeout { session_id } => {
                 write!(f, "timed out waiting for shell prompt on '{}'", session_id)
             }
@@ -376,13 +385,12 @@ impl ProcessSupervisor {
         &self,
         pty: &PtyManager,
         session_id: &str,
+        run_id: &str,
     ) -> Result<bool, SupervisorError> {
         let maybe_flag = self.active_interrupts.lock().get(session_id).cloned();
         if let Some(flag) = maybe_flag {
             flag.store(true, Ordering::SeqCst);
-            pty.write(session_id, "\x03")
-                .await
-                .map_err(SupervisorError::Pty)?;
+            pty.write_for_agent(session_id, run_id, "\x03").await?;
             Ok(true)
         } else {
             Ok(false)
@@ -441,12 +449,14 @@ impl ProcessSupervisor {
 
     /// Core unified execution path for both AgentSafe and approved commands (`D-P7-02`).
     ///
-    /// Writes `command + "\n"` verbatim to the interactive shell via `PtyManager::write`
-    /// and observes OSC 133 `C`/`D` on the registered non-blocking output channel.
+    /// Writes `command + "\n"` verbatim to the interactive shell via `PtyManager::write_for_agent`
+    /// (requiring `session_id` to be locked by `run_id`, Step 7.6) and observes OSC 133 `C`/`D`.
+    #[allow(clippy::too_many_arguments)]
     pub async fn execute_in_session(
         &self,
         pty: &PtyManager,
         session_id: &str,
+        run_id: &str,
         request_id: &str,
         command: &str,
         expected_cwd: Option<&str>,
@@ -454,6 +464,7 @@ impl ProcessSupervisor {
         self.execute_in_session_with_timeout(
             pty,
             session_id,
+            run_id,
             request_id,
             command,
             expected_cwd,
@@ -462,10 +473,12 @@ impl ProcessSupervisor {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_in_session_with_timeout(
         &self,
         pty: &PtyManager,
         session_id: &str,
+        run_id: &str,
         request_id: &str,
         command: &str,
         expected_cwd: Option<&str>,
@@ -513,9 +526,7 @@ impl ProcessSupervisor {
 
         let started = Instant::now();
         let payload = format!("{command}\n");
-        pty.write(session_id, &payload)
-            .await
-            .map_err(SupervisorError::Pty)?;
+        pty.write_for_agent(session_id, run_id, &payload).await?;
 
         // 4. Observe OSC 133 C -> output -> D (first D after C completes in v1).
         let mut parser = Osc133Parser::new();
@@ -586,8 +597,8 @@ impl ProcessSupervisor {
                     if !timed_out_and_interrupted {
                         timed_out_and_interrupted = true;
                         interrupt_flag.store(true, Ordering::SeqCst);
-                        // Send Ctrl+C (ETX) without killing the shell (D-P7-04).
-                        let _ = pty.write(session_id, "\x03").await;
+                        // Send Ctrl+C (ETX) via write_for_agent without killing the shell (D-P7-04).
+                        let _ = pty.write_for_agent(session_id, run_id, "\x03").await;
                         deadline = tokio::time::Instant::now() + self.interrupt_grace;
                     } else {
                         // D did not arrive within grace window after interrupt -> Unknown, keep shell alive.
@@ -668,6 +679,7 @@ impl ProcessSupervisor {
             .execute_in_session(
                 pty,
                 run.session_id(),
+                run.run_id(),
                 &request_id,
                 permit.raw_command(),
                 Some(permit.cwd()),
@@ -725,6 +737,7 @@ impl AgentSafeCommandExecutor for SupervisorAgentSafeExecutor {
                 .execute_in_session(
                     &self.pty,
                     session_id,
+                    run_id,
                     &request_id,
                     command.normalized_as_str(),
                     cwd,
@@ -1002,6 +1015,10 @@ mod tests {
             2,
         )
         .unwrap();
+        // Step 7.6: Agent writes require the session lock held by the run.
+        pty.lock_session_for_run(&info.id, run.run_id())
+            .await
+            .unwrap();
 
         let res0 = executor
             .execute_agent_safe(&safe_cmd, &info.id, run.run_id(), 1, Some(&ws.path_str()))
@@ -1018,7 +1035,14 @@ mod tests {
 
         // 2. Non-zero exit (exit 1) -> Failed
         let res1 = supervisor
-            .execute_in_session(&pty, &info.id, "req-nonzero", "false", Some(&ws.path_str()))
+            .execute_in_session(
+                &pty,
+                &info.id,
+                run.run_id(),
+                "req-nonzero",
+                "false",
+                Some(&ws.path_str()),
+            )
             .await
             .unwrap();
         assert_eq!(res1.status, CommandState::Failed);
@@ -1031,16 +1055,17 @@ mod tests {
         let sup_bg = Arc::new(sup_timeout);
         let sup_bg_task = Arc::clone(&sup_bg);
         let sid_bg = info.id.clone();
+        let rid_bg = run.run_id().to_string();
         let handle = tokio::spawn(async move {
             sup_bg_task
-                .execute_in_session(&pty_bg, &sid_bg, "req-slow", "sleep 10", None)
+                .execute_in_session(&pty_bg, &sid_bg, &rid_bg, "req-slow", "sleep 10", None)
                 .await
         });
 
         // Give the background task a moment to acquire the session lock.
         tokio::time::sleep(Duration::from_millis(120)).await;
         let busy_err = sup_bg
-            .execute_in_session(&pty, &info.id, "req-concurrent", "pwd", None)
+            .execute_in_session(&pty, &info.id, run.run_id(), "req-concurrent", "pwd", None)
             .await
             .unwrap_err();
         assert!(matches!(busy_err, SupervisorError::SessionBusy { .. }));
@@ -1064,7 +1089,14 @@ mod tests {
                 .await;
         }
         let after = supervisor
-            .execute_in_session(&pty, &info.id, "req-after", "echo ALIVE", None)
+            .execute_in_session(
+                &pty,
+                &info.id,
+                run.run_id(),
+                "req-after",
+                "echo ALIVE",
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(after.status, CommandState::Completed);
@@ -1155,6 +1187,10 @@ mod tests {
         gate.apply_approval_outcome(&mut run, &mgr, &registry, 1_200)
             .unwrap();
         assert_eq!(run.state(), AgentRunState::Running);
+        // Step 7.6: acquire lock before Agent execution.
+        pty.lock_session_for_run(&info.id, run.run_id())
+            .await
+            .unwrap();
 
         // Consume once -> execute -> Consumed state recorded in Phase 6 + Completed in AgentRun
         let res = supervisor

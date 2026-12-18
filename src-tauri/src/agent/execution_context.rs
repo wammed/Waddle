@@ -31,7 +31,7 @@ use crate::agent_review::approval::ApprovalRegistry;
 use crate::agent_review::normalization::AgentNormalizationContext;
 use crate::execution_types::{CommandResult, CommandState, MeasurementProvenance};
 use crate::history_store::HistoryStore;
-use crate::pty::{PtyCreateOptions, PtyManager, PtySessionInfo};
+use crate::pty::{PtyCreateOptions, PtyManager, PtySessionInfo, SessionLockError};
 use crate::shell_integration::{ShellIntegrationManager, ShellIntegrationMode};
 use futures_util::future::BoxFuture;
 use parking_lot::Mutex;
@@ -102,12 +102,25 @@ pub enum ExecutionContextError {
         run_id: String,
         current: AgentRunState,
     },
+    /// Lock acquisition requires the run to be in `Running` or `AwaitingApproval` (Step 7.6).
+    RunNotLockable {
+        run_id: String,
+        current: AgentRunState,
+    },
+    /// Session lock failure (double-lock, holder mismatch, unlocked).
+    SessionLock(SessionLockError),
     /// Underlying PTY creation or inspection failed.
     Pty(String),
     /// Supervisor execution failed.
     Supervisor(SupervisorError),
     /// `AgentRun` state update/transition failed.
     RunState(RunStateError),
+}
+
+impl From<SessionLockError> for ExecutionContextError {
+    fn from(value: SessionLockError) -> Self {
+        Self::SessionLock(value)
+    }
 }
 
 impl From<SupervisorError> for ExecutionContextError {
@@ -174,6 +187,12 @@ impl fmt::Display for ExecutionContextError {
                 "cannot release context while run '{}' is non-terminal ({:?})",
                 run_id, current
             ),
+            Self::RunNotLockable { run_id, current } => write!(
+                f,
+                "cannot lock session while run '{}' is in state {:?} (expected Running or AwaitingApproval)",
+                run_id, current
+            ),
+            Self::SessionLock(err) => write!(f, "{}", err),
             Self::Pty(err) => write!(f, "PTY error: {}", err),
             Self::Supervisor(err) => write!(f, "{}", err),
             Self::RunState(err) => write!(f, "{}", err),
@@ -420,9 +439,72 @@ impl ExecutionContextRegistry {
         })
     }
 
+    /// Acquires the exclusive session input lock for a bound run (non-idempotent, Step 7.6).
+    ///
+    /// Locks are held during BOTH `AgentRunState::Running` and `AgentRunState::AwaitingApproval`
+    /// so user manual input cannot alter cwd or shell state between approval and execution.
+    pub async fn lock_for_run(
+        &self,
+        pty: &PtyManager,
+        run: &AgentRun,
+        session_id: &str,
+    ) -> Result<(), ExecutionContextError> {
+        if !matches!(
+            run.state(),
+            AgentRunState::Running | AgentRunState::AwaitingApproval
+        ) {
+            return Err(ExecutionContextError::RunNotLockable {
+                run_id: run.run_id().to_string(),
+                current: run.state(),
+            });
+        }
+        self.verify_execution_target(run.run_id(), session_id)?;
+        pty.lock_session_for_run(session_id, run.run_id()).await?;
+        Ok(())
+    }
+
+    /// Releases the exclusive session input lock for a terminated bound run (non-idempotent, Step 7.6).
+    pub async fn unlock_for_run(
+        &self,
+        pty: &PtyManager,
+        run: &AgentRun,
+        session_id: &str,
+    ) -> Result<(), ExecutionContextError> {
+        if !run.state().is_terminal() {
+            return Err(ExecutionContextError::RunNotTerminal {
+                run_id: run.run_id().to_string(),
+                current: run.state(),
+            });
+        }
+        self.verify_execution_target(run.run_id(), session_id)?;
+        pty.unlock_session_for_run(session_id, run.run_id()).await?;
+        Ok(())
+    }
+
+    /// Releases the binding for a terminated run WITHOUT closing/killing the PTY shell (`D-B3`),
+    /// and unlocks any remaining session lock held by that run so no orphaned lock persists (Step 7.6).
+    pub async fn release_for_run_and_unlock(
+        &mut self,
+        pty: &PtyManager,
+        run: &AgentRun,
+        now_ms: i64,
+    ) -> Result<AgentExecutionContext, ExecutionContextError> {
+        let ctx = self.release_for_run(run, now_ms)?;
+        if let Ok(Some(holder)) = pty.session_lock_holder(&ctx.session_id).await {
+            if holder == run.run_id() {
+                let _ = pty
+                    .unlock_session_for_run(&ctx.session_id, run.run_id())
+                    .await;
+            }
+        }
+        Ok(ctx)
+    }
+
     /// Releases the binding for a terminated run WITHOUT closing/killing the PTY shell (`D-B3`).
     ///
     /// The shell remains alive as a normal pane for Step 7.9 handoff.
+    /// Prefer `release_for_run_and_unlock` when a `PtyManager` is available so any remaining
+    /// session lock is cleared atomically.
     pub fn release_for_run(
         &mut self,
         run: &AgentRun,
@@ -471,7 +553,14 @@ impl ExecutionContextRegistry {
     ) -> Result<CommandResult, ExecutionContextError> {
         self.verify_execution_target(run.run_id(), session_id)?;
         Ok(supervisor
-            .execute_in_session(pty, session_id, request_id, command, expected_cwd)
+            .execute_in_session(
+                pty,
+                session_id,
+                run.run_id(),
+                request_id,
+                command,
+                expected_cwd,
+            )
             .await?)
     }
 
@@ -492,7 +581,14 @@ impl ExecutionContextRegistry {
     ) -> Result<CommandResult, ExecutionContextError> {
         self.verify_execution_target(run.run_id(), session_id)?;
         let result = supervisor
-            .execute_in_session(pty, session_id, request_id, command, expected_cwd)
+            .execute_in_session(
+                pty,
+                session_id,
+                run.run_id(),
+                request_id,
+                command,
+                expected_cwd,
+            )
             .await?;
         apply_result_with_shell_exit(run, step_index, &result, now_ms)?;
         Ok(result)
@@ -571,6 +667,7 @@ impl AgentSafeCommandExecutor for BoundAgentSafeExecutor {
                 .execute_in_session(
                     &self.pty,
                     session_id,
+                    run_id,
                     &request_id,
                     command.normalized_as_str(),
                     cwd,
@@ -804,6 +901,10 @@ mod tests {
             .wait_for_shell_prompt(&pty, &ctx.session_id, Duration::from_secs(5))
             .await
             .unwrap();
+        contexts
+            .lock_for_run(&pty, &run, &ctx.session_id)
+            .await
+            .unwrap();
 
         // Cannot release while run is non-terminal
         assert_eq!(
@@ -814,7 +915,7 @@ mod tests {
             }
         );
 
-        // Execute normally while active
+        // Execute normally while active & locked
         let res = contexts
             .execute_and_apply_in_bound_context(
                 &supervisor,
@@ -832,7 +933,7 @@ mod tests {
         assert_eq!(res.status, CommandState::Completed);
         assert!(res.output_masked.contains("BEFORE_RELEASE"));
 
-        // Finish run and release context binding
+        // Finish run and release context binding (also clears lingering session lock!)
         run.transition(
             AgentRunState::Reviewing,
             RunTransitionReason::AllStepsFinished,
@@ -845,9 +946,16 @@ mod tests {
             400,
         )
         .unwrap();
-        let released = contexts.release_for_run(&run, 500).unwrap();
+        let released = contexts
+            .release_for_run_and_unlock(&pty, &run, 500)
+            .await
+            .unwrap();
         assert_eq!(released.state, ExecutionContextState::Released);
         assert_eq!(released.released_at_ms, Some(500));
+        assert_eq!(
+            pty.session_lock_holder(&ctx.session_id).await.unwrap(),
+            None
+        );
 
         // Released context rejects further Agent execution
         let err = contexts
@@ -870,19 +978,21 @@ mod tests {
             }
         );
 
-        // Underlying shell itself is STILL ALIVE for Step 7.9 handoff (D-B3)
-        let alive_res = supervisor
-            .execute_in_session(
-                &pty,
-                &ctx.session_id,
-                "req-handoff",
-                "echo HANDOFF_OK",
-                None,
-            )
+        // Underlying shell itself is STILL ALIVE and unlocked for Step 7.9 user handoff (D-B3)
+        let mut rx = pty.subscribe_output(&ctx.session_id).await.unwrap();
+        pty.write(&ctx.session_id, "echo HANDOFF_OK\n")
             .await
             .unwrap();
-        assert_eq!(alive_res.status, CommandState::Completed);
-        assert!(alive_res.output_masked.contains("HANDOFF_OK"));
+        let mut out = String::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !out.contains("HANDOFF_OK") {
+            let chunk = tokio::time::timeout_at(deadline, rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            out.push_str(&chunk);
+        }
+        assert!(out.contains("HANDOFF_OK"));
 
         let _ = pty.close(&ctx.session_id).await;
     }
@@ -899,6 +1009,10 @@ mod tests {
         let ctx = provision_sandbox_bash(&mut contexts, &pty, &ws, &run, 100).await;
         supervisor
             .wait_for_shell_prompt(&pty, &ctx.session_id, Duration::from_secs(5))
+            .await
+            .unwrap();
+        contexts
+            .lock_for_run(&pty, &run, &ctx.session_id)
             .await
             .unwrap();
 
@@ -959,5 +1073,198 @@ mod tests {
             .await
             .unwrap()
             .unwrap());
+    }
+
+    #[tokio::test]
+    async fn step7_6_session_lock_enforces_user_and_agent_boundaries() {
+        let ws = TempWorkspace::new("step76_lock");
+        let pty = PtyManager::new();
+        let mut contexts = ExecutionContextRegistry::new();
+
+        // Unlocked normal user pane allows regular writes; Agent writes are rejected.
+        let si_user = ShellIntegrationManager::with_base_dir(ws.path().join("si_user"));
+        let user_pane = pty
+            .create_pty_internal(
+                None,
+                PtyCreateOptions {
+                    rows: 24,
+                    cols: 80,
+                    cwd: Some(ws.path_str()),
+                    shell: Some("/bin/bash".to_string()),
+                },
+                &si_user,
+                ShellIntegrationMode::Auto,
+            )
+            .await
+            .unwrap();
+        assert!(pty.write(&user_pane.id, "true\n").await.is_ok());
+        assert_eq!(
+            pty.write_for_agent(&user_pane.id, "run-x", "true\n")
+                .await
+                .unwrap_err(),
+            SessionLockError::NotLocked {
+                session_id: user_pane.id.clone(),
+            }
+        );
+
+        // Lock works in AwaitingApproval as well (protects cwd/shell state before execution).
+        let mut run = AgentRun::new_default("run-76-lock", "init").unwrap();
+        run.transition(
+            AgentRunState::Planning,
+            RunTransitionReason::PlanningStarted,
+            1,
+        )
+        .unwrap();
+        run.transition(
+            AgentRunState::AwaitingApproval,
+            RunTransitionReason::AwaitingApproval {
+                step_indices: vec![1],
+            },
+            2,
+        )
+        .unwrap();
+        let ctx = provision_sandbox_bash(&mut contexts, &pty, &ws, &run, 100).await;
+
+        // Unbound user pane cannot be locked.
+        assert_eq!(
+            contexts.lock_for_run(&pty, &run, &user_pane.id).await,
+            Err(ExecutionContextError::RunSessionMismatch {
+                requested_run_id: "run-76-lock".to_string(),
+                requested_session_id: user_pane.id.clone(),
+                bound_run_id: "run-76-lock".to_string(),
+                bound_session_id: ctx.session_id.clone(),
+            })
+        );
+
+        // Acquire lock during AwaitingApproval; double-lock is rejected.
+        contexts
+            .lock_for_run(&pty, &run, &ctx.session_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            contexts
+                .lock_for_run(&pty, &run, &ctx.session_id)
+                .await
+                .unwrap_err(),
+            ExecutionContextError::SessionLock(SessionLockError::AlreadyLocked {
+                session_id: ctx.session_id.clone(),
+                holder_run_id: "run-76-lock".to_string(),
+            })
+        );
+
+        // Reject all user writes EXCEPT pure "\x03".
+        for blocked in ["a", "ls -la", "\n", "\x03ls", "ls\x03", "\x03\x03"] {
+            assert!(
+                pty.write(&ctx.session_id, blocked).await.is_err(),
+                "expected locked user write {:?} to be rejected",
+                blocked
+            );
+        }
+        assert!(pty.write(&ctx.session_id, "\x03").await.is_ok());
+
+        // Agent write succeeds strictly for holder run; other run is rejected.
+        assert_eq!(
+            pty.write_for_agent(&ctx.session_id, "other-run", "echo BAD\n")
+                .await
+                .unwrap_err(),
+            SessionLockError::HolderMismatch {
+                session_id: ctx.session_id.clone(),
+                holder_run_id: "run-76-lock".to_string(),
+                requested_run_id: "other-run".to_string(),
+            }
+        );
+        assert!(pty
+            .write_for_agent(&ctx.session_id, "run-76-lock", "\n")
+            .await
+            .is_ok());
+
+        // Terminate run and release+unlock; user writes work again.
+        run.transition(
+            AgentRunState::Cancelled,
+            RunTransitionReason::UserCancelled,
+            200,
+        )
+        .unwrap();
+        contexts
+            .release_for_run_and_unlock(&pty, &run, 210)
+            .await
+            .unwrap();
+        assert_eq!(
+            pty.session_lock_holder(&ctx.session_id).await.unwrap(),
+            None
+        );
+        assert!(pty.write(&ctx.session_id, "true\n").await.is_ok());
+
+        let _ = pty.close(&ctx.session_id).await;
+        let _ = pty.close(&user_pane.id).await;
+    }
+
+    #[tokio::test]
+    async fn step7_6_real_pty_locked_execution_and_user_ctrl_c_interrupt() {
+        let ws = TempWorkspace::new("step76_pty");
+        let pty = Arc::new(PtyManager::new());
+        let supervisor = Arc::new(ProcessSupervisor::with_timeouts(
+            Duration::from_secs(10),
+            Duration::from_secs(3),
+        ));
+        let mut contexts = ExecutionContextRegistry::new();
+
+        let run = running_run("run-76-pty", "init");
+        let ctx = provision_sandbox_bash(&mut contexts, &pty, &ws, &run, 100).await;
+        supervisor
+            .wait_for_shell_prompt(&pty, &ctx.session_id, Duration::from_secs(5))
+            .await
+            .unwrap();
+        contexts
+            .lock_for_run(&pty, &run, &ctx.session_id)
+            .await
+            .unwrap();
+
+        // AgentSafe command runs normally under lock.
+        let safe_cmd = AgentSafeCommand::try_new("pwd", Some(ws.path())).unwrap();
+        let locked_ctx = Arc::new(Mutex::new(contexts));
+        let exec = BoundAgentSafeExecutor::new(
+            Arc::clone(&locked_ctx),
+            Arc::clone(&supervisor),
+            Arc::clone(&pty),
+        );
+        let res = exec
+            .execute_agent_safe(
+                &safe_cmd,
+                &ctx.session_id,
+                run.run_id(),
+                1,
+                Some(&ws.path_str()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status, CommandState::Completed);
+        assert_eq!(res.exit_code, Some(0));
+
+        // While sleep 10 runs under lock, user Ctrl+C ("\x03") passes and interrupts the command.
+        let pty_bg = Arc::clone(&pty);
+        let sup_bg = Arc::clone(&supervisor);
+        let sid_bg = ctx.session_id.clone();
+        let rid_bg = run.run_id().to_string();
+        let handle = tokio::spawn(async move {
+            sup_bg
+                .execute_in_session(&pty_bg, &sid_bg, &rid_bg, "req-sleep", "sleep 10", None)
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        // Normal user input is blocked while pure "\x03" succeeds.
+        assert!(pty.write(&ctx.session_id, "echo NO\n").await.is_err());
+        pty.write(&ctx.session_id, "\x03").await.unwrap();
+
+        let sleep_res = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("user Ctrl+C should stop sleep 10 promptly")
+            .unwrap()
+            .unwrap();
+        // Step 7.7 wires user Ctrl+C -> Supervisor interrupt_flag; here we confirm the command
+        // terminated promptly (not Completed with exit 0) and the shell stayed alive.
+        assert_ne!(sleep_res.status, CommandState::Completed);
+
+        let _ = pty.close(&ctx.session_id).await;
     }
 }

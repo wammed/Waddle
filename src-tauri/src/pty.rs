@@ -55,6 +55,75 @@ pub struct GitStatus {
     pub files: Vec<GitFileEntry>,
 }
 
+/// Strongly typed error returned by Run/Session lock operations (Step 7.6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionLockError {
+    /// Target PTY session does not exist.
+    SessionNotFound { session_id: String },
+    /// Session is already locked (double-lock or held by another run).
+    AlreadyLocked {
+        session_id: String,
+        holder_run_id: String,
+    },
+    /// Operation required a locked session, but it is currently unlocked.
+    NotLocked { session_id: String },
+    /// Operation was requested by a run that does not hold the lock.
+    HolderMismatch {
+        session_id: String,
+        holder_run_id: String,
+        requested_run_id: String,
+    },
+    /// Manual user input rejected while the session is locked by an Agent run.
+    /// Only stop signal (`"\x03"` exclusively) is permitted during lock (`D-P7-04`).
+    LockedByRun {
+        session_id: String,
+        holder_run_id: String,
+    },
+    /// Underlying PTY write or flush failed.
+    WriteFailed { reason: String },
+}
+
+impl std::fmt::Display for SessionLockError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SessionNotFound { session_id } => {
+                write!(f, "Session not found: {}", session_id)
+            }
+            Self::AlreadyLocked {
+                session_id,
+                holder_run_id,
+            } => write!(
+                f,
+                "session '{}' is already locked by run '{}'",
+                session_id, holder_run_id
+            ),
+            Self::NotLocked { session_id } => {
+                write!(f, "session '{}' is not locked by any Agent run", session_id)
+            }
+            Self::HolderMismatch {
+                session_id,
+                holder_run_id,
+                requested_run_id,
+            } => write!(
+                f,
+                "session '{}' is locked by run '{}', not '{}'",
+                session_id, holder_run_id, requested_run_id
+            ),
+            Self::LockedByRun {
+                session_id,
+                holder_run_id,
+            } => write!(
+                f,
+                "manual input rejected: session '{}' is locked by Agent run '{}' (only Ctrl+C stop is permitted)",
+                session_id, holder_run_id
+            ),
+            Self::WriteFailed { reason } => write!(f, "{}", reason),
+        }
+    }
+}
+
+impl std::error::Error for SessionLockError {}
+
 #[allow(dead_code)]
 struct Session {
     id: String,
@@ -71,6 +140,8 @@ struct Session {
     paused: Arc<AtomicBool>,
     /// Non-blocking per-session output observers (Step 7.4). Empty when unused.
     output_observers: Arc<parking_lot::Mutex<Vec<tokio::sync::mpsc::UnboundedSender<String>>>>,
+    /// Exclusive Run ID holding the session input lock (Step 7.6). `None` for normal user panes.
+    locked_by_run: Arc<parking_lot::Mutex<Option<String>>>,
 }
 
 /// Scans output from the child process for Kitty Graphics Protocol escape sequences (`\x1b_G`).
@@ -745,6 +816,7 @@ impl PtyManager {
             interrupt_requested,
             paused,
             output_observers,
+            locked_by_run: Arc::new(parking_lot::Mutex::new(None)),
         };
 
         let session_info = PtySessionInfo {
@@ -854,25 +926,140 @@ impl PtyManager {
         }
     }
 
+    fn write_raw(session: &Session, data: &str) -> Result<(), String> {
+        if let Some(tx) = session.start_tx.lock().take() {
+            let _ = tx.send(());
+        }
+        if data.contains('\x03') {
+            session.interrupt_requested.store(true, Ordering::SeqCst);
+            session.paused.store(false, Ordering::SeqCst);
+        }
+        let mut writer = session.writer.lock();
+        writer
+            .write_all(data.as_bytes())
+            .map_err(|e| format!("Failed to write to PTY: {}", e))?;
+        writer.flush().map_err(|e| format!("Flush error: {}", e))?;
+        Ok(())
+    }
+
+    /// Manual user PTY write path.
+    ///
+    /// Step 7.6: while locked by an Agent run, rejects all user input EXCEPT the
+    /// pure stop signal (`"\x03"` exclusively; mixed payloads containing `\x03` are rejected).
     pub async fn write(&self, session_id: &str, data: &str) -> Result<(), String> {
         let sessions = self.sessions.lock().await;
         if let Some(session) = sessions.get(session_id) {
-            if let Some(tx) = session.start_tx.lock().take() {
-                let _ = tx.send(());
+            if let Some(holder) = session.locked_by_run.lock().as_deref() {
+                if data != "\x03" {
+                    return Err(SessionLockError::LockedByRun {
+                        session_id: session_id.to_string(),
+                        holder_run_id: holder.to_string(),
+                    }
+                    .to_string());
+                }
             }
-            if data.contains('\x03') {
-                session.interrupt_requested.store(true, Ordering::SeqCst);
-                session.paused.store(false, Ordering::SeqCst);
-            }
-            let mut writer = session.writer.lock();
-            writer
-                .write_all(data.as_bytes())
-                .map_err(|e| format!("Failed to write to PTY: {}", e))?;
-            writer.flush().map_err(|e| format!("Flush error: {}", e))?;
-            Ok(())
+            Self::write_raw(session, data)
         } else {
             Err("Session not found".to_string())
         }
+    }
+
+    /// Dedicated Agent PTY write path (Step 7.6, `D-P7-04`).
+    ///
+    /// Permits writing ONLY when `session_id` is locked by `run_id`. Rejects unlocked
+    /// sessions and writes from any other run.
+    pub async fn write_for_agent(
+        &self,
+        session_id: &str,
+        run_id: &str,
+        data: &str,
+    ) -> Result<(), SessionLockError> {
+        let sessions = self.sessions.lock().await;
+        let session =
+            sessions
+                .get(session_id)
+                .ok_or_else(|| SessionLockError::SessionNotFound {
+                    session_id: session_id.to_string(),
+                })?;
+        let res = match session.locked_by_run.lock().as_deref() {
+            None => Err(SessionLockError::NotLocked {
+                session_id: session_id.to_string(),
+            }),
+            Some(holder) if holder != run_id => Err(SessionLockError::HolderMismatch {
+                session_id: session_id.to_string(),
+                holder_run_id: holder.to_string(),
+                requested_run_id: run_id.to_string(),
+            }),
+            Some(_) => Self::write_raw(session, data)
+                .map_err(|reason| SessionLockError::WriteFailed { reason }),
+        };
+        res
+    }
+
+    /// Acquires the exclusive session input lock for `run_id` (non-idempotent, Step 7.6).
+    ///
+    /// Rejects any already-locked session (including double-lock by the same run).
+    pub async fn lock_session_for_run(
+        &self,
+        session_id: &str,
+        run_id: &str,
+    ) -> Result<(), SessionLockError> {
+        let sessions = self.sessions.lock().await;
+        let session =
+            sessions
+                .get(session_id)
+                .ok_or_else(|| SessionLockError::SessionNotFound {
+                    session_id: session_id.to_string(),
+                })?;
+        let mut lock = session.locked_by_run.lock();
+        if let Some(holder) = lock.as_deref() {
+            return Err(SessionLockError::AlreadyLocked {
+                session_id: session_id.to_string(),
+                holder_run_id: holder.to_string(),
+            });
+        }
+        *lock = Some(run_id.to_string());
+        Ok(())
+    }
+
+    /// Releases the exclusive session input lock held by `run_id` (non-idempotent, Step 7.6).
+    pub async fn unlock_session_for_run(
+        &self,
+        session_id: &str,
+        run_id: &str,
+    ) -> Result<(), SessionLockError> {
+        let sessions = self.sessions.lock().await;
+        let session =
+            sessions
+                .get(session_id)
+                .ok_or_else(|| SessionLockError::SessionNotFound {
+                    session_id: session_id.to_string(),
+                })?;
+        let mut lock = session.locked_by_run.lock();
+        match lock.as_deref() {
+            None => Err(SessionLockError::NotLocked {
+                session_id: session_id.to_string(),
+            }),
+            Some(holder) if holder != run_id => Err(SessionLockError::HolderMismatch {
+                session_id: session_id.to_string(),
+                holder_run_id: holder.to_string(),
+                requested_run_id: run_id.to_string(),
+            }),
+            Some(_) => {
+                *lock = None;
+                Ok(())
+            }
+        }
+    }
+
+    /// Returns the `run_id` currently holding the session lock, if any.
+    pub async fn session_lock_holder(&self, session_id: &str) -> Result<Option<String>, String> {
+        let sessions = self.sessions.lock().await;
+        let session = sessions
+            .get(session_id)
+            .ok_or_else(|| "Session not found".to_string())?;
+        let holder = session.locked_by_run.lock().clone();
+        Ok(holder)
     }
 
     pub async fn resize(
