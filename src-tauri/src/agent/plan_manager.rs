@@ -278,31 +278,19 @@ pub fn blocked_step_indices(plan: &TaskPlan) -> Vec<u32> {
     indices
 }
 
-/// Derives the `Planning -> (Running | AwaitingApproval | Failed)` condition from `TaskPlan` gates.
+/// Derives the `Planning -> (Running | AwaitingApproval)` condition from `TaskPlan` gates.
 ///
-/// Precedence:
-/// 1. Any `BlockedByPolicy` step → `Failed` with `RunTransitionReason::BlockedByPolicy`.
-/// 2. Any `RequiresApprovalNotExecuted` step → `AwaitingApproval { step_indices }`.
-/// 3. Otherwise (all steps `AllowedAgentSafe` / `NoCommandExecution`) → `Running` (`AgentSafePlanReady`).
+/// Matches Phase 4 delegation semantics: `BlockedByPolicy` steps do NOT fail the plan
+/// during `Planning`. Instead, preceding safe steps proceed and execution stops with
+/// `RunTransitionReason::BlockedByPolicy` when `next_executable_step` reaches the blocked step.
+///
+/// `approval_step_indices` covers the entire plan (including any approval steps after a
+/// blocked step), and `blocked_step_indices` is kept for inspection.
 pub fn derive_planning_transition(plan: &TaskPlan) -> PlanApprovalRequirement {
     let approval_step_indices = approval_required_step_indices(plan);
     let blocked_indices = blocked_step_indices(plan);
 
-    let next_transition = if let Some(&first_blocked) = blocked_indices.first() {
-        let detail = plan
-            .steps
-            .iter()
-            .find(|s| s.step_index == first_blocked)
-            .and_then(|s| s.gate_note.clone())
-            .unwrap_or_else(|| format!("step {} is blocked by AgentBlock policy", first_blocked));
-        RunStopMapping {
-            target_state: AgentRunState::Failed,
-            reason: RunTransitionReason::BlockedByPolicy {
-                step_index: first_blocked,
-                detail,
-            },
-        }
-    } else if !approval_step_indices.is_empty() {
+    let next_transition = if !approval_step_indices.is_empty() {
         RunStopMapping {
             target_state: AgentRunState::AwaitingApproval,
             reason: RunTransitionReason::AwaitingApproval {
@@ -510,7 +498,7 @@ impl ManagedTaskPlan {
         Ok(derive_planning_transition(plan))
     }
 
-    /// Applies the derived `Planning -> (Running | AwaitingApproval | Failed)` transition
+    /// Applies the derived `Planning -> (Running | AwaitingApproval)` transition
     /// to `run` via Step 7.1's state machine.
     pub fn apply_planning_transition(
         &self,
@@ -845,18 +833,42 @@ mod tests {
         assert_eq!(mgr.step(2).unwrap().status, PlanStepStatus::Pending);
         assert_eq!(mgr.step(3).unwrap().status, PlanStepStatus::Pending);
 
-        // BlockedByPolicy step reached directly maps cleanly to Step 7.1 reason
+        // BlockedByPolicy stops on arrival (not fail-fast during Planning, matching Phase 4 semantics)
         let mut run_blk = planning_run("run-blk");
         let blk_plan = make_plan(
             1,
             vec![
                 make_step(1, PlannedStepGate::AllowedAgentSafe, None),
                 make_step(2, PlannedStepGate::BlockedByPolicy, Some("rm -rf /")),
+                make_step(3, PlannedStepGate::AllowedAgentSafe, None),
             ],
             20,
         );
         let mut mgr_blk = ManagedTaskPlan::new();
         mgr_blk.adopt_plan(&run_blk, blk_plan).unwrap();
+
+        // Planning transition proceeds to Running when no approval steps exist
+        let req = mgr_blk.approval_requirement().unwrap();
+        assert!(req.approval_step_indices.is_empty());
+        assert_eq!(req.blocked_step_indices, vec![2]);
+        assert_eq!(req.next_transition.target_state, AgentRunState::Running);
+        assert_eq!(
+            req.next_transition.reason,
+            RunTransitionReason::AgentSafePlanReady
+        );
+        mgr_blk.apply_planning_transition(&mut run_blk, 2).unwrap();
+        assert_eq!(run_blk.state(), AgentRunState::Running);
+
+        // Preceding safe step 1 is executable
+        assert_eq!(
+            mgr_blk.next_executable_step(&run_blk).unwrap(),
+            NextStepResolution::Ready {
+                step_index: 1,
+                gate: PlannedStepGate::AllowedAgentSafe,
+            }
+        );
+
+        // Completing step 1 reaches step 2 -> BlockedByPolicy stops execution and transitions Run to Failed
         run_blk
             .record_step_state(1, CommandState::Completed)
             .unwrap();
@@ -868,17 +880,80 @@ mod tests {
                 reason: "rm -rf /".to_string(),
             }
         );
+        let fail_reason = res.into_blocked_run_reason().unwrap();
         assert_eq!(
-            res.into_blocked_run_reason(),
-            Some(RunTransitionReason::BlockedByPolicy {
+            fail_reason,
+            RunTransitionReason::BlockedByPolicy {
                 step_index: 2,
                 detail: "rm -rf /".to_string(),
-            })
+            }
         );
-        // And planning-time derivation flags Failed + BlockedByPolicy immediately
-        let req = mgr_blk.approval_requirement().unwrap();
+        run_blk
+            .transition(AgentRunState::Failed, fail_reason, 3)
+            .unwrap();
+        assert_eq!(run_blk.state(), AgentRunState::Failed);
+        assert_eq!(
+            mgr_blk.remaining_pending_steps(&run_blk).unwrap(),
+            vec![2, 3]
+        );
+    }
+
+    #[test]
+    fn blocked_by_policy_with_trailing_approval_still_derives_awaiting_approval() {
+        let mut run = planning_run("run-blk-approval");
+        let plan = make_plan(
+            1,
+            vec![
+                make_step(1, PlannedStepGate::AllowedAgentSafe, None),
+                make_step(
+                    2,
+                    PlannedStepGate::BlockedByPolicy,
+                    Some("mkfs.ext4 /dev/sda1"),
+                ),
+                make_step(3, PlannedStepGate::RequiresApprovalNotExecuted, None),
+            ],
+            20,
+        );
+        let mut mgr = ManagedTaskPlan::new();
+        mgr.adopt_plan(&run, plan).unwrap();
+
+        // Approval derivation covers the whole plan (including steps after BlockedByPolicy)
+        let req = mgr.approval_requirement().unwrap();
+        assert_eq!(req.approval_step_indices, vec![3]);
         assert_eq!(req.blocked_step_indices, vec![2]);
-        assert_eq!(req.next_transition.target_state, AgentRunState::Failed);
+        assert_eq!(
+            req.next_transition,
+            RunStopMapping {
+                target_state: AgentRunState::AwaitingApproval,
+                reason: RunTransitionReason::AwaitingApproval {
+                    step_indices: vec![3],
+                },
+            }
+        );
+        mgr.apply_planning_transition(&mut run, 2).unwrap();
+        assert_eq!(run.state(), AgentRunState::AwaitingApproval);
+
+        // Preceding safe step 1 is executable; reaching step 2 blocks with BlockedByPolicy reason
+        assert_eq!(
+            mgr.next_executable_step(&run).unwrap(),
+            NextStepResolution::Ready {
+                step_index: 1,
+                gate: PlannedStepGate::AllowedAgentSafe,
+            }
+        );
+        run.record_step_state(1, CommandState::Completed).unwrap();
+        let res = mgr.next_executable_step(&run).unwrap();
+        assert_eq!(
+            res,
+            NextStepResolution::BlockedByPolicy {
+                step_index: 2,
+                reason: "mkfs.ext4 /dev/sda1".to_string(),
+            }
+        );
+        let fail_reason = res.into_blocked_run_reason().unwrap();
+        run.transition(AgentRunState::Failed, fail_reason, 3)
+            .unwrap();
+        assert_eq!(run.state(), AgentRunState::Failed);
     }
 
     #[test]
