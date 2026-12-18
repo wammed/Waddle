@@ -69,6 +69,8 @@ struct Session {
     start_tx: Arc<parking_lot::Mutex<Option<std::sync::mpsc::Sender<()>>>>,
     interrupt_requested: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
+    /// Non-blocking per-session output observers (Step 7.4). Empty when unused.
+    output_observers: Arc<parking_lot::Mutex<Vec<tokio::sync::mpsc::UnboundedSender<String>>>>,
 }
 
 /// Scans output from the child process for Kitty Graphics Protocol escape sequences (`\x1b_G`).
@@ -564,6 +566,10 @@ impl PtyManager {
         let interrupt_requested_clone = Arc::clone(&interrupt_requested);
         let paused = Arc::new(AtomicBool::new(false));
         let paused_clone = Arc::clone(&paused);
+        let output_observers: Arc<
+            parking_lot::Mutex<Vec<tokio::sync::mpsc::UnboundedSender<String>>>,
+        > = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let output_observers_clone = Arc::clone(&output_observers);
         let app_clone = app.clone();
         let session_id_clone = id.clone();
 
@@ -677,6 +683,12 @@ impl PtyManager {
                             }
 
                             if !decoded.is_empty() {
+                                {
+                                    let mut observers = output_observers_clone.lock();
+                                    if !observers.is_empty() {
+                                        observers.retain(|tx| tx.send(decoded.clone()).is_ok());
+                                    }
+                                }
                                 if let Some(ref a) = app_clone {
                                     if let Err(e) = a.emit(&event_name, &decoded) {
                                         eprintln!("Error emitting PTY output: {}", e);
@@ -698,10 +710,19 @@ impl PtyManager {
             }
             if !pending_bytes.is_empty() {
                 let remaining_text = String::from_utf8_lossy(&pending_bytes).to_string();
+                {
+                    let mut observers = output_observers_clone.lock();
+                    if !observers.is_empty() {
+                        observers.retain(|tx| tx.send(remaining_text.clone()).is_ok());
+                    }
+                }
                 if let Some(ref a) = app_clone {
                     let _ = a.emit(&event_name, remaining_text);
                 }
             }
+
+            // Drop observer senders immediately so subscribers observe EOF/shell exit without delay.
+            output_observers_clone.lock().clear();
 
             alive_clone.store(false, Ordering::SeqCst);
             let exit_event = format!("pty-exit-{}", session_id_clone);
@@ -723,6 +744,7 @@ impl PtyManager {
             start_tx,
             interrupt_requested,
             paused,
+            output_observers,
         };
 
         let session_info = PtySessionInfo {
@@ -735,6 +757,23 @@ impl PtyManager {
 
         self.sessions.lock().await.insert(id, session);
         Ok(session_info)
+    }
+
+    /// Subscribes a non-blocking observer channel to decoded output chunks of `session_id`.
+    ///
+    /// Behavior for sessions without subscribers is unchanged. Dead subscribers are pruned
+    /// automatically when the reader loop emits chunks, and all senders are cleared on EOF.
+    pub async fn subscribe_output(
+        &self,
+        session_id: &str,
+    ) -> Result<tokio::sync::mpsc::UnboundedReceiver<String>, String> {
+        let sessions = self.sessions.lock().await;
+        let session = sessions
+            .get(session_id)
+            .ok_or_else(|| "Session not found".to_string())?;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        session.output_observers.lock().push(tx);
+        Ok(rx)
     }
 
     pub async fn get_shell_integration_status(

@@ -4,6 +4,7 @@ pub mod context;
 pub mod delegation;
 pub mod investigation;
 pub mod plan_manager;
+pub mod process_supervisor;
 pub mod request_analysis;
 pub mod result_aggregation;
 pub mod review;
@@ -47,6 +48,10 @@ pub use plan_manager::{
     map_command_state_to_plan_step_status, map_plan_step_status_to_command_state,
     validate_plan_for_run, ManagedTaskPlan, NextStepResolution, PlanApprovalRequirement,
     PlanBindingError,
+};
+pub use process_supervisor::{
+    apply_command_result_to_run, classify_command_end, Osc133Event, Osc133Parser, Osc133Segment,
+    ProcessSupervisor, SupervisorAgentSafeExecutor, SupervisorError, DEFAULT_INTERRUPT_GRACE_SECS,
 };
 pub use request_analysis::{
     analyze_request, request_analysis_json_schema, validate_request_analysis_output,

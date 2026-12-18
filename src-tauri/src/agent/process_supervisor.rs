@@ -1,0 +1,1166 @@
+//! Phase 7 Step 7.4: Process Supervisor (unified interactive-shell execution engine).
+//!
+//! Unifies both execution routes through a single Supervisor (`D-P7-02`):
+//! - **AgentSafe** (unattended): `SupervisorAgentSafeExecutor` implements Phase 4's
+//!   `AgentSafeCommandExecutor`, accepting only verified `&AgentSafeCommand`.
+//! - **AgentReview** (approved): `ProcessSupervisor::execute_approved_step` consumes
+//!   the Phase 6 single-use ticket via `consume_issued_ticket_for_phase7_with_audit`
+//!   immediately before executing `permit.raw_command()` in `permit.cwd()`.
+//!
+//! Security & runtime invariants:
+//! - **No direct process spawning**: commands are written verbatim (plus `\n`, no
+//!   re-serialization per `D-P0-06`) into the interactive shell managed by `PtyManager`.
+//! - **OSC 133 v1 limitation**: completion is determined by the first `OSC 133;D`
+//!   observed after `OSC 133;C`. Forged `D` sequences emitted inside command output
+//!   are NOT verified against a nonce in v1 (nonce verification is deferred).
+//! - **Interrupt semantics (`D-P7-04`)**: when the Supervisor sends `\x03` (timeout or
+//!   external interrupt request via `request_interrupt`), a subsequent `D;130` is
+//!   classified as `CommandState::Interrupted` (never `Failed`). An un-interrupted
+//!   `D;130` remains `CommandState::Failed`. If `D` does not arrive after interrupt,
+//!   the step ends as `CommandState::Unknown` and the shell process is NOT killed.
+//! - **Serialization**: at most one active command executes per `session_id`; concurrent
+//!   submissions fail immediately with `SupervisorError::SessionBusy`.
+//! - **Output limit & masking**: raw capture is capped at `secret_masker::HISTORY_OUTPUT_MAX_BYTES`
+//!   (64 KiB) and finalized through `secret_masker::sanitize_output_for_history`.
+
+use crate::agent::approval_gate::ApprovalGate;
+use crate::agent::investigation::AgentSafeCommandExecutor;
+use crate::agent::run_state::{AgentRun, AgentRunState, RunStateError};
+use crate::agent::types::{AgentSafeCommand, DEFAULT_STEP_TIMEOUT_SECS};
+use crate::agent_review::approval::{
+    ApprovalModelError, ApprovalRegistry, Phase7ApprovedExecutionPermit,
+};
+use crate::agent_review::normalization::AgentNormalizationContext;
+use crate::execution_types::{CommandResult, CommandState, MeasurementProvenance, TrustLevel};
+use crate::history_store::HistoryStore;
+use crate::pty::PtyManager;
+use crate::secret_masker::{sanitize_output_for_history, HISTORY_OUTPUT_MAX_BYTES};
+use futures_util::future::BoxFuture;
+use parking_lot::Mutex;
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Maximum buffered characters inside a single unterminated OSC sequence before falling back to text.
+const MAX_OSC_PAYLOAD_CHARS: usize = 4096;
+
+/// Default grace period to wait for `OSC 133;D` after sending `\x03` on step timeout (`D-P7-04`).
+pub const DEFAULT_INTERRUPT_GRACE_SECS: u64 = 5;
+
+/// Parsed OSC 133 lifecycle marker (`C` and `D`; `A`/`B` are ignored as execution events).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Osc133Event {
+    /// `OSC 133;C[;...]` — command execution started.
+    CommandStart,
+    /// `OSC 133;D[;<exit_code>[;...]]` — command finished (`None` when exit code is missing/invalid).
+    CommandEnd { exit_code: Option<i32> },
+}
+
+/// Output segment produced by `Osc133Parser::push`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Osc133Segment {
+    Text(String),
+    Event(Osc133Event),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OscState {
+    Normal,
+    SawEsc,
+    InOsc { buf: String },
+    InOscSawEsc { buf: String },
+}
+
+/// Streaming state-machine parser for OSC 133 `C`/`D` across arbitrary chunk boundaries.
+///
+/// Supports both `BEL` (`\x07`) and `ST` (`\x1b\\`) terminators as well as optional
+/// `;key=value` parameters (e.g., Fish 4.0+ `133;C;cmdline_url=...`). Non-`C`/`D` OSC
+/// sequences (including `133;A`, `133;B`, `7;...`, `633;E;...`) pass through as text.
+#[derive(Debug, Clone)]
+pub struct Osc133Parser {
+    state: OscState,
+}
+
+impl Default for Osc133Parser {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Osc133Parser {
+    pub fn new() -> Self {
+        Self {
+            state: OscState::Normal,
+        }
+    }
+
+    pub fn push(&mut self, chunk: &str) -> Vec<Osc133Segment> {
+        let mut segments = Vec::new();
+        let mut text_buf = String::new();
+
+        let flush_text = |segments: &mut Vec<Osc133Segment>, buf: &mut String| {
+            if !buf.is_empty() {
+                segments.push(Osc133Segment::Text(std::mem::take(buf)));
+            }
+        };
+
+        for ch in chunk.chars() {
+            match std::mem::replace(&mut self.state, OscState::Normal) {
+                OscState::Normal => {
+                    if ch == '\x1b' {
+                        self.state = OscState::SawEsc;
+                    } else {
+                        text_buf.push(ch);
+                        self.state = OscState::Normal;
+                    }
+                }
+                OscState::SawEsc => {
+                    if ch == ']' {
+                        self.state = OscState::InOsc { buf: String::new() };
+                    } else if ch == '\x1b' {
+                        text_buf.push('\x1b');
+                        self.state = OscState::SawEsc;
+                    } else {
+                        text_buf.push('\x1b');
+                        text_buf.push(ch);
+                        self.state = OscState::Normal;
+                    }
+                }
+                OscState::InOsc { mut buf } => {
+                    if ch == '\x07' {
+                        if let Some(event) = parse_osc133_event(&buf) {
+                            flush_text(&mut segments, &mut text_buf);
+                            segments.push(Osc133Segment::Event(event));
+                        } else {
+                            text_buf.push_str("\x1b]");
+                            text_buf.push_str(&buf);
+                            text_buf.push('\x07');
+                        }
+                        self.state = OscState::Normal;
+                    } else if ch == '\x1b' {
+                        self.state = OscState::InOscSawEsc { buf };
+                    } else if buf.len() >= MAX_OSC_PAYLOAD_CHARS {
+                        // Bail out on runaway unterminated OSC sequence to bound memory.
+                        text_buf.push_str("\x1b]");
+                        text_buf.push_str(&buf);
+                        text_buf.push(ch);
+                        self.state = OscState::Normal;
+                    } else {
+                        buf.push(ch);
+                        self.state = OscState::InOsc { buf };
+                    }
+                }
+                OscState::InOscSawEsc { mut buf } => {
+                    if ch == '\\' {
+                        if let Some(event) = parse_osc133_event(&buf) {
+                            flush_text(&mut segments, &mut text_buf);
+                            segments.push(Osc133Segment::Event(event));
+                        } else {
+                            text_buf.push_str("\x1b]");
+                            text_buf.push_str(&buf);
+                            text_buf.push_str("\x1b\\");
+                        }
+                        self.state = OscState::Normal;
+                    } else if ch == '\x07' {
+                        text_buf.push_str("\x1b]");
+                        text_buf.push_str(&buf);
+                        text_buf.push('\x1b');
+                        text_buf.push('\x07');
+                        self.state = OscState::Normal;
+                    } else if ch == '\x1b' {
+                        buf.push('\x1b');
+                        self.state = OscState::InOscSawEsc { buf };
+                    } else {
+                        buf.push('\x1b');
+                        buf.push(ch);
+                        self.state = OscState::InOsc { buf };
+                    }
+                }
+            }
+        }
+
+        flush_text(&mut segments, &mut text_buf);
+        segments
+    }
+}
+
+fn parse_osc133_event(payload: &str) -> Option<Osc133Event> {
+    if payload == "133;C" || payload.starts_with("133;C;") {
+        return Some(Osc133Event::CommandStart);
+    }
+    if payload == "133;D" {
+        return Some(Osc133Event::CommandEnd { exit_code: None });
+    }
+    if let Some(rest) = payload.strip_prefix("133;D;") {
+        let code_token = rest.split(';').next().unwrap_or("");
+        let exit_code = code_token.parse::<i32>().ok();
+        return Some(Osc133Event::CommandEnd { exit_code });
+    }
+    None
+}
+
+/// Maps `(exit_code, interrupt_sent)` to canonical `CommandState` (`D-P7-04`).
+///
+/// - When `interrupt_sent == true` and `exit_code == Some(130)`, returns `CommandState::Interrupted`.
+/// - When `interrupt_sent == false` and `exit_code == Some(130)`, returns `CommandState::Failed`.
+/// - When `exit_code == None`, returns `CommandState::Unknown`.
+pub fn classify_command_end(exit_code: Option<i32>, interrupt_sent: bool) -> CommandState {
+    if interrupt_sent && exit_code == Some(130) {
+        return CommandState::Interrupted;
+    }
+    CommandState::from_exit_code(exit_code, false)
+}
+
+/// Strongly typed error returned by `ProcessSupervisor`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SupervisorError {
+    /// Another command is already executing on `session_id` (serialization guard).
+    SessionBusy { session_id: String },
+    /// Underlying PTY error (missing session, write error, dead shell).
+    Pty(String),
+    /// Waiting for shell prompt timed out before command injection.
+    PromptTimeout { session_id: String },
+    /// Approved command's pinned `cwd` did not match the session's live cwd.
+    CwdMismatch {
+        session_id: String,
+        expected_cwd: String,
+        actual_cwd: String,
+    },
+    /// Run is not in `AgentRunState::Running` when executing an approved step.
+    RunNotRunning { current: AgentRunState },
+    /// No Step 7.3 approval binding was found for `(run_id, plan_revision, step_index)`.
+    MissingApprovalBinding {
+        run_id: String,
+        plan_revision: u32,
+        step_index: u32,
+    },
+    /// Phase 6 single-use ticket consumption failed; command was NOT executed.
+    ApprovalConsume(ApprovalModelError),
+    /// Updating `AgentRun` step state failed.
+    RunState(RunStateError),
+}
+
+impl From<ApprovalModelError> for SupervisorError {
+    fn from(value: ApprovalModelError) -> Self {
+        Self::ApprovalConsume(value)
+    }
+}
+
+impl From<RunStateError> for SupervisorError {
+    fn from(value: RunStateError) -> Self {
+        Self::RunState(value)
+    }
+}
+
+impl fmt::Display for SupervisorError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SessionBusy { session_id } => {
+                write!(f, "session '{}' already has an active command", session_id)
+            }
+            Self::Pty(err) => write!(f, "PTY error: {}", err),
+            Self::PromptTimeout { session_id } => {
+                write!(f, "timed out waiting for shell prompt on '{}'", session_id)
+            }
+            Self::CwdMismatch {
+                session_id,
+                expected_cwd,
+                actual_cwd,
+            } => write!(
+                f,
+                "cwd mismatch on session '{}': expected '{}', got '{}'",
+                session_id, expected_cwd, actual_cwd
+            ),
+            Self::RunNotRunning { current } => {
+                write!(
+                    f,
+                    "approved execution requires Running state, got {:?}",
+                    current
+                )
+            }
+            Self::MissingApprovalBinding {
+                run_id,
+                plan_revision,
+                step_index,
+            } => write!(
+                f,
+                "missing approval binding for ({}, rev={}, step={})",
+                run_id, plan_revision, step_index
+            ),
+            Self::ApprovalConsume(err) => write!(f, "approval ticket consume failed: {:?}", err),
+            Self::RunState(err) => write!(f, "{}", err),
+        }
+    }
+}
+
+impl std::error::Error for SupervisorError {}
+
+/// Reflects a Supervisor `CommandResult` into `AgentRun` (`CommandState` + cumulative step counter).
+pub fn apply_command_result_to_run(
+    run: &mut AgentRun,
+    step_index: u32,
+    result: &CommandResult,
+) -> Result<(), RunStateError> {
+    run.record_step_state(step_index, result.status)?;
+    run.record_step_executed()?;
+    Ok(())
+}
+
+struct ActiveSessionGuard {
+    session_id: String,
+    active_sessions: Arc<Mutex<HashSet<String>>>,
+    active_interrupts: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+}
+
+impl Drop for ActiveSessionGuard {
+    fn drop(&mut self) {
+        self.active_sessions.lock().remove(&self.session_id);
+        self.active_interrupts.lock().remove(&self.session_id);
+    }
+}
+
+/// Unified Process Supervisor driving an interactive PTY shell via OSC 133 `C`/`D`.
+pub struct ProcessSupervisor {
+    step_timeout: Duration,
+    interrupt_grace: Duration,
+    active_sessions: Arc<Mutex<HashSet<String>>>,
+    active_interrupts: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+}
+
+impl Default for ProcessSupervisor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ProcessSupervisor {
+    /// Creates a Supervisor using the §7.3 default 120-second per-step timeout.
+    pub fn new() -> Self {
+        Self::with_timeouts(
+            Duration::from_secs(DEFAULT_STEP_TIMEOUT_SECS),
+            Duration::from_secs(DEFAULT_INTERRUPT_GRACE_SECS),
+        )
+    }
+
+    pub fn with_timeouts(step_timeout: Duration, interrupt_grace: Duration) -> Self {
+        Self {
+            step_timeout,
+            interrupt_grace,
+            active_sessions: Arc::new(Mutex::new(HashSet::new())),
+            active_interrupts: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn step_timeout(&self) -> Duration {
+        self.step_timeout
+    }
+
+    pub fn interrupt_grace(&self) -> Duration {
+        self.interrupt_grace
+    }
+
+    /// Returns `true` if a command is currently active on `session_id`.
+    pub async fn is_session_busy(&self, session_id: &str) -> bool {
+        self.active_sessions.lock().contains(session_id)
+    }
+
+    /// Interrupt primitive (used by timeout handling and Step 7.7 cancellation wiring).
+    ///
+    /// Marks the active step's interrupt flag so a subsequent `OSC 133;D;130` resolves to
+    /// `CommandState::Interrupted` rather than `Failed`, and sends `\x03` (ETX) without
+    /// killing the interactive shell (`D-P7-04`).
+    pub async fn request_interrupt(
+        &self,
+        pty: &PtyManager,
+        session_id: &str,
+    ) -> Result<bool, SupervisorError> {
+        let maybe_flag = self.active_interrupts.lock().get(session_id).cloned();
+        if let Some(flag) = maybe_flag {
+            flag.store(true, Ordering::SeqCst);
+            pty.write(session_id, "\x03")
+                .await
+                .map_err(SupervisorError::Pty)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Waits for an initial OSC 133 prompt marker (`133;B` or `133;A`) on `session_id`.
+    ///
+    /// Useful after spawning a headless interactive shell to confirm shell integration hooks
+    /// are loaded before injecting the first command.
+    pub async fn wait_for_shell_prompt(
+        &self,
+        pty: &PtyManager,
+        session_id: &str,
+        timeout: Duration,
+    ) -> Result<(), SupervisorError> {
+        let mut rx = pty
+            .subscribe_output(session_id)
+            .await
+            .map_err(SupervisorError::Pty)?;
+        pty.start_pty(session_id)
+            .await
+            .map_err(SupervisorError::Pty)?;
+
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut acc = String::new();
+        loop {
+            match tokio::time::timeout_at(deadline, rx.recv()).await {
+                Ok(Some(chunk)) => {
+                    acc.push_str(&chunk);
+                    if acc.contains("133;B\x07")
+                        || acc.contains("133;B\x1b\\")
+                        || acc.contains("133;A\x07")
+                        || acc.contains("133;A\x1b\\")
+                    {
+                        return Ok(());
+                    }
+                    if acc.len() > MAX_OSC_PAYLOAD_CHARS * 4 {
+                        let keep_from = floor_char_boundary(&acc, acc.len() - 256);
+                        acc.drain(..keep_from);
+                    }
+                }
+                Ok(None) => {
+                    return Err(SupervisorError::Pty(
+                        "shell exited before prompt became ready".to_string(),
+                    ));
+                }
+                Err(_) => {
+                    return Err(SupervisorError::PromptTimeout {
+                        session_id: session_id.to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    /// Core unified execution path for both AgentSafe and approved commands (`D-P7-02`).
+    ///
+    /// Writes `command + "\n"` verbatim to the interactive shell via `PtyManager::write`
+    /// and observes OSC 133 `C`/`D` on the registered non-blocking output channel.
+    pub async fn execute_in_session(
+        &self,
+        pty: &PtyManager,
+        session_id: &str,
+        request_id: &str,
+        command: &str,
+        expected_cwd: Option<&str>,
+    ) -> Result<CommandResult, SupervisorError> {
+        self.execute_in_session_with_timeout(
+            pty,
+            session_id,
+            request_id,
+            command,
+            expected_cwd,
+            self.step_timeout,
+        )
+        .await
+    }
+
+    async fn execute_in_session_with_timeout(
+        &self,
+        pty: &PtyManager,
+        session_id: &str,
+        request_id: &str,
+        command: &str,
+        expected_cwd: Option<&str>,
+        step_timeout: Duration,
+    ) -> Result<CommandResult, SupervisorError> {
+        // 1. Check optional expected cwd without injecting extra shell commands.
+        if let Some(expected) = expected_cwd {
+            let actual = pty
+                .get_cwd(session_id)
+                .await
+                .map_err(SupervisorError::Pty)?;
+            if !paths_match(expected, &actual) {
+                return Err(SupervisorError::CwdMismatch {
+                    session_id: session_id.to_string(),
+                    expected_cwd: expected.to_string(),
+                    actual_cwd: actual,
+                });
+            }
+        }
+
+        // 2. Acquire per-session serialization lock (reject concurrent execution immediately).
+        let interrupt_flag = Arc::new(AtomicBool::new(false));
+        {
+            let mut active = self.active_sessions.lock();
+            if !active.insert(session_id.to_string()) {
+                return Err(SupervisorError::SessionBusy {
+                    session_id: session_id.to_string(),
+                });
+            }
+            self.active_interrupts
+                .lock()
+                .insert(session_id.to_string(), Arc::clone(&interrupt_flag));
+        }
+        let _guard = ActiveSessionGuard {
+            session_id: session_id.to_string(),
+            active_sessions: Arc::clone(&self.active_sessions),
+            active_interrupts: Arc::clone(&self.active_interrupts),
+        };
+
+        // 3. Subscribe BEFORE writing so fast commands cannot finish before observation starts.
+        let mut rx = pty
+            .subscribe_output(session_id)
+            .await
+            .map_err(SupervisorError::Pty)?;
+
+        let started = Instant::now();
+        let payload = format!("{command}\n");
+        pty.write(session_id, &payload)
+            .await
+            .map_err(SupervisorError::Pty)?;
+
+        // 4. Observe OSC 133 C -> output -> D (first D after C completes in v1).
+        let mut parser = Osc133Parser::new();
+        let mut saw_start = false;
+        let mut raw_output = String::new();
+        let mut capture_truncated = false;
+        let mut deadline = tokio::time::Instant::now() + step_timeout;
+        let mut timed_out_and_interrupted = false;
+
+        loop {
+            match tokio::time::timeout_at(deadline, rx.recv()).await {
+                Ok(Some(chunk)) => {
+                    for seg in parser.push(&chunk) {
+                        match seg {
+                            Osc133Segment::Event(Osc133Event::CommandStart) => {
+                                saw_start = true;
+                                raw_output.clear();
+                                capture_truncated = false;
+                            }
+                            Osc133Segment::Event(Osc133Event::CommandEnd { exit_code }) => {
+                                if saw_start {
+                                    let interrupted = interrupt_flag.load(Ordering::SeqCst);
+                                    let status = classify_command_end(exit_code, interrupted);
+                                    let trust = if exit_code.is_some() {
+                                        TrustLevel::Confirmed
+                                    } else {
+                                        TrustLevel::Unknown
+                                    };
+                                    return Ok(build_command_result(
+                                        request_id,
+                                        status,
+                                        exit_code,
+                                        trust,
+                                        MeasurementProvenance::Osc,
+                                        &raw_output,
+                                        capture_truncated,
+                                        started.elapsed(),
+                                    ));
+                                }
+                            }
+                            Osc133Segment::Text(text) => {
+                                if saw_start {
+                                    append_capped(
+                                        &mut raw_output,
+                                        &text,
+                                        HISTORY_OUTPUT_MAX_BYTES,
+                                        &mut capture_truncated,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(None) => {
+                    // Channel closed unexpectedly (shell exited before D, §22 Step 7.4).
+                    return Ok(build_command_result(
+                        request_id,
+                        CommandState::Interrupted,
+                        None,
+                        TrustLevel::Unknown,
+                        MeasurementProvenance::OsExit,
+                        &raw_output,
+                        capture_truncated,
+                        started.elapsed(),
+                    ));
+                }
+                Err(_) => {
+                    if !timed_out_and_interrupted {
+                        timed_out_and_interrupted = true;
+                        interrupt_flag.store(true, Ordering::SeqCst);
+                        // Send Ctrl+C (ETX) without killing the shell (D-P7-04).
+                        let _ = pty.write(session_id, "\x03").await;
+                        deadline = tokio::time::Instant::now() + self.interrupt_grace;
+                    } else {
+                        // D did not arrive within grace window after interrupt -> Unknown, keep shell alive.
+                        return Ok(build_command_result(
+                            request_id,
+                            CommandState::Unknown,
+                            None,
+                            TrustLevel::Unknown,
+                            MeasurementProvenance::Osc,
+                            &raw_output,
+                            capture_truncated,
+                            started.elapsed(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Consumes a Phase 6 single-use approval ticket via `consume_issued_ticket_for_phase7_with_audit`
+    /// immediately before execution, then executes `permit.raw_command()` verbatim in `permit.cwd()`
+    /// through the unified Supervisor path and updates `run` (`CommandState`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_approved_step(
+        &self,
+        pty: &PtyManager,
+        run: &mut AgentRun,
+        approval_gate: &ApprovalGate,
+        registry: &mut ApprovalRegistry,
+        history_store: &HistoryStore,
+        ctx: &AgentNormalizationContext<'_>,
+        step_index: u32,
+        now_ms: i64,
+    ) -> Result<CommandResult, SupervisorError> {
+        if run.state() != AgentRunState::Running {
+            return Err(SupervisorError::RunNotRunning {
+                current: run.state(),
+            });
+        }
+        // Fail before burning a single-use ticket if the session is already busy.
+        if self.is_session_busy(run.session_id()).await {
+            return Err(SupervisorError::SessionBusy {
+                session_id: run.session_id().to_string(),
+            });
+        }
+
+        let binding = approval_gate
+            .find_binding(run.run_id(), run.plan_revision(), step_index)
+            .ok_or_else(|| SupervisorError::MissingApprovalBinding {
+                run_id: run.run_id().to_string(),
+                plan_revision: run.plan_revision(),
+                step_index,
+            })?;
+        let approval_id = binding.approval_id.clone();
+
+        let expected_raw_command = registry
+            .get(&approval_id)
+            .ok_or_else(|| ApprovalModelError::UnknownApprovalId {
+                approval_id: approval_id.clone(),
+            })?
+            .raw_command
+            .clone();
+
+        // Single-use ticket consumption happens once, immediately prior to execution.
+        let permit: Phase7ApprovedExecutionPermit = registry
+            .consume_issued_ticket_for_phase7_with_audit(
+                &approval_id,
+                run.run_id(),
+                step_index,
+                &expected_raw_command,
+                now_ms,
+                ctx,
+                Some(history_store),
+            )?;
+
+        let request_id = format!("{}:{}:approved:{}", run.run_id(), step_index, approval_id);
+        let result = self
+            .execute_in_session(
+                pty,
+                run.session_id(),
+                &request_id,
+                permit.raw_command(),
+                Some(permit.cwd()),
+            )
+            .await?;
+
+        apply_command_result_to_run(run, step_index, &result)?;
+        Ok(result)
+    }
+}
+
+/// Phase 4 `AgentSafeCommandExecutor` adapter backed by `ProcessSupervisor` (`D-P7-02`).
+///
+/// Accepts strictly `&AgentSafeCommand` (no raw-string execution path exists).
+pub struct SupervisorAgentSafeExecutor {
+    supervisor: Arc<ProcessSupervisor>,
+    pty: Arc<PtyManager>,
+}
+
+impl SupervisorAgentSafeExecutor {
+    pub fn new(supervisor: Arc<ProcessSupervisor>, pty: Arc<PtyManager>) -> Self {
+        Self { supervisor, pty }
+    }
+}
+
+impl AgentSafeCommandExecutor for SupervisorAgentSafeExecutor {
+    fn execute_agent_safe<'a>(
+        &'a self,
+        command: &'a AgentSafeCommand,
+        session_id: &'a str,
+        run_id: &'a str,
+        step_index: u32,
+        cwd: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<CommandResult, String>> {
+        Box::pin(async move {
+            let request_id = format!("{}:{}:safe", run_id, step_index);
+            // Execute the verified, absolute-path-normalized command verbatim (D-P0-06).
+            self.supervisor
+                .execute_in_session(
+                    &self.pty,
+                    session_id,
+                    &request_id,
+                    command.normalized_as_str(),
+                    cwd,
+                )
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_command_result(
+    request_id: &str,
+    status: CommandState,
+    exit_code: Option<i32>,
+    trust: TrustLevel,
+    provenance: MeasurementProvenance,
+    raw_output: &str,
+    capture_truncated: bool,
+    elapsed: Duration,
+) -> CommandResult {
+    let sanitized = sanitize_output_for_history(raw_output);
+    let duration_ms = u64::try_from(elapsed.as_millis()).ok();
+    CommandResult {
+        request_id: request_id.to_string(),
+        status,
+        exit_code,
+        trust,
+        provenance,
+        output_masked: sanitized.text,
+        output_truncated: sanitized.truncated || capture_truncated,
+        duration_ms,
+    }
+}
+
+fn append_capped(dst: &mut String, src: &str, max_bytes: usize, truncated: &mut bool) {
+    if dst.len() >= max_bytes {
+        if !src.is_empty() {
+            *truncated = true;
+        }
+        return;
+    }
+    let remaining = max_bytes - dst.len();
+    if src.len() <= remaining {
+        dst.push_str(src);
+    } else {
+        let cut = floor_char_boundary(src, remaining);
+        dst.push_str(&src[..cut]);
+        *truncated = true;
+    }
+}
+
+fn floor_char_boundary(s: &str, mut index: usize) -> usize {
+    if index >= s.len() {
+        return s.len();
+    }
+    while index > 0 && !s.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+fn paths_match(expected: &str, actual: &str) -> bool {
+    let norm = |p: &str| p.trim_end_matches('/').to_string();
+    match (
+        std::fs::canonicalize(Path::new(expected)),
+        std::fs::canonicalize(Path::new(actual)),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => norm(expected) == norm(actual),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::approval_gate::ApprovalSubmissionSpec;
+    use crate::agent::plan_manager::ManagedTaskPlan;
+    use crate::agent::run_state::RunTransitionReason;
+    use crate::agent::task_planner::{
+        PlanStatus, PlanStepStatus, PlannedStep, PlannedStepGate, StepLimitCheck, TaskPlan,
+    };
+    use crate::agent::types::SubagentRole;
+    use crate::agent_review::approval::ApprovalState;
+    use std::path::PathBuf;
+    use std::sync::atomic::AtomicU64;
+
+    struct TempWorkspace(PathBuf);
+
+    impl TempWorkspace {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "waddle_step7_4_{}_{}_{}",
+                label,
+                std::process::id(),
+                id
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+
+        fn path_str(&self) -> String {
+            self.0.to_string_lossy().into_owned()
+        }
+    }
+
+    impl Drop for TempWorkspace {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn make_step(step_index: u32, gate: PlannedStepGate) -> PlannedStep {
+        PlannedStep {
+            step_index,
+            role: SubagentRole::Execution,
+            objective: format!("step {}", step_index),
+            inputs: Vec::new(),
+            expected_output: "ok".to_string(),
+            evaluated_commands: Vec::new(),
+            gate,
+            status: PlanStepStatus::Pending,
+            gate_note: None,
+        }
+    }
+
+    fn make_plan(steps: Vec<PlannedStep>) -> TaskPlan {
+        let actual_steps = steps.len();
+        TaskPlan {
+            revision: 1,
+            goal_summary: "step 7.4 test".to_string(),
+            status: PlanStatus::Pending,
+            stop_reason: None,
+            step_limit: StepLimitCheck {
+                max_steps: 20,
+                actual_steps,
+                exceeded: false,
+            },
+            steps,
+        }
+    }
+
+    #[test]
+    fn osc133_parser_handles_split_chunks_exit_codes_missing_code_and_mixed_text() {
+        let mut p = Osc133Parser::new();
+
+        // Split OSC 133;C across chunks, preceded by OSC 133;A/B (ignored as events)
+        let s1 = p.push("prompt \x1b]133;A\x07\x1b]133;B\x07\x1b]13");
+        assert!(s1.iter().all(|seg| !matches!(seg, Osc133Segment::Event(_))));
+        let s2 = p.push("3;C\x07hel");
+        assert_eq!(
+            s2,
+            vec![
+                Osc133Segment::Event(Osc133Event::CommandStart),
+                Osc133Segment::Text("hel".to_string()),
+            ]
+        );
+
+        // Split OSC 133;D;42 terminated with ST (\x1b\\)
+        let s3 = p.push("lo\r\n\x1b]133;D;4");
+        assert_eq!(s3, vec![Osc133Segment::Text("lo\r\n".to_string())]);
+        let s4 = p.push("2\x1b\\after");
+        assert_eq!(
+            s4,
+            vec![
+                Osc133Segment::Event(Osc133Event::CommandEnd {
+                    exit_code: Some(42)
+                }),
+                Osc133Segment::Text("after".to_string()),
+            ]
+        );
+
+        // Fish-style C with parameters and D with missing exit code
+        let s5 = p.push("\x1b]133;C;cmdline_url=echo%20hi\x07ok\x1b]133;D\x07");
+        assert_eq!(
+            s5,
+            vec![
+                Osc133Segment::Event(Osc133Event::CommandStart),
+                Osc133Segment::Text("ok".to_string()),
+                Osc133Segment::Event(Osc133Event::CommandEnd { exit_code: None }),
+            ]
+        );
+
+        // D; without numeric code -> exit_code: None
+        let s6 = p.push("\x1b]133;D;\x07\x1b]133;D;abc\x07");
+        assert_eq!(
+            s6,
+            vec![
+                Osc133Segment::Event(Osc133Event::CommandEnd { exit_code: None }),
+                Osc133Segment::Event(Osc133Event::CommandEnd { exit_code: None }),
+            ]
+        );
+    }
+
+    #[test]
+    fn classify_command_end_distinguishes_interrupted_from_failed_130() {
+        assert_eq!(
+            classify_command_end(Some(0), false),
+            CommandState::Completed
+        );
+        assert_eq!(classify_command_end(Some(1), false), CommandState::Failed);
+        // D;130 WITHOUT interrupt_sent stays Failed
+        assert_eq!(classify_command_end(Some(130), false), CommandState::Failed);
+        // D;130 WITH interrupt_sent becomes Interrupted (D-P7-04)
+        assert_eq!(
+            classify_command_end(Some(130), true),
+            CommandState::Interrupted
+        );
+        // Missing exit code is always Unknown
+        assert_eq!(classify_command_end(None, false), CommandState::Unknown);
+        assert_eq!(classify_command_end(None, true), CommandState::Unknown);
+    }
+
+    #[tokio::test]
+    async fn real_pty_agent_safe_exit0_nonzero_serialization_and_timeout_survival() {
+        let ws = TempWorkspace::new("pty_safe");
+        let pty = Arc::new(PtyManager::new());
+        let si_mgr = crate::shell_integration::ShellIntegrationManager::with_base_dir(
+            ws.path().join("shell-integration"),
+        );
+        let info = pty
+            .create_pty_internal(
+                None,
+                crate::pty::PtyCreateOptions {
+                    rows: 24,
+                    cols: 80,
+                    cwd: Some(ws.path_str()),
+                    shell: Some("/bin/bash".to_string()),
+                },
+                &si_mgr,
+                crate::shell_integration::ShellIntegrationMode::Auto,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            info.shell_integration.state,
+            crate::shell_integration::ShellIntegrationState::Active,
+            "expected Active shell integration, got {:?}",
+            info.shell_integration
+        );
+        let supervisor = Arc::new(ProcessSupervisor::with_timeouts(
+            Duration::from_secs(10),
+            Duration::from_secs(3),
+        ));
+        supervisor
+            .wait_for_shell_prompt(&pty, &info.id, Duration::from_secs(5))
+            .await
+            .unwrap();
+
+        // 1. AgentSafe command exits 0 -> Completed and reflected into AgentRun
+        let safe_cmd = AgentSafeCommand::try_new("pwd", Some(ws.path())).unwrap();
+        let executor = SupervisorAgentSafeExecutor::new(Arc::clone(&supervisor), Arc::clone(&pty));
+        let mut run = AgentRun::new_default("run-74-safe", &info.id).unwrap();
+        run.transition(
+            AgentRunState::Planning,
+            RunTransitionReason::PlanningStarted,
+            1,
+        )
+        .unwrap();
+        run.transition(
+            AgentRunState::Running,
+            RunTransitionReason::AgentSafePlanReady,
+            2,
+        )
+        .unwrap();
+
+        let res0 = executor
+            .execute_agent_safe(&safe_cmd, &info.id, run.run_id(), 1, Some(&ws.path_str()))
+            .await
+            .unwrap();
+        assert_eq!(res0.status, CommandState::Completed);
+        assert_eq!(res0.exit_code, Some(0));
+        assert_eq!(res0.trust, TrustLevel::Confirmed);
+        assert_eq!(res0.provenance, MeasurementProvenance::Osc);
+        assert!(res0.output_masked.contains(&ws.path_str()));
+        apply_command_result_to_run(&mut run, 1, &res0).unwrap();
+        assert_eq!(run.step_states().get(&1), Some(&CommandState::Completed));
+        assert_eq!(run.total_steps_executed(), 1);
+
+        // 2. Non-zero exit (exit 1) -> Failed
+        let res1 = supervisor
+            .execute_in_session(&pty, &info.id, "req-nonzero", "false", Some(&ws.path_str()))
+            .await
+            .unwrap();
+        assert_eq!(res1.status, CommandState::Failed);
+        assert_eq!(res1.exit_code, Some(1));
+
+        // 3. Concurrency serialization: concurrent submission while busy fails with SessionBusy
+        let sup_timeout =
+            ProcessSupervisor::with_timeouts(Duration::from_millis(600), Duration::from_secs(3));
+        let pty_bg = Arc::clone(&pty);
+        let sup_bg = Arc::new(sup_timeout);
+        let sup_bg_task = Arc::clone(&sup_bg);
+        let sid_bg = info.id.clone();
+        let handle = tokio::spawn(async move {
+            sup_bg_task
+                .execute_in_session(&pty_bg, &sid_bg, "req-slow", "sleep 10", None)
+                .await
+        });
+
+        // Give the background task a moment to acquire the session lock.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let busy_err = sup_bg
+            .execute_in_session(&pty, &info.id, "req-concurrent", "pwd", None)
+            .await
+            .unwrap_err();
+        assert!(matches!(busy_err, SupervisorError::SessionBusy { .. }));
+
+        // Timeout sends Ctrl+C; depending on pty.rs interrupt chunk discard timing, D;130 yields
+        // Interrupted or (if swallowed in the discarded chunk) Unknown. Either way, shell survives!
+        let slow_res = handle.await.unwrap().unwrap();
+        assert!(
+            matches!(
+                slow_res.status,
+                CommandState::Interrupted | CommandState::Unknown
+            ),
+            "unexpected status after timeout interrupt: {:?}",
+            slow_res.status
+        );
+
+        // Wait briefly for prompt to settle after Ctrl+C if D;130 was swallowed, then run next command.
+        if slow_res.status == CommandState::Unknown {
+            let _ = sup_bg
+                .wait_for_shell_prompt(&pty, &info.id, Duration::from_secs(2))
+                .await;
+        }
+        let after = supervisor
+            .execute_in_session(&pty, &info.id, "req-after", "echo ALIVE", None)
+            .await
+            .unwrap();
+        assert_eq!(after.status, CommandState::Completed);
+        assert_eq!(after.exit_code, Some(0));
+        assert!(after.output_masked.contains("ALIVE"));
+
+        let _ = pty.close(&info.id).await;
+    }
+
+    #[tokio::test]
+    async fn approved_route_consumes_ticket_once_executes_and_blocks_double_consume() {
+        let ws = TempWorkspace::new("pty_approved");
+        let ctx = AgentNormalizationContext::from_workspace_path_opt(Some(ws.path()), true);
+        let pty = PtyManager::new();
+        let si_mgr = crate::shell_integration::ShellIntegrationManager::with_base_dir(
+            ws.path().join("shell-integration"),
+        );
+        let info = pty
+            .create_pty_internal(
+                None,
+                crate::pty::PtyCreateOptions {
+                    rows: 24,
+                    cols: 80,
+                    cwd: Some(ws.path_str()),
+                    shell: Some("/bin/bash".to_string()),
+                },
+                &si_mgr,
+                crate::shell_integration::ShellIntegrationMode::Auto,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            info.shell_integration.state,
+            crate::shell_integration::ShellIntegrationState::Active,
+            "expected Active shell integration, got {:?}",
+            info.shell_integration
+        );
+        let supervisor =
+            ProcessSupervisor::with_timeouts(Duration::from_secs(10), Duration::from_secs(3));
+        supervisor
+            .wait_for_shell_prompt(&pty, &info.id, Duration::from_secs(5))
+            .await
+            .unwrap();
+
+        let mut run = AgentRun::new_default("run-74-approved", &info.id).unwrap();
+        run.transition(
+            AgentRunState::Planning,
+            RunTransitionReason::PlanningStarted,
+            10,
+        )
+        .unwrap();
+        let mut mgr = ManagedTaskPlan::new();
+        mgr.adopt_plan(
+            &run,
+            make_plan(vec![make_step(
+                1,
+                PlannedStepGate::RequiresApprovalNotExecuted,
+            )]),
+        )
+        .unwrap();
+        mgr.apply_planning_transition(&mut run, 20).unwrap();
+
+        let mut registry = ApprovalRegistry::new();
+        let store = HistoryStore::open_in_memory().unwrap();
+        let mut gate = ApprovalGate::new();
+
+        gate.submit_step_approval(
+            &run,
+            &mgr,
+            &mut registry,
+            &store,
+            &ctx,
+            ApprovalSubmissionSpec {
+                step_index: 1,
+                approval_id: "apr-74-1".to_string(),
+                pane_id: None,
+                workspace_root: Some(ws.path_str()),
+                cwd: ws.path_str(),
+                raw_command: "printf APPROVED_OK".to_string(),
+                timeout_ms: Some(60_000),
+            },
+            1_000,
+        )
+        .unwrap();
+        registry
+            .approve_single_step_display_with_audit("apr-74-1", 1_100, None, &ctx, Some(&store))
+            .unwrap();
+        gate.apply_approval_outcome(&mut run, &mgr, &registry, 1_200)
+            .unwrap();
+        assert_eq!(run.state(), AgentRunState::Running);
+
+        // Consume once -> execute -> Consumed state recorded in Phase 6 + Completed in AgentRun
+        let res = supervisor
+            .execute_approved_step(&pty, &mut run, &gate, &mut registry, &store, &ctx, 1, 1_300)
+            .await
+            .unwrap();
+        assert_eq!(res.status, CommandState::Completed);
+        assert_eq!(res.exit_code, Some(0));
+        assert!(res.output_masked.contains("APPROVED_OK"));
+        assert_eq!(run.step_states().get(&1), Some(&CommandState::Completed));
+        assert_eq!(
+            registry.get("apr-74-1").unwrap().state,
+            ApprovalState::Consumed
+        );
+
+        // Second attempt must fail without executing (Phase 6 prevents double consumption)
+        let err = supervisor
+            .execute_approved_step(&pty, &mut run, &gate, &mut registry, &store, &ctx, 1, 1_400)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SupervisorError::ApprovalConsume(_)));
+
+        let _ = pty.close(&info.id).await;
+    }
+}
