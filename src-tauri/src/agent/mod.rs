@@ -1,4 +1,5 @@
 pub mod analysis;
+pub mod approval_gate;
 pub mod context;
 pub mod delegation;
 pub mod investigation;
@@ -20,6 +21,10 @@ pub use analysis::{
     CompressionMetadata, TerminalOutputEntry,
 };
 
+pub use approval_gate::{
+    ApprovalGate, ApprovalGateError, ApprovalGateReadiness, ApprovalStepBinding,
+    ApprovalSubmissionSpec,
+};
 pub use context::{
     assemble_agent_context, load_history_context_for_agent, resolve_model_context_info_or_fallback,
     AgentContextInput, AgentStepLogContext, AgentStepSummaryContext, AssembledAgentContext,
