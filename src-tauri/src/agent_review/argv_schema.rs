@@ -1335,6 +1335,7 @@ fn validate_git_rev_parse(args: &[String]) -> Result<(), (String, &'static str)>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent_review::normalization::TestTrustedBinEnv;
     use crate::command_policy::{AgentPolicyAction, CommandPolicy, AGENT_SAFE_INITIAL_ALLOWLIST};
 
     #[test]
@@ -1354,6 +1355,8 @@ mod tests {
 
     #[test]
     fn test_step6_3_per_command_argv_schemas_accept_valid_and_reject_dangerous_or_unknown() {
+        let bin_env = TestTrustedBinEnv::new(AGENT_SAFE_INITIAL_ALLOWLIST);
+        let ctx = bin_env.normalization_context();
         let safe_cases = [
             "ls -la",
             "ls --color=never --sort=time -lh",
@@ -1381,7 +1384,7 @@ mod tests {
             "git rev-parse --abbrev-ref HEAD",
         ];
         for cmd in safe_cases {
-            let eval = CommandPolicy::evaluate_for_agent(cmd, None);
+            let eval = CommandPolicy::evaluate_for_agent_with_context(cmd, &ctx);
             assert_eq!(
                 eval.action,
                 AgentPolicyAction::AgentSafe,
@@ -1455,7 +1458,7 @@ mod tests {
             "ls --color=",
         ];
         for cmd in review_cases {
-            let eval = CommandPolicy::evaluate_for_agent(cmd, None);
+            let eval = CommandPolicy::evaluate_for_agent_with_context(cmd, &ctx);
             assert_eq!(
                 eval.action,
                 AgentPolicyAction::AgentReview,
@@ -1473,7 +1476,7 @@ mod tests {
             "git clean -fdx",
         ];
         for cmd in block_cases {
-            let eval = CommandPolicy::evaluate_for_agent(cmd, None);
+            let eval = CommandPolicy::evaluate_for_agent_with_context(cmd, &ctx);
             assert_eq!(
                 eval.action,
                 AgentPolicyAction::AgentBlock,

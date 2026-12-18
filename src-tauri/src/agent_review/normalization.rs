@@ -2564,6 +2564,66 @@ pub fn read_verified_workspace_directory_nofollow(
     }
 }
 
+/// Isolated temporary trusted-bin fixture for unit tests so policy/grammar/argv-schema
+/// verification does not depend on host-installed packages or distro binary layout.
+#[cfg(test)]
+pub(crate) struct TestTrustedBinEnv {
+    base: PathBuf,
+    sys_bin: PathBuf,
+}
+
+#[cfg(test)]
+impl TestTrustedBinEnv {
+    pub fn new(allowlist: &[&str]) -> Self {
+        let base = std::env::temp_dir().join(format!(
+            "waddle_test_sysbin_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let sys_bin = base.join("sysbin");
+        std::fs::create_dir_all(&sys_bin).expect("create test sysbin dir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod test base dir");
+            std::fs::set_permissions(&sys_bin, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod test sysbin dir");
+        }
+        for cmd in allowlist {
+            let bin_path = sys_bin.join(cmd);
+            std::fs::write(&bin_path, "#!/bin/sh\nexit 0\n").expect("write test stub bin");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&bin_path, std::fs::Permissions::from_mode(0o755))
+                    .expect("chmod test stub bin");
+            }
+        }
+        Self { base, sys_bin }
+    }
+
+    pub fn normalization_context(&self) -> AgentNormalizationContext<'_> {
+        AgentNormalizationContext {
+            workspace_anchor: None,
+            workspace_root: None,
+            cwd_anchor: None,
+            cwd: None,
+            exec_config: ExecutableResolutionConfig::with_overrides(
+                vec![self.sys_bin.clone()],
+                Some(self.sys_bin.display().to_string()),
+                false,
+            ),
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestTrustedBinEnv {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.base);
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -2645,7 +2705,19 @@ mod tests {
         );
 
         // 2b. Git hook PATH (/usr/lib/git-core ahead of /usr/bin) resolves cleanly to /usr/bin/git
-        if Path::new("/usr/lib/git-core/git").exists() && Path::new("/usr/bin/git").is_file() {
+        // when /usr/lib/git-core/git is a symlink or hardlink alias of /usr/bin/git; on distros
+        // where they are distinct regular-file inodes (e.g. Ubuntu 24.04), fail-closed AgentReview applies.
+        let git_core_git = Path::new("/usr/lib/git-core/git");
+        let usr_bin_git = Path::new("/usr/bin/git");
+        if git_core_git.exists() && usr_bin_git.is_file() {
+            let is_alias = std::fs::canonicalize(git_core_git)
+                .ok()
+                .zip(std::fs::canonicalize(usr_bin_git).ok())
+                .is_some_and(|(a, b)| a == b)
+                || std::fs::symlink_metadata(git_core_git)
+                    .ok()
+                    .zip(std::fs::symlink_metadata(usr_bin_git).ok())
+                    .is_some_and(|(a, b)| a.dev() == b.dev() && a.ino() == b.ino());
             let git_hook_cfg = ExecutableResolutionConfig::with_overrides(
                 vec![PathBuf::from("/usr/bin"), PathBuf::from("/bin")],
                 Some("/usr/lib/git-core:/usr/bin".to_string()),
@@ -2660,19 +2732,27 @@ mod tests {
             };
             let git_eval =
                 CommandPolicy::evaluate_for_agent_with_context("git status", &git_hook_ctx);
-            assert_eq!(git_eval.action, AgentPolicyAction::AgentSafe);
-            assert_eq!(
-                git_eval.normalized_command.as_deref(),
-                Some("/usr/bin/git status")
-            );
-            assert_eq!(
-                git_eval
-                    .normalized_executable
-                    .as_ref()
-                    .unwrap()
-                    .resolved_path,
-                PathBuf::from("/usr/bin/git")
-            );
+            if is_alias {
+                assert_eq!(git_eval.action, AgentPolicyAction::AgentSafe);
+                assert_eq!(
+                    git_eval.normalized_command.as_deref(),
+                    Some("/usr/bin/git status")
+                );
+                assert_eq!(
+                    git_eval
+                        .normalized_executable
+                        .as_ref()
+                        .unwrap()
+                        .resolved_path,
+                    PathBuf::from("/usr/bin/git")
+                );
+            } else {
+                assert_eq!(git_eval.action, AgentPolicyAction::AgentReview);
+                assert_eq!(
+                    git_eval.matched_pattern.as_deref(),
+                    Some("path_hijack_detected")
+                );
+            }
         }
 
         // 3. Shell-only builtins excluded (D-P0-06)
