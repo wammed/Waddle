@@ -967,8 +967,9 @@ impl AgentRun {
         if let RunTransitionReason::ReplanRequested { new_revision, .. } = &reason {
             self.plan_revision = *new_revision;
             self.replans_used = self.replans_used.saturating_add(1);
-            // Reset only per-revision step states; cumulative total_steps_executed is preserved (D-P4-04).
-            self.step_states.clear();
+            // Preserve already-terminal step records across replans (Step 7.2); drop only non-terminal
+            // tail entries. Cumulative total_steps_executed is preserved (D-P4-04).
+            self.step_states.retain(|_, s| s.is_terminal());
         }
         if let RunTransitionReason::ShellExitedUnexpectedly {
             active_step_index: Some(idx),

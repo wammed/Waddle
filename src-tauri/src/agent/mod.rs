@@ -2,6 +2,7 @@ pub mod analysis;
 pub mod context;
 pub mod delegation;
 pub mod investigation;
+pub mod plan_manager;
 pub mod request_analysis;
 pub mod result_aggregation;
 pub mod review;
@@ -35,6 +36,12 @@ pub use investigation::{
     AgentSafeCommandExecutor, CollectedReadOnlyArtifact, InvestigationEvidenceItem,
     InvestigationInput, InvestigationModelOutput, InvestigationResult,
     MAX_INVESTIGATION_DIR_ENTRIES, MAX_INVESTIGATION_EXCERPT_CHARS, MAX_INVESTIGATION_FILE_BYTES,
+};
+pub use plan_manager::{
+    approval_required_step_indices, blocked_step_indices, derive_planning_transition,
+    map_command_state_to_plan_step_status, map_plan_step_status_to_command_state,
+    validate_plan_for_run, ManagedTaskPlan, NextStepResolution, PlanApprovalRequirement,
+    PlanBindingError,
 };
 pub use request_analysis::{
     analyze_request, request_analysis_json_schema, validate_request_analysis_output,
