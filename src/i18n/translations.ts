@@ -232,6 +232,47 @@ export interface Translations {
         timed_out: string;
       };
     };
+    agentRun: {
+      title: string;
+      description: string;
+      requestPlaceholder: string;
+      startBtn: string;
+      startingBtn: string;
+      refreshBtn: string;
+      resumeBtn: string;
+      resumingBtn: string;
+      cancelBtn: string;
+      cancellingBtn: string;
+      cancelRequestedBadge: string;
+      approvalGuideHint: string;
+      deferredBadge: string;
+      sessionLockedBadge: string;
+      goalLabel: string;
+      progressLabel: (executed: number, total: number) => string;
+      replansLabel: (count: number) => string;
+      revisionLabel: (rev: number) => string;
+      stepsTitle: string;
+      noStepsYet: string;
+      noOutput: string;
+      resultTitle: string;
+      reasonLabel: string;
+      errorLabel: string;
+      summarizeBtn: string;
+      summarizingBtn: string;
+      summaryTitle: string;
+      summaryAuxiliaryNote: string;
+      summaryFailed: string;
+      stateLabels: {
+        created: string;
+        planning: string;
+        awaiting_approval: string;
+        running: string;
+        reviewing: string;
+        completed: string;
+        failed: string;
+        cancelled: string;
+      };
+    };
     pipelineTab: {
       title: string;
       description: string;
@@ -750,6 +791,49 @@ export const translations: Record<Language, Translations> = {
           consumed: 'Ticket Consumed (Non-reusable)',
           denied: 'Denied (Unexecuted)',
           timed_out: 'Timed Out (Unexecuted)',
+        },
+      },
+      agentRun: {
+        title: 'Agent Run',
+        description:
+          'Start and track the current autonomous run from plan to final structured result.',
+        requestPlaceholder: 'Describe the task for Waddle Dock Agent to plan and run...',
+        startBtn: 'Start Run',
+        startingBtn: 'Starting...',
+        refreshBtn: 'Refresh Run',
+        resumeBtn: 'Resume Run',
+        resumingBtn: 'Resuming...',
+        cancelBtn: 'Cancel Run',
+        cancellingBtn: 'Requesting...',
+        cancelRequestedBadge: 'Cancel Requested',
+        approvalGuideHint:
+          'Approve or deny pending steps in the approval list below, then click Resume Run.',
+        deferredBadge: 'Execution Deferred (had_execution_deferred)',
+        sessionLockedBadge: 'Session Locked (session_locked)',
+        goalLabel: 'Goal',
+        progressLabel: (executed: number, total: number) => `Steps: ${executed}/${total}`,
+        replansLabel: (count: number) => `Replans: ${count}`,
+        revisionLabel: (rev: number) => `Rev ${rev}`,
+        stepsTitle: 'Plan Steps',
+        noStepsYet: 'No planned steps yet.',
+        noOutput: 'No masked output captured.',
+        resultTitle: 'Final Result (Authoritative Snapshot)',
+        reasonLabel: 'Reason',
+        errorLabel: 'Error',
+        summarizeBtn: 'Summarize Result',
+        summarizingBtn: 'Summarizing...',
+        summaryTitle: 'Natural-Language Summary',
+        summaryAuxiliaryNote: 'Auxiliary view only — the structured snapshot above is authoritative.',
+        summaryFailed: 'Failed to generate auxiliary summary.',
+        stateLabels: {
+          created: 'Created',
+          planning: 'Planning',
+          awaiting_approval: 'Awaiting Approval',
+          running: 'Running',
+          reviewing: 'Reviewing',
+          completed: 'Completed',
+          failed: 'Failed',
+          cancelled: 'Cancelled',
         },
       },
       pipelineTab: {
@@ -1285,6 +1369,49 @@ export const translations: Record<Language, Translations> = {
           timed_out: 'Timed Out (Unexecuted)',
         },
       },
+      agentRun: {
+        title: 'Agent Run',
+        description:
+          'Start and track the current autonomous run from plan to final structured result.',
+        requestPlaceholder: 'Describe the task for Waddle Dock Agent to plan and run...',
+        startBtn: 'Start Run',
+        startingBtn: 'Starting...',
+        refreshBtn: 'Refresh Run',
+        resumeBtn: 'Resume Run',
+        resumingBtn: 'Resuming...',
+        cancelBtn: 'Cancel Run',
+        cancellingBtn: 'Requesting...',
+        cancelRequestedBadge: 'Cancel Requested',
+        approvalGuideHint:
+          'Approve or deny pending steps in the approval list below, then click Resume Run.',
+        deferredBadge: 'Execution Deferred (had_execution_deferred)',
+        sessionLockedBadge: 'Session Locked (session_locked)',
+        goalLabel: 'Goal',
+        progressLabel: (executed: number, total: number) => `Steps: ${executed}/${total}`,
+        replansLabel: (count: number) => `Replans: ${count}`,
+        revisionLabel: (rev: number) => `Rev ${rev}`,
+        stepsTitle: 'Plan Steps',
+        noStepsYet: 'No planned steps yet.',
+        noOutput: 'No masked output captured.',
+        resultTitle: 'Final Result (Authoritative Snapshot)',
+        reasonLabel: 'Reason',
+        errorLabel: 'Error',
+        summarizeBtn: 'Summarize Result',
+        summarizingBtn: 'Summarizing...',
+        summaryTitle: 'Natural-Language Summary',
+        summaryAuxiliaryNote: 'Auxiliary view only — the structured snapshot above is authoritative.',
+        summaryFailed: 'Failed to generate auxiliary summary.',
+        stateLabels: {
+          created: 'Created',
+          planning: 'Planning',
+          awaiting_approval: 'Awaiting Approval',
+          running: 'Running',
+          reviewing: 'Reviewing',
+          completed: 'Completed',
+          failed: 'Failed',
+          cancelled: 'Cancelled',
+        },
+      },
       pipelineTab: {
         title: 'Multi-Step Pipelines',
         description:
@@ -1816,6 +1943,49 @@ export const translations: Record<Language, Translations> = {
           consumed: 'チケット消費済み（再利用不可）',
           denied: '拒否済み（未実行）',
           timed_out: 'タイムアウト（未実行）',
+        },
+      },
+      agentRun: {
+        title: 'Agent 実行（開始〜結果）',
+        description:
+          '現在の Agent run を開始し、計画・進行・承認待ち・最終結果を構造化スナップショットで確認します。',
+        requestPlaceholder: 'Agent に依頼するタスクを入力...',
+        startBtn: 'Run を開始',
+        startingBtn: '開始中...',
+        refreshBtn: '状態更新',
+        resumeBtn: '再開',
+        resumingBtn: '再開中...',
+        cancelBtn: 'キャンセル',
+        cancellingBtn: '要求中...',
+        cancelRequestedBadge: 'キャンセル要求中',
+        approvalGuideHint:
+          '承認待ちのステップは下の承認一覧で承認／拒否してから「再開」を押してください。',
+        deferredBadge: '実行保留あり (had_execution_deferred)',
+        sessionLockedBadge: 'セッションロック中 (session_locked)',
+        goalLabel: '目標',
+        progressLabel: (executed: number, total: number) => `実行済み: ${executed}/${total}`,
+        replansLabel: (count: number) => `再計画: ${count}`,
+        revisionLabel: (rev: number) => `計画 Rev ${rev}`,
+        stepsTitle: '計画ステップ',
+        noStepsYet: '計画ステップはまだありません。',
+        noOutput: '記録されたマスク済み出力はありません。',
+        resultTitle: '最終結果（正本スナップショット）',
+        reasonLabel: '終了理由',
+        errorLabel: 'エラー詳細',
+        summarizeBtn: '結果を要約',
+        summarizingBtn: '要約生成中...',
+        summaryTitle: '自然言語要約（補助表示）',
+        summaryAuxiliaryNote: '補助表示のみ — 上部の構造化スナップショットが正本です。',
+        summaryFailed: '補助要約の生成に失敗しました。',
+        stateLabels: {
+          created: '作成済み',
+          planning: '計画中',
+          awaiting_approval: '承認待ち',
+          running: '実行中',
+          reviewing: '確認中',
+          completed: '完了',
+          failed: '失敗',
+          cancelled: 'キャンセル',
         },
       },
       pipelineTab: {

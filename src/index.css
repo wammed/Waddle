@@ -1575,6 +1575,315 @@ body, html {
   gap: 4px;
 }
 
+/* Phase 8 Step 8.3: Agent Tab container + AgentRunPanel (above AgentApprovalPanel) */
+.agent-tab-container {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.agent-tab-container .agent-approval-panel {
+  flex: 0 0 auto;
+  overflow-y: visible;
+  border-top: 1px solid var(--border);
+}
+
+.agent-run-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  flex-shrink: 0;
+}
+
+.agent-run-start-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.agent-run-textarea {
+  width: 100%;
+  resize: vertical;
+  min-height: 48px;
+  max-height: 140px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-main);
+  color: var(--fg-main);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  line-height: 1.45;
+  outline: none;
+}
+
+.agent-run-textarea:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 8px var(--accent-glow);
+}
+
+.agent-run-form-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.agent-run-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-tertiary);
+}
+
+.agent-run-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.agent-run-state-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  border: 1px solid var(--border);
+}
+
+.agent-run-state-badge.tone-safe {
+  color: var(--policy-safe-fg);
+  background: var(--policy-safe-bg);
+  border-color: var(--policy-safe-border);
+}
+
+.agent-run-state-badge.tone-review {
+  color: var(--policy-review-fg);
+  background: var(--policy-review-bg);
+  border-color: var(--policy-review-border);
+}
+
+.agent-run-state-badge.tone-block {
+  color: var(--policy-block-fg);
+  background: var(--policy-block-bg);
+  border-color: var(--policy-block-border);
+}
+
+.agent-run-state-badge.tone-active {
+  color: var(--accent);
+  background: rgba(var(--accent-rgb), 0.14);
+  border-color: rgba(var(--accent-rgb), 0.45);
+}
+
+.agent-run-state-badge.tone-neutral {
+  color: var(--fg-muted);
+  background: rgba(255, 255, 255, 0.06);
+  border-color: var(--border);
+}
+
+.agent-run-id {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--fg-dim);
+  word-break: break-all;
+}
+
+.agent-run-goal {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.agent-run-metrics {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 11px;
+  font-family: var(--font-mono);
+  color: var(--fg-muted);
+}
+
+.agent-run-flags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.agent-run-flag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.agent-run-flag.warning {
+  color: var(--policy-review-fg);
+  background: var(--policy-review-bg);
+  border: 1px solid var(--policy-review-border);
+}
+
+.agent-run-flag.locked {
+  color: #fca5a5;
+  background: rgba(244, 63, 94, 0.14);
+  border: 1px solid rgba(244, 63, 94, 0.4);
+}
+
+.agent-run-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.agent-run-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.agent-run-step-index {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--fg-dim);
+  flex-shrink: 0;
+}
+
+.agent-run-step-objective {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11.5px;
+}
+
+.agent-run-gate-badge {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 4px;
+  flex-shrink: 0;
+  border: 1px solid var(--border);
+}
+
+.agent-run-gate-badge.tone-safe {
+  color: var(--policy-safe-fg);
+  background: var(--policy-safe-bg);
+  border-color: var(--policy-safe-border);
+}
+
+.agent-run-gate-badge.tone-review {
+  color: var(--policy-review-fg);
+  background: var(--policy-review-bg);
+  border-color: var(--policy-review-border);
+}
+
+.agent-run-gate-badge.tone-block {
+  color: var(--policy-block-fg);
+  background: var(--policy-block-bg);
+  border-color: var(--policy-block-border);
+}
+
+.agent-run-gate-badge.tone-neutral {
+  color: var(--fg-muted);
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.agent-run-step-cmd-state {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--fg-muted);
+  flex-shrink: 0;
+}
+
+.agent-run-step-exit {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.agent-run-step-exit.ok {
+  color: var(--policy-safe-fg);
+}
+
+.agent-run-step-exit.err {
+  color: var(--policy-block-fg);
+}
+
+.agent-run-step-detail {
+  padding: 6px 8px 8px;
+  border-top: 1px solid var(--border);
+}
+
+.agent-run-result {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.agent-run-terminal-error {
+  color: #fda4af;
+  word-break: break-word;
+}
+
+.agent-run-summary-actions {
+  display: flex;
+  gap: 6px;
+  padding-top: 2px;
+}
+
+.agent-run-summary-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px;
+  border-radius: 4px;
+  border: 1px dashed rgba(var(--accent-rgb), 0.35);
+  background: rgba(0, 0, 0, 0.25);
+}
+
+.agent-run-summary-header {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.agent-run-summary-note {
+  font-size: 10px;
+  color: var(--fg-dim);
+}
+
+.agent-run-summary-text {
+  margin: 0;
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--fg-main);
+}
+
+.agent-run-summary-error {
+  font-size: 11px;
+  color: #fda4af;
+}
+
 /* Phase 6 Step 6.6: Strict Per-Step Agent Approval Panel (inside 430px Copilot panel) */
 .agent-approval-panel {
   display: flex;

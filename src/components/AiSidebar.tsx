@@ -28,6 +28,8 @@ import { DangerousCommandModal } from './DangerousCommandModal';
 import { maskSecrets } from '../services/secretMasker';
 import { HistoryPanelTab } from './HistoryPanelTab';
 import { AgentApprovalPanel } from './AgentApprovalPanel';
+import { AgentRunPanel } from './AgentRunPanel';
+import type { AgentRunSnapshot } from '../services/tauriApi';
 import {
   ChatMode,
   CommandSuggestionCard,
@@ -51,6 +53,7 @@ export interface AiSidebarProps {
   onDiagnoseRecord?: (record: ExecutionRecord) => void;
   aiConfig?: AppConfig['ai'];
   initialAgentSnapshot?: AgentApprovalSnapshot;
+  initialAgentRunSnapshot?: AgentRunSnapshot | null;
   initialChatMode?: ChatMode;
   initialMessages?: ChatMessage[];
   initialProjectRules?: ProjectRulesInfo | null;
@@ -69,6 +72,7 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({
   onDiagnoseRecord,
   aiConfig,
   initialAgentSnapshot,
+  initialAgentRunSnapshot,
   initialChatMode,
   initialMessages,
   initialProjectRules,
@@ -704,11 +708,19 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({
       )}
 
       {currentTab === 'agent' && (
-        <AgentApprovalPanel
-          cwd={context.cwd}
-          activeSessionId={activeSessionId}
-          initialSnapshot={initialAgentSnapshot}
-        />
+        <div className="agent-tab-container">
+          <AgentRunPanel
+            cwd={context.cwd}
+            context={context}
+            aiConfig={aiConfig}
+            initialSnapshot={initialAgentRunSnapshot}
+          />
+          <AgentApprovalPanel
+            cwd={context.cwd}
+            activeSessionId={activeSessionId}
+            initialSnapshot={initialAgentSnapshot}
+          />
+        </div>
       )}
 
       {currentTab === 'pipeline' && (
