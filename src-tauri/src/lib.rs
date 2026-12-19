@@ -17,6 +17,12 @@ pub mod shell_integration;
 pub mod system;
 pub mod watchdog;
 
+use agent::{
+    analyze_request, create_task_plan, AgentCancelRunResponse, AgentModelRouting, AgentRun,
+    AgentRunEventPayload, AgentRunRegistry, AgentRunSnapshot, AgentStartRunRequest,
+    AgentStartRunResponse, DelegationConfig, MilestoneEventSink, RequestAnalysisInput,
+    RunDriverSource, TaskPlannerInput,
+};
 use agent_review::{
     AgentApprovalSnapshot, AgentApprovalSubmitResult, AgentNormalizationContext,
     ApprovalDisplayInfo, ApprovalRegistry, ApprovalRequestParams,
@@ -37,6 +43,7 @@ use history_store::{
 use project_rules::{load_project_rules_info, ProjectRulesInfo};
 use pty::{PtyCreateOptions, PtyManager, PtySessionInfo};
 use shell_integration::{ShellIntegrationManager, ShellIntegrationStatus};
+use std::sync::Arc;
 use tauri::{AppHandle, Emitter, State};
 use watchdog::{
     record_watchdog_diagnosis_failure_audit, WatchdogDiagnosisFailure,
@@ -56,14 +63,15 @@ pub use git_ops::*;
 pub use system::*;
 
 pub struct AppState {
-    pub pty_manager: PtyManager,
+    pub pty_manager: Arc<PtyManager>,
     pub config_manager: ConfigManager,
     pub ai_credential_store: ai_backend::AiCredentialStore,
-    pub ai_capability_registry: ai_backend::CapabilityRegistry,
+    pub ai_capability_registry: Arc<ai_backend::CapabilityRegistry>,
     pub shell_integration_manager: ShellIntegrationManager,
-    pub history_store: HistoryStore,
+    pub history_store: Arc<HistoryStore>,
     pub watchdog_service: WatchdogService,
-    pub approval_registry: std::sync::Mutex<ApprovalRegistry>,
+    pub approval_registry: Arc<tokio::sync::Mutex<ApprovalRegistry>>,
+    pub agent_run_registry: AgentRunRegistry,
 }
 
 // --- PTY Commands ---
@@ -723,7 +731,7 @@ fn watchdog_get_metrics(state: State<'_, AppState>) -> WatchdogSuppressionMetric
 
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
-fn agent_create_approval_request(
+async fn agent_create_approval_request(
     state: State<'_, AppState>,
     approval_id: String,
     run_id: String,
@@ -747,10 +755,7 @@ fn agent_create_approval_request(
         Some(cwd_path),
         false,
     );
-    let mut registry = state
-        .approval_registry
-        .lock()
-        .map_err(|_| "Approval registry lock poisoned".to_string())?;
+    let mut registry = state.approval_registry.lock().await;
     registry
         .submit_step_command_with_audit(
             ApprovalRequestParams {
@@ -772,22 +777,19 @@ fn agent_create_approval_request(
 }
 
 #[tauri::command]
-fn agent_list_approval_items(
+async fn agent_list_approval_items(
     state: State<'_, AppState>,
     run_id: Option<String>,
 ) -> Result<AgentApprovalSnapshot, String> {
     let now_ms = current_epoch_ms();
-    let mut registry = state
-        .approval_registry
-        .lock()
-        .map_err(|_| "Approval registry lock poisoned".to_string())?;
+    let mut registry = state.approval_registry.lock().await;
     registry
         .list_snapshot_with_audit(now_ms, run_id.as_deref(), Some(&state.history_store))
         .map_err(|e| format!("{:?}", e))
 }
 
 #[tauri::command]
-fn agent_approve_approval_request(
+async fn agent_approve_approval_request(
     state: State<'_, AppState>,
     approval_id: String,
     note: Option<String>,
@@ -799,10 +801,7 @@ fn agent_approve_approval_request(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(std::path::PathBuf::from);
-    let mut registry = state
-        .approval_registry
-        .lock()
-        .map_err(|_| "Approval registry lock poisoned".to_string())?;
+    let mut registry = state.approval_registry.lock().await;
     let cwd_owned = registry
         .get(&approval_id)
         .map(|r| r.cwd.clone())
@@ -822,19 +821,223 @@ fn agent_approve_approval_request(
 }
 
 #[tauri::command]
-fn agent_deny_approval_request(
+async fn agent_deny_approval_request(
     state: State<'_, AppState>,
     approval_id: String,
     note: Option<String>,
 ) -> Result<ApprovalDisplayInfo, String> {
     let now_ms = current_epoch_ms();
-    let mut registry = state
-        .approval_registry
-        .lock()
-        .map_err(|_| "Approval registry lock poisoned".to_string())?;
+    let mut registry = state.approval_registry.lock().await;
     registry
         .deny_single_step_display_with_audit(&approval_id, now_ms, note, Some(&state.history_store))
         .map_err(|e| format!("{:?}", e))
+}
+
+// --- Phase 8 (Step 8.0 / D-P8-02): Agent Run IPC Commands ---
+
+fn agent_milestone_sink(app: AppHandle) -> MilestoneEventSink {
+    Arc::new(move |event_name: &str, run_id: &str| {
+        let _ = app.emit(
+            event_name,
+            AgentRunEventPayload {
+                run_id: run_id.to_string(),
+            },
+        );
+    })
+}
+
+fn normalize_opt_string(raw: Option<String>) -> Option<String> {
+    raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+#[tauri::command]
+async fn agent_start_run(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: AgentStartRunRequest,
+) -> Result<AgentStartRunResponse, String> {
+    let trimmed_request = request.user_request.trim().to_string();
+    if trimmed_request.is_empty() {
+        return Err("user_request must not be empty".to_string());
+    }
+
+    let cfg = state.config_manager.load();
+    let (backend_box, model) = resolve_active_ai_backend_raw(&state, &cfg.ai)
+        .await
+        .map_err(|err| ai_backend::to_user_error(&err).message)?;
+    let routing = AgentModelRouting::single_model(backend_box.kind(), model);
+    let backend: Arc<dyn ai_backend::AiBackend> = Arc::from(backend_box);
+
+    let run_id = format!("run_{}", uuid::Uuid::new_v4().simple());
+    let now_ms = current_epoch_ms();
+    let workspace_root = normalize_opt_string(request.workspace_root);
+    let cwd = normalize_opt_string(request.cwd).or_else(|| workspace_root.clone());
+    let shell = normalize_opt_string(request.shell)
+        .or_else(|| normalize_opt_string(cfg.terminal.shell.clone()));
+
+    // D-B3: provision a dedicated PTY pane bound uniquely to this run via AppHandle.
+    let temp_run = AgentRun::new_default(run_id.clone(), "pending").map_err(|e| e.to_string())?;
+    let provisioned = {
+        let mut ctx_snapshot = state.agent_run_registry.contexts().lock().clone();
+        let res = ctx_snapshot
+            .provision_for_run(
+                state.pty_manager.as_ref(),
+                app.clone(),
+                &temp_run,
+                PtyCreateOptions {
+                    rows: 24,
+                    cols: 80,
+                    cwd: cwd.clone(),
+                    shell: shell.clone(),
+                },
+                &state.shell_integration_manager,
+                cfg.terminal.shell_integration,
+                now_ms,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        *state.agent_run_registry.contexts().lock() = ctx_snapshot;
+        res
+    };
+    let session_id = provisioned.session_id;
+
+    let mut analysis_input = RequestAnalysisInput::new(trimmed_request.clone(), session_id.clone());
+    analysis_input.workspace_root = workspace_root.clone();
+    analysis_input.cwd = cwd.clone();
+    analysis_input.shell = shell.clone();
+    analysis_input.history_context = state.history_store.query_ai_context(&session_id, None).ok();
+
+    let request_analysis = match analyze_request(
+        backend.as_ref(),
+        state.ai_capability_registry.as_ref(),
+        &routing,
+        &analysis_input,
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            let _ = state.pty_manager.close(&session_id).await;
+            return Err(ai_backend::to_user_error(&err).message);
+        }
+    };
+
+    let mut planner_input = TaskPlannerInput::from_analysis(
+        trimmed_request.clone(),
+        request_analysis.clone(),
+        session_id.clone(),
+    );
+    planner_input.workspace_root = workspace_root.clone();
+    planner_input.cwd = cwd.clone();
+    planner_input.shell = shell.clone();
+    planner_input.history_context = analysis_input.history_context.clone();
+
+    let plan_result = match create_task_plan(
+        backend.as_ref(),
+        state.ai_capability_registry.as_ref(),
+        &routing,
+        &planner_input,
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            let _ = state.pty_manager.close(&session_id).await;
+            return Err(ai_backend::to_user_error(&err).message);
+        }
+    };
+
+    let approval_cwd = cwd.clone().unwrap_or_else(|| ".".to_string());
+    let approval_specs = AgentRunRegistry::build_approval_specs(
+        &run_id,
+        &plan_result.plan,
+        workspace_root.as_deref(),
+        &approval_cwd,
+    );
+    let driver_source = RunDriverSource::LiveBackend {
+        backend,
+        capability_registry: Arc::clone(&state.ai_capability_registry),
+        routing,
+        history_store: Arc::clone(&state.history_store),
+    };
+
+    state
+        .agent_run_registry
+        .start_registered_run(
+            run_id,
+            session_id,
+            request_analysis,
+            plan_result.plan,
+            trimmed_request,
+            workspace_root,
+            cwd,
+            shell,
+            approval_specs,
+            DelegationConfig::default(),
+            driver_source,
+            Arc::clone(&state.pty_manager),
+            Arc::clone(&state.approval_registry),
+            Arc::clone(&state.history_store),
+            Some(agent_milestone_sink(app)),
+            now_ms,
+        )
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn agent_resume_run(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    run_id: String,
+) -> Result<AgentRunSnapshot, String> {
+    let cfg = state.config_manager.load();
+    let (backend_box, model) = resolve_active_ai_backend_raw(&state, &cfg.ai)
+        .await
+        .map_err(|err| ai_backend::to_user_error(&err).message)?;
+    let routing = AgentModelRouting::single_model(backend_box.kind(), model);
+    let driver_source = RunDriverSource::LiveBackend {
+        backend: Arc::from(backend_box),
+        capability_registry: Arc::clone(&state.ai_capability_registry),
+        routing,
+        history_store: Arc::clone(&state.history_store),
+    };
+    state
+        .agent_run_registry
+        .resume_run(
+            &run_id,
+            driver_source,
+            Arc::clone(&state.pty_manager),
+            Arc::clone(&state.approval_registry),
+            Arc::clone(&state.history_store),
+            Some(agent_milestone_sink(app)),
+            current_epoch_ms(),
+        )
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn agent_cancel_run(
+    state: State<'_, AppState>,
+    run_id: String,
+) -> Result<AgentCancelRunResponse, String> {
+    state
+        .agent_run_registry
+        .request_cancel(&run_id, state.pty_manager.as_ref(), current_epoch_ms())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn agent_get_run_snapshot(
+    state: State<'_, AppState>,
+    run_id: String,
+) -> Result<AgentRunSnapshot, String> {
+    state
+        .agent_run_registry
+        .get_snapshot(&run_id)
+        .map_err(|e| e.to_string())
 }
 
 // --- Kitty Graphics Commands ---
@@ -860,14 +1063,15 @@ fn kitty_read_file(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let pty_manager = PtyManager::new();
+    let pty_manager = Arc::new(PtyManager::new());
     let config_manager = ConfigManager::new();
     let ai_credential_store = ai_backend::AiCredentialStore::new();
-    let ai_capability_registry = ai_backend::CapabilityRegistry::new();
+    let ai_capability_registry = Arc::new(ai_backend::CapabilityRegistry::new());
     let shell_integration_manager = ShellIntegrationManager::new();
-    let history_store = HistoryStore::open_default();
+    let history_store = Arc::new(HistoryStore::open_default());
     let watchdog_service = WatchdogService::new();
-    let approval_registry = std::sync::Mutex::new(ApprovalRegistry::new());
+    let approval_registry = Arc::new(tokio::sync::Mutex::new(ApprovalRegistry::new()));
+    let agent_run_registry = AgentRunRegistry::new();
     let startup_cfg = config_manager.load();
     history_store.set_retention_policy((&startup_cfg.history).into());
     let _ = history_store.prune_expired_and_oversized();
@@ -884,6 +1088,7 @@ pub fn run() {
         history_store,
         watchdog_service,
         approval_registry,
+        agent_run_registry,
     };
 
     tauri::Builder::default()
@@ -967,6 +1172,10 @@ pub fn run() {
             agent_list_approval_items,
             agent_approve_approval_request,
             agent_deny_approval_request,
+            agent_start_run,
+            agent_resume_run,
+            agent_cancel_run,
+            agent_get_run_snapshot,
             editor_open_file,
             editor_save_file,
             editor_save_autosave,

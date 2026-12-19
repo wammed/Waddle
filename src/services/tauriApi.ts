@@ -1059,5 +1059,107 @@ export const TauriApi = {
       note: params.note ?? null,
     });
   },
+
+  // Phase 8 (Step 8.0 / D-P8-02): Agent Run IPC (pull-authoritative + 3 milestone events)
+  async agentStartRun(request: AgentStartRunRequest): Promise<AgentStartRunResponse> {
+    if (!isTauri()) {
+      throw new Error('Step 8.0 agent run IPC requires Tauri backend runtime');
+    }
+    return await invoke<AgentStartRunResponse>('agent_start_run', { request });
+  },
+
+  async agentResumeRun(runId: string): Promise<AgentRunSnapshot> {
+    if (!isTauri()) {
+      throw new Error('Step 8.0 agent run IPC requires Tauri backend runtime');
+    }
+    return await invoke<AgentRunSnapshot>('agent_resume_run', { runId });
+  },
+
+  async agentCancelRun(runId: string): Promise<AgentCancelRunResponse> {
+    if (!isTauri()) {
+      throw new Error('Step 8.0 agent run IPC requires Tauri backend runtime');
+    }
+    return await invoke<AgentCancelRunResponse>('agent_cancel_run', { runId });
+  },
+
+  async agentGetRunSnapshot(runId: string): Promise<AgentRunSnapshot> {
+    if (!isTauri()) {
+      throw new Error('Step 8.0 agent run IPC requires Tauri backend runtime');
+    }
+    return await invoke<AgentRunSnapshot>('agent_get_run_snapshot', { runId });
+  },
 };
+
+// Phase 8 (Step 8.0 / D-P8-02) read-only DTO types and milestone event names
+export const AGENT_RUN_EVENT_AWAITING_APPROVAL = 'agent-run-awaiting-approval';
+export const AGENT_RUN_EVENT_COMPLETED = 'agent-run-completed';
+export const AGENT_RUN_EVENT_FAILED = 'agent-run-failed';
+
+export type AgentRunStateName =
+  | 'created'
+  | 'planning'
+  | 'awaiting_approval'
+  | 'running'
+  | 'reviewing'
+  | 'completed'
+  | 'failed'
+  | 'cancelled';
+
+export interface AgentStartRunRequest {
+  user_request: string;
+  workspace_root?: string | null;
+  cwd?: string | null;
+  shell?: string | null;
+}
+
+export interface AgentRunEventPayload {
+  run_id: string;
+}
+
+export interface AgentApprovalStepBinding {
+  run_id: string;
+  plan_revision: number;
+  step_index: number;
+  approval_id: string;
+}
+
+export interface AgentRunStepSnapshot {
+  step_index: number;
+  objective: string;
+  gate: string;
+  command_state: string;
+  exit_code: number | null;
+  output_masked: string | null;
+}
+
+export interface AgentRunSnapshot {
+  run_id: string;
+  session_id: string;
+  state: AgentRunStateName;
+  plan_revision: number;
+  total_steps_executed: number;
+  replans_used: number;
+  terminal_reason: Record<string, unknown> | null;
+  terminal_error: string | null;
+  cancel_requested: boolean;
+  driving: boolean;
+  session_locked: boolean;
+  had_execution_deferred: boolean;
+  goal_summary: string | null;
+  steps: AgentRunStepSnapshot[];
+  approval_bindings: AgentApprovalStepBinding[];
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+export interface AgentStartRunResponse {
+  run_id: string;
+  snapshot: AgentRunSnapshot;
+}
+
+export interface AgentCancelRunResponse {
+  run_id: string;
+  accepted: boolean;
+  state: AgentRunStateName;
+}
 

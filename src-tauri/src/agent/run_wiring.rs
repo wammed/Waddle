@@ -43,6 +43,7 @@ use futures_util::future::BoxFuture;
 use parking_lot::Mutex;
 use serde::Serialize;
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 /// Strongly typed error returned by Step 7.8 run wiring operations.
@@ -242,6 +243,38 @@ pub async fn start_wired_run(
     handles: &mut RunRuntimeHandles<'_>,
     now_ms: i64,
 ) -> Result<RunStartOutcome, RunWiringError> {
+    start_wired_run_with_cancel(
+        run,
+        session_id,
+        driver,
+        config,
+        delegation_input,
+        approval_specs,
+        handles,
+        now_ms,
+        None,
+    )
+    .await
+}
+
+/// Variant of `start_wired_run` accepting an optional monotonic cancel token (`D-P8-02`).
+///
+/// When `cancel_requested` is `None`, behavior is identical to `start_wired_run`.
+/// When `Some(flag)` is set by `agent_cancel_run`, an interrupted step (excluding §9.3
+/// `OsExit`) converges to `Cancelled(UserCancelled)` instead of `Failed(StepFailed)`,
+/// and execution skips any remaining steps while keeping the shell alive.
+#[allow(clippy::too_many_arguments)]
+pub async fn start_wired_run_with_cancel(
+    run: &mut AgentRun,
+    session_id: &str,
+    driver: &dyn DelegationDriver,
+    config: &DelegationConfig,
+    delegation_input: DelegationInput,
+    approval_specs: Vec<ApprovalSubmissionSpec>,
+    handles: &mut RunRuntimeHandles<'_>,
+    now_ms: i64,
+    cancel_requested: Option<&AtomicBool>,
+) -> Result<RunStartOutcome, RunWiringError> {
     // 1. Verify Run <-> dedicated execution context binding (Step 7.5).
     run.verify_session(session_id)?;
     handles
@@ -318,6 +351,26 @@ pub async fn start_wired_run(
     }
 
     // 5. Pure AgentSafe / no-command path: drive Phase 4 `run_delegation` with BoundAgentSafeExecutor.
+    if cancel_requested.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+        if !run.state().is_terminal() {
+            run.transition(
+                AgentRunState::Cancelled,
+                RunTransitionReason::UserCancelled,
+                now_ms,
+            )?;
+        }
+        let lock_released = unlock_if_held(&handles.pty, session_id, run.run_id()).await?;
+        return Ok(RunStartOutcome::Finished(RunExecutionOutcome {
+            run_id: run.run_id().to_string(),
+            session_id: session_id.to_string(),
+            final_state: run.state(),
+            terminal_reason: run.terminal_reason().cloned(),
+            executed_results: Vec::new(),
+            lock_released,
+            had_execution_deferred: false,
+        }));
+    }
+
     let recorder = RecordingBoundAgentSafeExecutor::new(
         Arc::clone(&handles.contexts),
         Arc::clone(&handles.supervisor),
@@ -340,6 +393,7 @@ pub async fn start_wired_run(
                 &result,
                 recorded,
                 now_ms,
+                cancel_requested,
             )
             .await?
         }
@@ -390,6 +444,25 @@ pub async fn resume_wired_run_after_approvals(
     handles: &mut RunRuntimeHandles<'_>,
     now_ms: i64,
 ) -> Result<RunExecutionOutcome, RunWiringError> {
+    resume_wired_run_after_approvals_with_cancel(
+        run, session_id, driver, config, base_input, handles, now_ms, None,
+    )
+    .await
+}
+
+/// Variant of `resume_wired_run_after_approvals` accepting an optional monotonic cancel token
+/// (`D-P8-02`). Behavior is identical when `cancel_requested` is `None`.
+#[allow(clippy::too_many_arguments)]
+pub async fn resume_wired_run_after_approvals_with_cancel(
+    run: &mut AgentRun,
+    session_id: &str,
+    driver: &dyn DelegationDriver,
+    config: &DelegationConfig,
+    base_input: DelegationInput,
+    handles: &mut RunRuntimeHandles<'_>,
+    now_ms: i64,
+    cancel_requested: Option<&AtomicBool>,
+) -> Result<RunExecutionOutcome, RunWiringError> {
     run.verify_session(session_id)?;
     handles
         .contexts
@@ -429,6 +502,14 @@ pub async fn resume_wired_run_after_approvals(
 
     for step in steps {
         if run.state().is_terminal() {
+            break;
+        }
+        if cancel_requested.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+            run.transition(
+                AgentRunState::Cancelled,
+                RunTransitionReason::UserCancelled,
+                now_ms,
+            )?;
             break;
         }
         match step.gate {
@@ -476,18 +557,29 @@ pub async fn resume_wired_run_after_approvals(
                         executed_results.push((step.step_index, res.clone()));
                         if status != CommandState::Completed {
                             if !run.state().is_terminal() {
-                                run.transition(
-                                    AgentRunState::Failed,
-                                    RunTransitionReason::StepFailed {
-                                        step_index: step.step_index,
-                                        command_state: status,
-                                        detail: format!(
-                                            "approved step {} ended with {:?} (exit_code={:?})",
-                                            step.step_index, status, res.exit_code
-                                        ),
-                                    },
-                                    now_ms,
-                                )?;
+                                if cancel_requested.is_some_and(|flag| flag.load(Ordering::SeqCst))
+                                    && status == CommandState::Interrupted
+                                    && !is_unexpected_shell_exit(&res)
+                                {
+                                    run.transition(
+                                        AgentRunState::Cancelled,
+                                        RunTransitionReason::UserCancelled,
+                                        now_ms,
+                                    )?;
+                                } else {
+                                    run.transition(
+                                        AgentRunState::Failed,
+                                        RunTransitionReason::StepFailed {
+                                            step_index: step.step_index,
+                                            command_state: status,
+                                            detail: format!(
+                                                "approved step {} ended with {:?} (exit_code={:?})",
+                                                step.step_index, status, res.exit_code
+                                            ),
+                                        },
+                                        now_ms,
+                                    )?;
+                                }
                             }
                             break;
                         }
@@ -551,7 +643,13 @@ pub async fn resume_wired_run_after_approvals(
                             break;
                         }
                         if res.final_status != PlanStatus::Completed {
-                            transition_from_failed_delegation(run, &res, &step_recorded, now_ms)?;
+                            transition_from_failed_delegation(
+                                run,
+                                &res,
+                                &step_recorded,
+                                now_ms,
+                                cancel_requested,
+                            )?;
                             break;
                         }
                         // If no command was executed inside the step (e.g., NoCommandExecution),
@@ -630,6 +728,7 @@ pub async fn handoff_wired_run(
     Ok(contexts.handoff_for_run(pty, run, now_ms).await?)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn finalize_delegation_outcome(
     run: &mut AgentRun,
     session_id: &str,
@@ -638,6 +737,7 @@ async fn finalize_delegation_outcome(
     result: &DelegationResult,
     recorded: Vec<(u32, CommandResult)>,
     now_ms: i64,
+    cancel_requested: Option<&AtomicBool>,
 ) -> Result<RunExecutionOutcome, RunWiringError> {
     // Sync any replan revisions returned by Phase 4 into ManagedTaskPlan with index offsetting.
     sync_replan_revisions(run, plan_manager, result, now_ms);
@@ -690,7 +790,7 @@ async fn finalize_delegation_outcome(
             };
             run.transition(target, review_reason, now_ms)?;
         } else {
-            transition_from_failed_delegation(run, result, &recorded, now_ms)?;
+            transition_from_failed_delegation(run, result, &recorded, now_ms, cancel_requested)?;
         }
     }
 
@@ -768,6 +868,7 @@ fn transition_from_failed_delegation(
     result: &DelegationResult,
     recorded: &[(u32, CommandResult)],
     now_ms: i64,
+    cancel_requested: Option<&AtomicBool>,
 ) -> Result<(), RunStateError> {
     if run.state().is_terminal() {
         return Ok(());
@@ -778,6 +879,16 @@ fn transition_from_failed_delegation(
         .find(|(_, r)| r.status != CommandState::Completed)
     {
         if is_unexpected_shell_exit(cmd_res) {
+            return Ok(());
+        }
+        if cancel_requested.is_some_and(|flag| flag.load(Ordering::SeqCst))
+            && cmd_res.status == CommandState::Interrupted
+        {
+            run.transition(
+                AgentRunState::Cancelled,
+                RunTransitionReason::UserCancelled,
+                now_ms,
+            )?;
             return Ok(());
         }
         run.transition(

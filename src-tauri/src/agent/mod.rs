@@ -10,6 +10,7 @@ pub mod process_supervisor;
 pub mod request_analysis;
 pub mod result_aggregation;
 pub mod review;
+pub mod run_registry;
 pub mod run_state;
 pub mod run_wiring;
 pub mod task_planner;
@@ -84,6 +85,12 @@ pub use review::{
     map_verdict_to_loop_decision, review_json_schema, run_review, validate_review_output,
     DiscrepancyCategory, ReviewDiscrepancy, ReviewEvidenceItem, ReviewInput, ReviewModelOutput,
     ReviewResult, ReviewVerdict,
+};
+pub use run_registry::{
+    AgentCancelRunResponse, AgentRunEventPayload, AgentRunHandle, AgentRunRegistry,
+    AgentRunSnapshot, AgentRunStepSnapshot, AgentStartRunRequest, AgentStartRunResponse,
+    MilestoneEventSink, RunDriverSource, RunRegistryError, EVENT_AGENT_RUN_AWAITING_APPROVAL,
+    EVENT_AGENT_RUN_COMPLETED, EVENT_AGENT_RUN_FAILED, MAX_RETAINED_AGENT_RUNS,
 };
 pub use run_state::{
     check_approvals_ready, map_aggregated_outcome, map_delegation_result, map_plan_stop_reason,
