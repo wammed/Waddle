@@ -1383,6 +1383,24 @@ mod tests {
         assert!(check_approvals_ready(&[ApprovalState::ApprovedNotExecuted]).is_ok());
 
         // Real ApprovalRegistry integration (read-only against approval.rs source of truth)
+        // Use a dedicated temp directory so parallel tests mutating /tmp cannot trigger TOCTOU
+        struct TempCwdGuard(std::path::PathBuf);
+        impl Drop for TempCwdGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let temp_cwd = TempCwdGuard(std::env::temp_dir().join(format!(
+            "waddle_run_state_review_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        )));
+        std::fs::create_dir_all(&temp_cwd.0).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&temp_cwd.0, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let mut registry = ApprovalRegistry::new();
         let req = ApprovalRequest::create(ApprovalRequestParams {
             approval_id: "apr-1".to_string(),
@@ -1391,7 +1409,7 @@ mod tests {
             session_id: "sess-1".to_string(),
             pane_id: None,
             workspace_root: None,
-            cwd: "/tmp".to_string(),
+            cwd: temp_cwd.0.to_string_lossy().into_owned(),
             raw_command: "cargo test".to_string(),
             created_at_ms: 200,
             timeout_ms: Some(60_000),

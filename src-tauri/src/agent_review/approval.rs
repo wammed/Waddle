@@ -2340,6 +2340,33 @@ mod tests {
         evaluate_phase4_command_gate, SubagentInput, SubagentOutput, SubagentRole, SubagentStatus,
     };
 
+    struct TempCwdGuard(std::path::PathBuf);
+    impl TempCwdGuard {
+        fn new(label: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "waddle_approval_{label}_{}_{}",
+                std::process::id(),
+                uuid::Uuid::new_v4().simple()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            Self(dir)
+        }
+
+        fn path_str(&self) -> String {
+            self.0.to_string_lossy().into_owned()
+        }
+    }
+    impl Drop for TempCwdGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     fn base_params(id: &str, step_index: u32, cmd: &str) -> ApprovalRequestParams {
         ApprovalRequestParams {
             approval_id: id.to_string(),
@@ -2394,12 +2421,15 @@ mod tests {
 
     #[test]
     fn test_single_use_approval_cannot_be_reused_across_steps_or_identical_reruns() {
+        let temp_cwd = TempCwdGuard::new("single_use");
         let mut registry = ApprovalRegistry::new();
         assert!(!registry.allows_batch_approval());
         assert!(!registry.allows_preapproval_list());
 
         let cmd = "cargo test --lib";
-        let req1 = ApprovalRequest::create(base_params("apr_step1", 1, cmd)).unwrap();
+        let mut params1 = base_params("apr_step1", 1, cmd);
+        params1.cwd = temp_cwd.path_str();
+        let req1 = ApprovalRequest::create(params1).unwrap();
         assert_eq!(req1.state, ApprovalState::Pending);
         assert!(!req1.executed);
         let ui1 = req1.to_display_info();
@@ -2444,7 +2474,9 @@ mod tests {
 
         // Re-running the identical command at step 2 MUST require a fresh Pending request;
         // step 1's ticket cannot satisfy step 2.
-        let req2 = ApprovalRequest::create(base_params("apr_step2", 2, cmd)).unwrap();
+        let mut params2 = base_params("apr_step2", 2, cmd);
+        params2.cwd = temp_cwd.path_str();
+        let req2 = ApprovalRequest::create(params2).unwrap();
         assert_eq!(req2.state, ApprovalState::Pending);
         registry.register(req2).unwrap();
         let cross_step_err = registry
@@ -2694,13 +2726,14 @@ mod tests {
 
     #[test]
     fn test_step6_6_approval_registry_ipc_lifecycle_no_reuse_timeout_and_block_rejection() {
+        let temp_cwd = TempCwdGuard::new("step6_6");
         let mut registry = ApprovalRegistry::new();
         let ctx = AgentNormalizationContext::with_workspace_and_cwd_paths(None, None, false);
 
         // 1. AgentBlock command becomes Blocked notice only (never registered for approval)
-        let blocked_res = registry
-            .submit_step_command(base_params("apr_blk_ui", 1, "rm -rf /"), &ctx)
-            .unwrap();
+        let mut blocked_params = base_params("apr_blk_ui", 1, "rm -rf /");
+        blocked_params.cwd = temp_cwd.path_str();
+        let blocked_res = registry.submit_step_command(blocked_params, &ctx).unwrap();
         assert!(matches!(
             blocked_res,
             AgentApprovalSubmitResult::Blocked { .. }
@@ -2714,9 +2747,9 @@ mod tests {
         ));
 
         // 2. AgentReview Build/Test command creates Pending request with artifact destinations
-        let pending_res = registry
-            .submit_step_command(base_params("apr_rev_1", 2, "cargo test --lib"), &ctx)
-            .unwrap();
+        let mut rev1_params = base_params("apr_rev_1", 2, "cargo test --lib");
+        rev1_params.cwd = temp_cwd.path_str();
+        let pending_res = registry.submit_step_command(rev1_params, &ctx).unwrap();
         match pending_res {
             AgentApprovalSubmitResult::Pending { display } => {
                 assert_eq!(display.state, ApprovalState::Pending);
@@ -2751,9 +2784,9 @@ mod tests {
         ));
 
         // 3. Deny transitions Pending -> Denied (unexecuted)
-        registry
-            .submit_step_command(base_params("apr_rev_2", 3, "npm run build"), &ctx)
-            .unwrap();
+        let mut rev2_params = base_params("apr_rev_2", 3, "npm run build");
+        rev2_params.cwd = temp_cwd.path_str();
+        registry.submit_step_command(rev2_params, &ctx).unwrap();
         let denied = registry
             .deny_single_step_display(
                 "apr_rev_2",
@@ -2766,6 +2799,7 @@ mod tests {
 
         // 4. Overdue request sweeps cleanly to TimedOut on list_snapshot
         let mut timeout_params = base_params("apr_rev_3", 4, "git push");
+        timeout_params.cwd = temp_cwd.path_str();
         timeout_params.timeout_ms = Some(1_000);
         registry.submit_step_command(timeout_params, &ctx).unwrap();
 
@@ -3062,6 +3096,7 @@ mod tests {
         let base_t = 1_766_000_000_000;
         let fake_gh = format!("ghp_{}", "123456789abc".repeat(3));
 
+        let temp_cwd = TempCwdGuard::new("step6_8");
         let mk_params =
             |id: &str, step: u32, cmd: &str, timeout_ms: Option<i64>| ApprovalRequestParams {
                 approval_id: id.to_string(),
@@ -3070,7 +3105,7 @@ mod tests {
                 session_id: "sess_s68".to_string(),
                 pane_id: None,
                 workspace_root: None,
-                cwd: "/tmp/ws_s68".to_string(),
+                cwd: temp_cwd.path_str(),
                 raw_command: cmd.to_string(),
                 created_at_ms: base_t,
                 timeout_ms,
