@@ -46,7 +46,7 @@ pub use delegation::{
 pub use execution_context::{
     apply_result_with_shell_exit, is_unexpected_shell_exit, wait_for_shell_exit,
     AgentExecutionContext, BoundAgentSafeExecutor, ExecutionContextError, ExecutionContextRegistry,
-    ExecutionContextState,
+    ExecutionContextState, HandedOffSession, HandoffOutcome,
 };
 pub use investigation::{
     investigation_json_schema, run_investigation, validate_investigation_output,
@@ -89,8 +89,9 @@ pub use run_state::{
     RunTimeoutKind, RunTransitionReason, RunTransitionRecord,
 };
 pub use run_wiring::{
-    cancel_wired_run, offset_replan_step_indices, resume_wired_run_after_approvals,
-    start_wired_run, RunExecutionOutcome, RunRuntimeHandles, RunStartOutcome, RunWiringError,
+    cancel_wired_run, handoff_wired_run, offset_replan_step_indices,
+    resume_wired_run_after_approvals, start_wired_run, RunExecutionOutcome, RunRuntimeHandles,
+    RunStartOutcome, RunWiringError,
 };
 pub use task_planner::{
     create_task_plan, task_plan_json_schema, validate_task_plan_model_output, PlanLoopDecision,

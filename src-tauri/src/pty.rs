@@ -1080,6 +1080,16 @@ impl PtyManager {
         Ok(count)
     }
 
+    /// Returns `true` iff `session_id` exists in `PtyManager` and its reader/shell loop is still alive
+    /// (Step 7.9 handoff liveness check).
+    pub async fn is_session_alive(&self, session_id: &str) -> bool {
+        let sessions = self.sessions.lock().await;
+        let alive = sessions
+            .get(session_id)
+            .is_some_and(|session| session.alive.load(Ordering::SeqCst));
+        alive
+    }
+
     /// Returns the `run_id` currently holding the session lock, if any.
     pub async fn session_lock_holder(&self, session_id: &str) -> Result<Option<String>, String> {
         let sessions = self.sessions.lock().await;

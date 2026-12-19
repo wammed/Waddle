@@ -66,6 +66,36 @@ pub struct AgentExecutionContext {
     pub released_at_ms: Option<i64>,
 }
 
+/// Information needed by callers / Phase 8 UI to adopt a released dedicated pane
+/// as a normal interactive user pane (`D-B3`, Step 7.9).
+///
+/// Intentionally omits `Deserialize`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HandedOffSession {
+    pub run_id: String,
+    pub session_id: String,
+    pub cwd: String,
+    pub shell: String,
+    pub released_at_ms: i64,
+}
+
+/// Explicit outcome of handing off a terminated run's dedicated execution context (`D-B3`).
+///
+/// Never rounds an already-exited shell into a successful handoff.
+/// Intentionally omits `Deserialize`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "handoff", rename_all = "snake_case")]
+pub enum HandoffOutcome {
+    /// Binding released, session unlocked, and shell is alive for normal user adoption.
+    ReadyForUser(HandedOffSession),
+    /// Binding released, but the underlying shell has already exited — nothing remains to hand off.
+    ShellExited {
+        run_id: String,
+        session_id: String,
+        released_at_ms: i64,
+    },
+}
+
 /// Strongly typed errors returned by `ExecutionContextRegistry` and guarded execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExecutionContextError {
@@ -83,6 +113,11 @@ pub enum ExecutionContextError {
     SessionAlreadyBound {
         session_id: String,
         existing_run_id: String,
+    },
+    /// `session_id` was previously bound and released/handed off; new runs must allocate a fresh PTY (`D-B3`).
+    SessionAlreadyHandedOff {
+        session_id: String,
+        previous_run_id: String,
     },
     /// Target `session_id` is not bound to any Agent execution context (e.g., user pane).
     UnboundSession { session_id: String },
@@ -158,6 +193,14 @@ impl fmt::Display for ExecutionContextError {
                 f,
                 "session '{}' is already bound to active run '{}'",
                 session_id, existing_run_id
+            ),
+            Self::SessionAlreadyHandedOff {
+                session_id,
+                previous_run_id,
+            } => write!(
+                f,
+                "session '{}' was previously bound to run '{}' and cannot be reused (D-B3)",
+                session_id, previous_run_id
             ),
             Self::UnboundSession { session_id } => write!(
                 f,
@@ -374,6 +417,17 @@ impl ExecutionContextRegistry {
                 existing_run_id: existing.run_id.clone(),
             });
         }
+        if let Some(previous) = self
+            .contexts
+            .iter()
+            .rev()
+            .find(|c| c.session_id == info.id && c.state == ExecutionContextState::Released)
+        {
+            return Err(ExecutionContextError::SessionAlreadyHandedOff {
+                session_id: info.id,
+                previous_run_id: previous.run_id.clone(),
+            });
+        }
         if let Some(existing) = self.active_for_run(run_id) {
             return Err(ExecutionContextError::RunAlreadyBound {
                 run_id: run_id.to_string(),
@@ -482,22 +536,91 @@ impl ExecutionContextRegistry {
     }
 
     /// Releases the binding for a terminated run WITHOUT closing/killing the PTY shell (`D-B3`),
-    /// and unlocks any remaining session lock held by that run so no orphaned lock persists (Step 7.6).
+    /// and unlocks any remaining session lock held by that run.
+    ///
+    /// Step 7.9: unlock errors and holder mismatches are propagated honestly and prevent
+    /// marking the binding `Released` so the registry never enters a half-released state.
     pub async fn release_for_run_and_unlock(
         &mut self,
         pty: &PtyManager,
         run: &AgentRun,
         now_ms: i64,
     ) -> Result<AgentExecutionContext, ExecutionContextError> {
-        let ctx = self.release_for_run(run, now_ms)?;
-        if let Ok(Some(holder)) = pty.session_lock_holder(&ctx.session_id).await {
-            if holder == run.run_id() {
-                let _ = pty
-                    .unlock_session_for_run(&ctx.session_id, run.run_id())
-                    .await;
-            }
+        if !run.state().is_terminal() {
+            return Err(ExecutionContextError::RunNotTerminal {
+                run_id: run.run_id().to_string(),
+                current: run.state(),
+            });
         }
-        Ok(ctx)
+
+        let session_id = self
+            .active_for_run(run.run_id())
+            .map(|c| c.session_id.clone());
+        let Some(session_id) = session_id else {
+            if let Some(released) = self.latest_for_run(run.run_id()) {
+                return Err(ExecutionContextError::ContextReleased {
+                    run_id: released.run_id.clone(),
+                    session_id: released.session_id.clone(),
+                });
+            }
+            return Err(ExecutionContextError::ContextNotFound {
+                run_id: run.run_id().to_string(),
+            });
+        };
+
+        // Unlock BEFORE mutating context state so a failed unlock never leaves a half-released state.
+        if let Ok(Some(holder)) = pty.session_lock_holder(&session_id).await {
+            if holder != run.run_id() {
+                return Err(ExecutionContextError::SessionLock(
+                    SessionLockError::HolderMismatch {
+                        session_id,
+                        holder_run_id: holder,
+                        requested_run_id: run.run_id().to_string(),
+                    },
+                ));
+            }
+            pty.unlock_session_for_run(&session_id, run.run_id())
+                .await?;
+        }
+
+        self.release_for_run(run, now_ms)
+    }
+
+    /// Explicit Step 7.9 handoff (`D-B3`): validates termination, unlocks strictly (never
+    /// swallowing unlock failures), checks shell liveness, and releases the binding.
+    ///
+    /// - Returns `HandoffOutcome::ReadyForUser` when the shell is alive and ready to be adopted
+    ///   as a normal user pane.
+    /// - Returns `HandoffOutcome::ShellExited` when the shell has already terminated (never
+    ///   rounded into `ReadyForUser`).
+    /// - Returns `Err` for non-terminal runs, double handoffs (`ContextReleased`), missing
+    ///   contexts, or unlock failures (leaving binding `Active` if unlock failed).
+    pub async fn handoff_for_run(
+        &mut self,
+        pty: &PtyManager,
+        run: &AgentRun,
+        now_ms: i64,
+    ) -> Result<HandoffOutcome, ExecutionContextError> {
+        let released = self.release_for_run_and_unlock(pty, run, now_ms).await?;
+        if pty.is_session_alive(&released.session_id).await {
+            let cwd = pty
+                .get_cwd(&released.session_id)
+                .await
+                .unwrap_or_else(|_| released.cwd.clone());
+            Ok(HandoffOutcome::ReadyForUser(HandedOffSession {
+                run_id: released.run_id,
+                session_id: released.session_id,
+                cwd,
+                shell: released.shell,
+                released_at_ms: now_ms,
+            }))
+        } else {
+            Ok(HandoffOutcome::ShellExited {
+                run_id: released.run_id,
+                session_id: released.session_id,
+                released_at_ms: now_ms,
+            })
+        }
     }
 
     /// Releases the binding for a terminated run WITHOUT closing/killing the PTY shell (`D-B3`).
@@ -1264,6 +1387,337 @@ mod tests {
         // Step 7.7 wires user Ctrl+C -> Supervisor interrupt_flag; here we confirm the command
         // terminated promptly (not Completed with exit 0) and the shell stayed alive.
         assert_ne!(sleep_res.status, CommandState::Completed);
+
+        let _ = pty.close(&ctx.session_id).await;
+    }
+
+    #[tokio::test]
+    async fn step7_9_handoff_completed_cancelled_and_failed_runs_allow_user_and_block_agent_reuse()
+    {
+        let ws = TempWorkspace::new("step79_states");
+        let pty = PtyManager::new();
+        let supervisor =
+            ProcessSupervisor::with_timeouts(Duration::from_secs(10), Duration::from_secs(3));
+        let mut contexts = ExecutionContextRegistry::new();
+
+        // 1. Completed run handoff -> ReadyForUser, unlocked, user input works, Agent/reuse blocked
+        let mut run_ok = running_run("run-79-ok", "init");
+        let ctx_ok = provision_sandbox_bash(&mut contexts, &pty, &ws, &run_ok, 100).await;
+        supervisor
+            .wait_for_shell_prompt(&pty, &ctx_ok.session_id, Duration::from_secs(5))
+            .await
+            .unwrap();
+        contexts
+            .lock_for_run(&pty, &run_ok, &ctx_ok.session_id)
+            .await
+            .unwrap();
+        run_ok
+            .record_step_state(1, CommandState::Completed)
+            .unwrap();
+        run_ok
+            .transition(
+                AgentRunState::Reviewing,
+                RunTransitionReason::AllStepsFinished,
+                200,
+            )
+            .unwrap();
+        run_ok
+            .transition(
+                AgentRunState::Completed,
+                RunTransitionReason::NormalCompletion,
+                300,
+            )
+            .unwrap();
+
+        let handed = contexts.handoff_for_run(&pty, &run_ok, 400).await.unwrap();
+        let HandoffOutcome::ReadyForUser(info) = handed else {
+            panic!("expected ReadyForUser, got {:?}", handed);
+        };
+        assert_eq!(info.session_id, ctx_ok.session_id);
+        assert_eq!(info.run_id, "run-79-ok");
+        assert_eq!(info.released_at_ms, 400);
+        assert_eq!(
+            pty.session_lock_holder(&info.session_id).await.unwrap(),
+            None
+        );
+
+        // User input works normally after handoff
+        let mut rx = pty.subscribe_output(&info.session_id).await.unwrap();
+        pty.write(&info.session_id, "echo STEP79_USER_OK\n")
+            .await
+            .unwrap();
+        let mut out = String::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !out.contains("STEP79_USER_OK") {
+            let chunk = tokio::time::timeout_at(deadline, rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            out.push_str(&chunk);
+        }
+        assert!(out.contains("STEP79_USER_OK"));
+
+        // Agent write and bound execution are rejected
+        assert_eq!(
+            pty.write_for_agent(&info.session_id, "run-79-ok", "echo NO\n")
+                .await
+                .unwrap_err(),
+            SessionLockError::NotLocked {
+                session_id: info.session_id.clone(),
+            }
+        );
+        assert_eq!(
+            contexts
+                .execute_in_bound_context(
+                    &supervisor,
+                    &pty,
+                    &run_ok,
+                    &info.session_id,
+                    "req-no",
+                    "echo NO",
+                    None,
+                )
+                .await
+                .unwrap_err(),
+            ExecutionContextError::ContextReleased {
+                run_id: "run-79-ok".to_string(),
+                session_id: info.session_id.clone(),
+            }
+        );
+
+        // Handed-off session cannot be reused for a new run (D-B3)
+        let si_status = pty
+            .get_shell_integration_status(&info.session_id)
+            .await
+            .unwrap();
+        let reuse_err = contexts
+            .record_active_binding(
+                "run-79-new",
+                PtySessionInfo {
+                    id: info.session_id.clone(),
+                    pid: 1,
+                    shell: "/bin/bash".to_string(),
+                    cwd: ws.path_str(),
+                    shell_integration: si_status,
+                },
+                500,
+            )
+            .unwrap_err();
+        assert_eq!(
+            reuse_err,
+            ExecutionContextError::SessionAlreadyHandedOff {
+                session_id: info.session_id.clone(),
+                previous_run_id: "run-79-ok".to_string(),
+            }
+        );
+
+        // 2. Cancelled run handoff (shell alive) -> ReadyForUser
+        let mut run_cancel = running_run("run-79-cancel", "init");
+        let ctx_cancel = provision_sandbox_bash(&mut contexts, &pty, &ws, &run_cancel, 600).await;
+        contexts
+            .lock_for_run(&pty, &run_cancel, &ctx_cancel.session_id)
+            .await
+            .unwrap();
+        run_cancel
+            .transition(
+                AgentRunState::Cancelled,
+                RunTransitionReason::UserCancelled,
+                700,
+            )
+            .unwrap();
+        assert!(matches!(
+            contexts
+                .handoff_for_run(&pty, &run_cancel, 800)
+                .await
+                .unwrap(),
+            HandoffOutcome::ReadyForUser(_)
+        ));
+
+        // 3. Failed run handoff (shell alive) -> ReadyForUser
+        let mut run_fail = running_run("run-79-fail", "init");
+        let ctx_fail = provision_sandbox_bash(&mut contexts, &pty, &ws, &run_fail, 900).await;
+        contexts
+            .lock_for_run(&pty, &run_fail, &ctx_fail.session_id)
+            .await
+            .unwrap();
+        run_fail
+            .transition(
+                AgentRunState::Failed,
+                RunTransitionReason::ExecutionError {
+                    detail: "boom".to_string(),
+                },
+                1_000,
+            )
+            .unwrap();
+        assert!(matches!(
+            contexts
+                .handoff_for_run(&pty, &run_fail, 1_100)
+                .await
+                .unwrap(),
+            HandoffOutcome::ReadyForUser(_)
+        ));
+
+        let _ = pty.close(&ctx_ok.session_id).await;
+        let _ = pty.close(&ctx_cancel.session_id).await;
+        let _ = pty.close(&ctx_fail.session_id).await;
+    }
+
+    #[tokio::test]
+    async fn step7_9_handoff_shell_exited_returns_shell_exited_not_ready() {
+        let ws = TempWorkspace::new("step79_exited");
+        let pty = PtyManager::new();
+        let supervisor =
+            ProcessSupervisor::with_timeouts(Duration::from_secs(10), Duration::from_secs(3));
+        let mut contexts = ExecutionContextRegistry::new();
+
+        let mut run = running_run("run-79-exit", "init");
+        let ctx = provision_sandbox_bash(&mut contexts, &pty, &ws, &run, 100).await;
+        supervisor
+            .wait_for_shell_prompt(&pty, &ctx.session_id, Duration::from_secs(5))
+            .await
+            .unwrap();
+        contexts
+            .lock_for_run(&pty, &run, &ctx.session_id)
+            .await
+            .unwrap();
+
+        let _ = contexts
+            .execute_and_apply_in_bound_context(
+                &supervisor,
+                &pty,
+                &mut run,
+                &ctx.session_id,
+                1,
+                "req-die",
+                "kill -9 $$",
+                Some(&ws.path_str()),
+                200,
+            )
+            .await
+            .unwrap();
+        assert_eq!(run.state(), AgentRunState::Failed);
+
+        // Give the PTY reader thread a brief moment to flip `alive = false` after EOF.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while pty.is_session_alive(&ctx.session_id).await && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!pty.is_session_alive(&ctx.session_id).await);
+
+        let handed = contexts.handoff_for_run(&pty, &run, 300).await.unwrap();
+        assert_eq!(
+            handed,
+            HandoffOutcome::ShellExited {
+                run_id: "run-79-exit".to_string(),
+                session_id: ctx.session_id.clone(),
+                released_at_ms: 300,
+            }
+        );
+
+        let _ = pty.close(&ctx.session_id).await;
+    }
+
+    #[tokio::test]
+    async fn step7_9_handoff_rejects_non_terminal_and_double_handoff() {
+        let ws = TempWorkspace::new("step79_guards");
+        let pty = PtyManager::new();
+        let mut contexts = ExecutionContextRegistry::new();
+
+        // Non-terminal AwaitingApproval rejected
+        let mut waiting = AgentRun::new_default("run-79-wait", "init").unwrap();
+        waiting
+            .transition(
+                AgentRunState::Planning,
+                RunTransitionReason::PlanningStarted,
+                1,
+            )
+            .unwrap();
+        waiting
+            .transition(
+                AgentRunState::AwaitingApproval,
+                RunTransitionReason::AwaitingApproval {
+                    step_indices: vec![1],
+                },
+                2,
+            )
+            .unwrap();
+        let ctx = provision_sandbox_bash(&mut contexts, &pty, &ws, &waiting, 100).await;
+        assert_eq!(
+            contexts
+                .handoff_for_run(&pty, &waiting, 200)
+                .await
+                .unwrap_err(),
+            ExecutionContextError::RunNotTerminal {
+                run_id: "run-79-wait".to_string(),
+                current: AgentRunState::AwaitingApproval,
+            }
+        );
+
+        // Terminate -> first handoff succeeds, second returns ContextReleased
+        waiting
+            .transition(
+                AgentRunState::Cancelled,
+                RunTransitionReason::UserCancelled,
+                300,
+            )
+            .unwrap();
+        assert!(matches!(
+            contexts.handoff_for_run(&pty, &waiting, 400).await.unwrap(),
+            HandoffOutcome::ReadyForUser(_)
+        ));
+        assert_eq!(
+            contexts
+                .handoff_for_run(&pty, &waiting, 500)
+                .await
+                .unwrap_err(),
+            ExecutionContextError::ContextReleased {
+                run_id: "run-79-wait".to_string(),
+                session_id: ctx.session_id.clone(),
+            }
+        );
+
+        let _ = pty.close(&ctx.session_id).await;
+    }
+
+    #[tokio::test]
+    async fn step7_9_handoff_propagates_unlock_failure_without_half_release() {
+        let ws = TempWorkspace::new("step79_unlock_fail");
+        let pty = PtyManager::new();
+        let mut contexts = ExecutionContextRegistry::new();
+
+        let mut run = running_run("run-79-lockfail", "init");
+        let ctx = provision_sandbox_bash(&mut contexts, &pty, &ws, &run, 100).await;
+
+        // Reproduce unlock failure honestly: lock the session under a different run ID.
+        pty.lock_session_for_run(&ctx.session_id, "other-run")
+            .await
+            .unwrap();
+        run.transition(
+            AgentRunState::Cancelled,
+            RunTransitionReason::UserCancelled,
+            200,
+        )
+        .unwrap();
+
+        let err = contexts.handoff_for_run(&pty, &run, 300).await.unwrap_err();
+        assert_eq!(
+            err,
+            ExecutionContextError::SessionLock(SessionLockError::HolderMismatch {
+                session_id: ctx.session_id.clone(),
+                holder_run_id: "other-run".to_string(),
+                requested_run_id: "run-79-lockfail".to_string(),
+            })
+        );
+        // Binding MUST remain Active (no half-released state) and lock MUST remain untouched.
+        assert_eq!(
+            contexts.active_for_run("run-79-lockfail").unwrap().state,
+            ExecutionContextState::Active
+        );
+        assert_eq!(
+            pty.session_lock_holder(&ctx.session_id).await.unwrap(),
+            Some("other-run".to_string())
+        );
 
         let _ = pty.close(&ctx.session_id).await;
     }

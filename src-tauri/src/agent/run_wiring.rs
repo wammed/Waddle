@@ -22,7 +22,7 @@ use crate::agent::delegation::{
 };
 use crate::agent::execution_context::{
     apply_result_with_shell_exit, is_unexpected_shell_exit, BoundAgentSafeExecutor,
-    ExecutionContextError, ExecutionContextRegistry,
+    ExecutionContextError, ExecutionContextRegistry, HandoffOutcome,
 };
 use crate::agent::investigation::AgentSafeCommandExecutor;
 use crate::agent::plan_manager::{ManagedTaskPlan, PlanBindingError};
@@ -615,6 +615,19 @@ pub async fn cancel_wired_run(
     now_ms: i64,
 ) -> Result<CancelRunOutcome, RunWiringError> {
     Ok(cancel_run(run, active_step_index, supervisor, contexts, pty, now_ms).await?)
+}
+
+/// Explicit Step 7.9 handoff entry point (`D-B3`).
+///
+/// Kept separate from automatic run completion so Phase 8 UI can decide when to adopt the
+/// released dedicated pane as a normal user pane.
+pub async fn handoff_wired_run(
+    run: &AgentRun,
+    contexts: &mut ExecutionContextRegistry,
+    pty: &PtyManager,
+    now_ms: i64,
+) -> Result<HandoffOutcome, RunWiringError> {
+    Ok(contexts.handoff_for_run(pty, run, now_ms).await?)
 }
 
 async fn finalize_delegation_outcome(
