@@ -38,10 +38,11 @@ use crate::agent::process_supervisor::ProcessSupervisor;
 use crate::agent::request_analysis::RequestAnalysisResult;
 use crate::agent::run_state::{AgentRun, AgentRunState, RunTransitionReason};
 use crate::agent::run_wiring::{
-    resume_wired_run_after_approvals_with_cancel, start_wired_run_with_cancel, RunExecutionOutcome,
-    RunRuntimeHandles, RunStartOutcome, RunWiringError,
+    format_plan_stop_reason, resume_wired_run_after_approvals_with_cancel,
+    start_wired_run_with_cancel, RunExecutionOutcome, RunRuntimeHandles, RunStartOutcome,
+    RunWiringError,
 };
-use crate::agent::task_planner::{PlannedStepGate, TaskPlan};
+use crate::agent::task_planner::{PlanStatus, PlannedStepGate, TaskPlan};
 use crate::agent::types::AgentModelRouting;
 use crate::agent_review::approval::ApprovalRegistry;
 use crate::agent_review::normalization::AgentNormalizationContext;
@@ -460,7 +461,9 @@ impl AgentRunRegistry {
                 detail: e.to_string(),
             })?;
 
-        let requires_approval = !approval_required_step_indices(&initial_plan).is_empty();
+        let initial_stopped = initial_plan.status == PlanStatus::Stopped;
+        let requires_approval =
+            !initial_stopped && !approval_required_step_indices(&initial_plan).is_empty();
         let ws_path = workspace_root
             .as_deref()
             .map(str::trim)
@@ -493,7 +496,7 @@ impl AgentRunRegistry {
             had_execution_deferred: false,
             session_locked: false,
             terminal_error: None,
-            driving: !requires_approval,
+            driving: !initial_stopped && !requires_approval,
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
         };
@@ -518,8 +521,8 @@ impl AgentRunRegistry {
             evict_oldest_terminal_runs(&mut runs, &mut order);
         }
 
-        if requires_approval {
-            // Submit approvals synchronously (zero OS commands executed) so IPC returns AwaitingApproval.
+        if initial_stopped || requires_approval {
+            // Handle Stopped initial plans or submit approvals synchronously (zero OS commands executed).
             let start_res = drive_start_once(
                 &handle,
                 &self.supervisor,
@@ -1051,6 +1054,11 @@ async fn apply_start_outcome_to_record(
             rec.executed_results = exec.executed_results.clone();
             rec.had_execution_deferred = exec.had_execution_deferred;
             rec.session_locked = !exec.lock_released;
+            if rec.base_input.initial_plan.status == PlanStatus::Stopped {
+                rec.terminal_error = Some(format_plan_stop_reason(
+                    rec.base_input.initial_plan.stop_reason.as_ref(),
+                ));
+            }
         }
         Err(err) => {
             rec.terminal_error = Some(err.to_string());
@@ -1234,7 +1242,10 @@ mod tests {
         ExtractedRequestInfo, RequestAnalysisOutput, RequestIntent, TaskComplexity,
     };
     use crate::agent::review::ReviewResult;
-    use crate::agent::task_planner::{PlanStatus, PlanStepStatus, PlannedStep, StepLimitCheck};
+    use crate::agent::run_state::RunLimitKind;
+    use crate::agent::task_planner::{
+        PlanStatus, PlanStepStatus, PlanStopReason, PlannedStep, StepLimitCheck,
+    };
     use crate::agent::types::{
         evaluate_phase4_command_gate, ModelTarget, OrchestratorStage, Phase4ExecutionGate,
         SubagentInput, SubagentOutput, SubagentRole, SubagentStatus,
@@ -1956,5 +1967,100 @@ mod tests {
 
         let _ = pty.close(&sid_fail).await;
         let _ = pty.close(&sid_ok).await;
+    }
+
+    #[tokio::test]
+    async fn stopped_initial_plan_step_limit_exceeded_terminates_without_executing_or_leaking_invariant(
+    ) {
+        let ws = TempWorkspace::new("stopped_step_limit");
+        let pty = Arc::new(PtyManager::new());
+        let approvals = Arc::new(tokio::sync::Mutex::new(ApprovalRegistry::new()));
+        let store = Arc::new(HistoryStore::open_in_memory().unwrap());
+        let registry = make_registry();
+        let events: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_cb = Arc::clone(&events);
+        let sink: MilestoneEventSink = Arc::new(move |ev, rid| {
+            events_cb.lock().push((ev.to_string(), rid.to_string()));
+        });
+
+        let sid = provision_bash(&registry, &pty, &ws, "run-stopped-limit").await;
+        let steps: Vec<PlannedStep> = (1..=24)
+            .map(|i| {
+                let mut step = safe_step(i, "pwd", ws.path());
+                if i == 2 {
+                    step.gate = PlannedStepGate::RequiresApprovalNotExecuted;
+                }
+                step
+            })
+            .collect();
+        let mut plan = make_plan(steps);
+        plan.step_limit = StepLimitCheck {
+            max_steps: 20,
+            actual_steps: 24,
+            exceeded: true,
+        };
+        plan.mark_stopped(PlanStopReason::StepLimitExceeded {
+            actual_steps: 24,
+            max_steps: 20,
+        });
+
+        let start = registry
+            .start_registered_run(
+                "run-stopped-limit".to_string(),
+                sid.clone(),
+                sample_analysis(),
+                plan,
+                "too many steps".to_string(),
+                Some(ws.path_str()),
+                Some(ws.path_str()),
+                Some("/bin/bash".to_string()),
+                Vec::new(),
+                DelegationConfig::default(),
+                RunDriverSource::MockDriver(Arc::new(ScriptedDriver { fail_message: None })),
+                Arc::clone(&pty),
+                Arc::clone(&approvals),
+                store,
+                Some(sink),
+                300,
+            )
+            .await
+            .unwrap();
+
+        let snap = start.snapshot;
+        assert_eq!(snap.state, AgentRunState::Failed);
+        assert!(!snap.driving);
+        assert!(!snap.session_locked);
+        assert_eq!(snap.total_steps_executed, 0);
+        assert!(snap.approval_bindings.is_empty());
+        assert_eq!(
+            snap.terminal_reason,
+            Some(RunTransitionReason::LimitReached {
+                kind: RunLimitKind::StepLimitExceeded {
+                    actual_steps: 24,
+                    max_steps: 20,
+                }
+            })
+        );
+        let err_text = snap
+            .terminal_error
+            .as_deref()
+            .expect("terminal_error must carry user-readable stop reason");
+        assert!(err_text.contains("step limit exceeded"));
+        assert!(err_text.contains("24"));
+        assert!(err_text.contains("20"));
+        assert!(!err_text.contains("plan must be Pending"));
+        assert!(!err_text.contains("when adopted"));
+
+        let apr_snap = approvals.lock().await.list_snapshot(300, None);
+        assert!(apr_snap.items.is_empty());
+        assert_eq!(
+            *events.lock(),
+            vec![(
+                EVENT_AGENT_RUN_FAILED.to_string(),
+                "run-stopped-limit".to_string()
+            )]
+        );
+
+        let _ = pty.close(&sid).await;
     }
 }

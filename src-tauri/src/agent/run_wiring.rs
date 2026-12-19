@@ -28,10 +28,10 @@ use crate::agent::investigation::AgentSafeCommandExecutor;
 use crate::agent::plan_manager::{ManagedTaskPlan, PlanBindingError};
 use crate::agent::process_supervisor::{ProcessSupervisor, SupervisorError};
 use crate::agent::run_state::{
-    map_delegation_result, AgentRun, AgentRunState, RunInconsistencyKind, RunStateError,
-    RunTransitionReason,
+    map_delegation_result, map_plan_stop_reason, AgentRun, AgentRunState, RunInconsistencyKind,
+    RunStateError, RunTransitionReason,
 };
-use crate::agent::task_planner::{PlanStatus, PlannedStepGate, TaskPlan};
+use crate::agent::task_planner::{PlanStatus, PlanStopReason, PlannedStepGate, TaskPlan};
 use crate::agent::types::AgentSafeCommand;
 use crate::agent_review::approval::ApprovalRegistry;
 use crate::agent_review::normalization::AgentNormalizationContext;
@@ -257,6 +257,69 @@ pub async fn start_wired_run(
     .await
 }
 
+/// Formats a Phase 4 `PlanStopReason` into a concise, user-facing terminal message
+/// without leaking internal invariant errors (such as `adopt_plan` status checks).
+pub(crate) fn format_plan_stop_reason(stop_reason: Option<&PlanStopReason>) -> String {
+    match stop_reason {
+        Some(PlanStopReason::StepLimitExceeded {
+            actual_steps,
+            max_steps,
+        }) => {
+            format!("Plan stopped: step limit exceeded ({actual_steps} steps > max {max_steps}).")
+        }
+        Some(PlanStopReason::StepTimeout {
+            step_index,
+            timeout_secs,
+        }) => format!("Plan stopped: step #{step_index} timed out after {timeout_secs}s."),
+        Some(PlanStopReason::ApprovalRequired { step_index }) => {
+            format!("Plan stopped: step #{step_index} requires approval.")
+        }
+        Some(PlanStopReason::BlockedByPolicy { step_index, reason }) => {
+            format!("Plan stopped: step #{step_index} blocked by policy ({reason}).")
+        }
+        Some(PlanStopReason::ReplanLimitExceeded {
+            replans,
+            max_replans,
+        }) => {
+            format!("Plan stopped: replan limit exceeded ({replans} > max {max_replans}).")
+        }
+        Some(PlanStopReason::Failed { reason }) => format!("Plan stopped: {reason}"),
+        Some(PlanStopReason::UserCancelled) => "Plan stopped: cancelled by user.".to_string(),
+        None => "Run stopped without explicit stop reason".to_string(),
+    }
+}
+
+fn map_stopped_plan(
+    from: AgentRunState,
+    stop_reason: Option<&PlanStopReason>,
+) -> (AgentRunState, RunTransitionReason) {
+    match stop_reason {
+        Some(reason) => {
+            let mapped = map_plan_stop_reason(reason);
+            // Only emit transitions that are valid terminal transitions from `from`;
+            // otherwise fall back to Failed(ExecutionError) matching result_aggregation's Stopped -> Failed.
+            if mapped.target_state.is_terminal()
+                && mapped.reason.is_valid_for(from, mapped.target_state)
+            {
+                (mapped.target_state, mapped.reason)
+            } else {
+                (
+                    AgentRunState::Failed,
+                    RunTransitionReason::ExecutionError {
+                        detail: format_plan_stop_reason(Some(reason)),
+                    },
+                )
+            }
+        }
+        None => (
+            AgentRunState::Failed,
+            RunTransitionReason::ExecutionError {
+                detail: format_plan_stop_reason(None),
+            },
+        ),
+    }
+}
+
 /// Variant of `start_wired_run` accepting an optional monotonic cancel token (`D-P8-02`).
 ///
 /// When `cancel_requested` is `None`, behavior is identical to `start_wired_run`.
@@ -282,13 +345,30 @@ pub async fn start_wired_run_with_cancel(
         .lock()
         .verify_execution_target(run.run_id(), session_id)?;
 
-    // 2. Move Created -> Planning, adopt initial plan, and derive Planning transition (Step 7.2).
+    // 2. Move Created -> Planning, terminate cleanly if planner returned a Stopped plan
+    // (e.g. StepLimitExceeded without truncation), otherwise adopt and derive transition (Step 7.2).
     if run.state() == AgentRunState::Created {
         run.transition(
             AgentRunState::Planning,
             RunTransitionReason::PlanningStarted,
             now_ms,
         )?;
+    }
+    if delegation_input.initial_plan.status == PlanStatus::Stopped {
+        let (target_state, reason) = map_stopped_plan(
+            AgentRunState::Planning,
+            delegation_input.initial_plan.stop_reason.as_ref(),
+        );
+        run.transition(target_state, reason, now_ms)?;
+        return Ok(RunStartOutcome::Finished(RunExecutionOutcome {
+            run_id: run.run_id().to_string(),
+            session_id: session_id.to_string(),
+            final_state: run.state(),
+            terminal_reason: run.terminal_reason().cloned(),
+            executed_results: Vec::new(),
+            lock_released: true,
+            had_execution_deferred: false,
+        }));
     }
     handles
         .plan_manager
