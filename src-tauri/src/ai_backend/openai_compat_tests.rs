@@ -702,6 +702,38 @@ async fn test_timeout_and_403_error_mapping() {
 }
 
 #[tokio::test]
+async fn test_default_timeout_is_300s_for_chat_and_stream() {
+    let transport = Arc::new(MockTransport::new());
+    let adapter = OpenAiCompatAdapter::with_transport(
+        LocalAiEndpoint::parse("http://127.0.0.1:1234/v1").unwrap(),
+        ApiAuth::None,
+        transport.clone(),
+    );
+
+    transport.push_json(Ok(LocalHttpResponse {
+        status: 200,
+        body: br#"{"id":"c1","model":"local","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#.to_vec(),
+    }));
+    let req = ChatCompletionRequest::new("local", vec![ChatMessage::user("hi")]);
+    assert!(req.timeout_ms.is_none());
+    adapter.chat_completion(req.clone()).await.unwrap();
+
+    transport.push_stream(Ok(LocalHttpStreamResponse {
+        status: 200,
+        body_stream: Box::pin(stream::iter(vec![Ok(
+            b"data: {\"id\":\"c1\",\"model\":\"local\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_vec(),
+        )])),
+    }));
+    let mut chat_stream = adapter.stream_chat(req).await.unwrap();
+    while chat_stream.next().await.is_some() {}
+
+    let recorded = transport.recorded();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0].timeout, Duration::from_secs(300));
+    assert_eq!(recorded[1].timeout, Duration::from_secs(300));
+}
+
+#[tokio::test]
 #[ignore = "requires local llama-server running at 127.0.0.1:9931"]
 async fn test_live_llama_server_smoke() {
     let ep = LocalAiEndpoint::parse("http://127.0.0.1:9931").unwrap();

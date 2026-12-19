@@ -21,7 +21,7 @@ const API_TAGS_PATH: ApiPath = ApiPath::new_checked("/api/tags");
 const API_SHOW_PATH: ApiPath = ApiPath::new_checked("/api/show");
 const API_CHAT_PATH: ApiPath = ApiPath::new_checked("/api/chat");
 
-const DEFAULT_OLLAMA_TIMEOUT: Duration = Duration::from_secs(60);
+const DEFAULT_OLLAMA_TIMEOUT: Duration = Duration::from_secs(300);
 const HEALTH_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_NDJSON_LINE_BYTES: usize = 1024 * 1024;
 const MAX_STREAM_ERROR_BODY_BYTES: usize = 8 * 1024;

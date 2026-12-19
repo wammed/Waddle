@@ -21,7 +21,7 @@ const MODELS_PATH: ApiPath = ApiPath::new_checked("/models");
 const V1_CHAT_COMPLETIONS_PATH: ApiPath = ApiPath::new_checked("/v1/chat/completions");
 const CHAT_COMPLETIONS_PATH: ApiPath = ApiPath::new_checked("/chat/completions");
 
-const DEFAULT_OPENAI_TIMEOUT: Duration = Duration::from_secs(60);
+const DEFAULT_OPENAI_TIMEOUT: Duration = Duration::from_secs(300);
 const HEALTH_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
 const MAX_SSE_EVENT_BYTES: usize = 2 * 1024 * 1024;

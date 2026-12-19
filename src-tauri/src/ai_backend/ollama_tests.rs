@@ -610,6 +610,38 @@ async fn test_timeout_and_403_error_mapping() {
 }
 
 #[tokio::test]
+async fn test_default_timeout_is_300s_for_chat_and_stream() {
+    let transport = Arc::new(MockTransport::new());
+    let adapter = OllamaAdapter::with_transport(
+        LocalAiEndpoint::default_ollama(),
+        ApiAuth::None,
+        transport.clone(),
+    );
+
+    transport.push_json(Ok(LocalHttpResponse {
+        status: 200,
+        body: br#"{"model":"qwen3:8b","message":{"role":"assistant","content":"ok"},"done":true,"done_reason":"stop"}"#.to_vec(),
+    }));
+    let req = ChatCompletionRequest::new("qwen3:8b", vec![ChatMessage::user("hi")]);
+    assert!(req.timeout_ms.is_none());
+    adapter.chat_completion(req.clone()).await.unwrap();
+
+    transport.push_stream(Ok(LocalHttpStreamResponse {
+        status: 200,
+        body_stream: Box::pin(stream::iter(vec![Ok(
+            b"{\"model\":\"qwen3:8b\",\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"done\":true}\n".to_vec(),
+        )])),
+    }));
+    let mut chat_stream = adapter.stream_chat(req).await.unwrap();
+    while chat_stream.next().await.is_some() {}
+
+    let recorded = transport.recorded();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0].timeout, Duration::from_secs(300));
+    assert_eq!(recorded[1].timeout, Duration::from_secs(300));
+}
+
+#[tokio::test]
 #[ignore = "requires local Ollama server running at 127.0.0.1:11434"]
 async fn test_live_ollama_smoke() {
     let adapter = OllamaAdapter::new(LocalAiEndpoint::default_ollama(), ApiAuth::None);
