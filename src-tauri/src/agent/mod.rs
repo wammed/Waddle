@@ -11,6 +11,7 @@ pub mod request_analysis;
 pub mod result_aggregation;
 pub mod review;
 pub mod run_state;
+pub mod run_wiring;
 pub mod task_planner;
 pub mod types;
 
@@ -86,6 +87,10 @@ pub use run_state::{
     check_approvals_ready, map_aggregated_outcome, map_delegation_result, map_plan_stop_reason,
     AgentRun, AgentRunState, RunInconsistencyKind, RunLimitKind, RunStateError, RunStopMapping,
     RunTimeoutKind, RunTransitionReason, RunTransitionRecord,
+};
+pub use run_wiring::{
+    cancel_wired_run, offset_replan_step_indices, resume_wired_run_after_approvals,
+    start_wired_run, RunExecutionOutcome, RunRuntimeHandles, RunStartOutcome, RunWiringError,
 };
 pub use task_planner::{
     create_task_plan, task_plan_json_schema, validate_task_plan_model_output, PlanLoopDecision,
