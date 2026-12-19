@@ -147,4 +147,40 @@ describe('Phase 8 Step 8.5: PipelineBuilderPanel & PipelineBuilderModal', () => 
     expect(emptySent).toBeNull();
     expect(onExecute).toHaveBeenCalledTimes(1);
   });
+
+  it('supports controlled stages for tab persistence and provides aria-labels on icon-only controls', () => {
+    const preserved = [
+      { id: 'p1', command: 'ls -la' },
+      { id: 'p2', command: 'grep Cargo' },
+    ];
+    const html = renderToStaticMarkup(
+      <I18nProvider language="en-US">
+        <PipelineBuilderPanel
+          stages={preserved}
+          onStagesChange={vi.fn()}
+          onExecute={vi.fn()}
+        />
+      </I18nProvider>
+    );
+    expect(html).toContain('ls -la | grep Cargo');
+    expect(html).toContain('aria-label="Stage 1 command"');
+    expect(html).toContain('aria-label="Stage 2 command"');
+    expect(html).toContain('aria-label="Move stage up"');
+    expect(html).toContain('aria-label="Move stage down"');
+    expect(html).toContain('aria-label="Remove stage"');
+
+    // Modal wrapper keeps uncontrolled behavior with initialCommand
+    const modalHtml = renderToStaticMarkup(
+      <I18nProvider language="en-US">
+        <PipelineBuilderModal
+          isOpen={true}
+          onClose={vi.fn()}
+          onExecute={vi.fn()}
+          initialCommand="echo hi | cat"
+        />
+      </I18nProvider>
+    );
+    expect(modalHtml).toContain('echo hi | cat');
+    expect(modalHtml).not.toContain('ls -la | grep Cargo');
+  });
 });

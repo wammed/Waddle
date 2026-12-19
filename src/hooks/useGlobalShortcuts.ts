@@ -217,6 +217,27 @@ export function handleGlobalShortcutKeyDown(
   }
 }
 
+export function focusActiveTerminalPane(
+  doc: Document | undefined = typeof document !== 'undefined' ? document : undefined
+): boolean {
+  if (!doc) return false;
+  const activeEl = doc.activeElement as HTMLElement | null;
+  if (activeEl?.closest?.('.modal-backdrop, .editor-container')) {
+    return false;
+  }
+  const wrappers = Array.from(doc.querySelectorAll<HTMLElement>('.terminal-wrapper'));
+  const visibleWrapper = wrappers.find((el) => el.style.display !== 'none') ?? wrappers[0];
+  const target =
+    visibleWrapper?.querySelector<HTMLTextAreaElement>(
+      '.pane-item.active textarea.xterm-helper-textarea'
+    ) ??
+    visibleWrapper?.querySelector<HTMLTextAreaElement>('.pane-item.active textarea') ??
+    doc.querySelector<HTMLTextAreaElement>('textarea.xterm-helper-textarea');
+  if (!target) return false;
+  target.focus();
+  return true;
+}
+
 export function useGlobalShortcuts(options: UseGlobalShortcutsOptions) {
   const {
     activeTab,

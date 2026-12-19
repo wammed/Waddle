@@ -229,4 +229,35 @@ describe('AiSidebar (430px 4-tab Copilot panel)', () => {
     expect(src).toContain('chatTextareaRef.current?.focus()');
     expect(src).toContain('chatModeRequest.seq === lastAppliedModeSeqRef.current');
   });
+
+  it('lifts Agent run and Pipeline stage state and adds landmark/button aria attributes', () => {
+    const html = renderToStaticMarkup(
+      <I18nProvider language="en-US">
+        <AiSidebar
+          isOpen={true}
+          onClose={vi.fn()}
+          context={baseContext}
+          onInsertCommand={vi.fn()}
+          onExecuteCommand={vi.fn()}
+          activeTab="chat"
+        />
+      </I18nProvider>
+    );
+    expect(html).toContain('aria-label="Waddle Dock"');
+    expect(html).toContain('aria-label="Export Chat"');
+    expect(html).toContain('aria-haspopup="menu"');
+    expect(html).toContain('aria-expanded="false"');
+    expect(html).toContain('aria-label="Clear"');
+    expect(html).toContain('aria-label="Close"');
+    expect(html).toContain('aria-label="Ask anything...');
+    expect(html).toContain('id="btn-send-chat"');
+    expect(html).toContain('aria-label="Chat"');
+
+    const src = readFileSync(resolve(process.cwd(), 'src/components/AiSidebar.tsx'), 'utf8');
+    expect(src).toContain('onSnapshotChange={setAgentRunSnapshot}');
+    expect(src).toContain('onRequestTextChange={setAgentRunRequestText}');
+    expect(src).toContain('stages={pipelineStages}');
+    expect(src).toContain('onStagesChange={setPipelineStages}');
+    expect(src).toContain("if (e.key === 'Escape')");
+  });
 });

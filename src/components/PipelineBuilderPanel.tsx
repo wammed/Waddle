@@ -26,6 +26,8 @@ export interface PipelinePreset {
 export interface PipelineBuilderPanelProps {
   onExecute: (pipelineCommand: string) => void;
   initialCommand?: string;
+  stages?: PipelineStage[];
+  onStagesChange?: (stages: PipelineStage[]) => void;
 }
 
 export const DEFAULT_PIPELINE_STAGES: PipelineStage[] = [
@@ -178,20 +180,34 @@ export function applyPipelinePreset(preset: PipelinePreset): PipelineStage[] {
 export const PipelineBuilderPanel: React.FC<PipelineBuilderPanelProps> = ({
   onExecute,
   initialCommand,
+  stages: controlledStages,
+  onStagesChange,
 }) => {
   const { language } = useI18n();
   const isJa = language === 'ja';
-  const [stages, setStages] = useState<PipelineStage[]>(
+  const [internalStages, setInternalStages] = useState<PipelineStage[]>(
     () => parseInitialPipelineStages(initialCommand) ?? DEFAULT_PIPELINE_STAGES
   );
+  const stages = controlledStages ?? internalStages;
+  const updateStages = (
+    updater: PipelineStage[] | ((prev: PipelineStage[]) => PipelineStage[])
+  ) => {
+    if (onStagesChange) {
+      const next = typeof updater === 'function' ? updater(stages) : updater;
+      onStagesChange(next);
+    } else {
+      setInternalStages(updater);
+    }
+  };
   const [copied, setCopied] = useState(false);
 
   useEffect(() => {
+    if (controlledStages) return;
     const parsed = parseInitialPipelineStages(initialCommand);
     if (parsed) {
-      setStages(parsed);
+      setInternalStages(parsed);
     }
-  }, [initialCommand]);
+  }, [initialCommand, controlledStages]);
 
   const fullPipelineCommand = composePipelineCommand(stages);
 
@@ -218,7 +234,7 @@ export const PipelineBuilderPanel: React.FC<PipelineBuilderPanelProps> = ({
             key={idx}
             type="button"
             className="pipeline-preset-btn"
-            onClick={() => setStages(applyPipelinePreset(p))}
+            onClick={() => updateStages(applyPipelinePreset(p))}
           >
             {p.name}
           </button>
@@ -236,35 +252,39 @@ export const PipelineBuilderPanel: React.FC<PipelineBuilderPanelProps> = ({
                 type="text"
                 className="pipeline-stage-input"
                 value={stage.command}
-                onChange={(e) => setStages((prev) => updatePipelineStage(prev, stage.id, e.target.value))}
+                onChange={(e) => updateStages((prev) => updatePipelineStage(prev, stage.id, e.target.value))}
                 placeholder="例: grep 'error'"
+                aria-label={isJa ? `ステージ ${idx + 1} のコマンド` : `Stage ${idx + 1} command`}
               />
 
               <div className="pipeline-stage-controls">
                 <button
                   type="button"
                   className="pipeline-icon-btn"
-                  onClick={() => setStages((prev) => movePipelineStage(prev, idx, 'up'))}
+                  onClick={() => updateStages((prev) => movePipelineStage(prev, idx, 'up'))}
                   disabled={idx === 0}
-                  title="上へ移動"
+                  title={isJa ? '上へ移動' : 'Move stage up'}
+                  aria-label={isJa ? '上へ移動' : 'Move stage up'}
                 >
                   <ChevronUp size={14} />
                 </button>
                 <button
                   type="button"
                   className="pipeline-icon-btn"
-                  onClick={() => setStages((prev) => movePipelineStage(prev, idx, 'down'))}
+                  onClick={() => updateStages((prev) => movePipelineStage(prev, idx, 'down'))}
                   disabled={idx === stages.length - 1}
-                  title="下へ移動"
+                  title={isJa ? '下へ移動' : 'Move stage down'}
+                  aria-label={isJa ? '下へ移動' : 'Move stage down'}
                 >
                   <ChevronDown size={14} />
                 </button>
                 <button
                   type="button"
                   className="pipeline-icon-btn danger"
-                  onClick={() => setStages((prev) => removePipelineStage(prev, stage.id))}
+                  onClick={() => updateStages((prev) => removePipelineStage(prev, stage.id))}
                   disabled={stages.length <= 1}
-                  title="ステージを削除"
+                  title={isJa ? 'ステージを削除' : 'Remove stage'}
+                  aria-label={isJa ? 'ステージを削除' : 'Remove stage'}
                 >
                   <Trash2 size={14} />
                 </button>
@@ -285,7 +305,7 @@ export const PipelineBuilderPanel: React.FC<PipelineBuilderPanelProps> = ({
             type="button"
             className="pipeline-add-btn"
             data-testid="pipeline-add-stage-btn"
-            onClick={() => setStages((prev) => addPipelineStage(prev))}
+            onClick={() => updateStages((prev) => addPipelineStage(prev))}
           >
             <Plus size={14} />
             {isJa ? 'パイプ (|) を追加' : 'Add Pipe (|)'}
@@ -297,7 +317,7 @@ export const PipelineBuilderPanel: React.FC<PipelineBuilderPanelProps> = ({
                 key={idx}
                 type="button"
                 className="pipeline-snippet-btn"
-                onClick={() => setStages((prev) => addPipelineStage(prev, snip))}
+                onClick={() => updateStages((prev) => addPipelineStage(prev, snip))}
               >
                 + {snip}
               </button>

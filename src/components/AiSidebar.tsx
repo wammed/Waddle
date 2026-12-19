@@ -29,7 +29,11 @@ import { maskSecrets } from '../services/secretMasker';
 import { HistoryPanelTab } from './HistoryPanelTab';
 import { AgentApprovalPanel } from './AgentApprovalPanel';
 import { AgentRunPanel } from './AgentRunPanel';
-import { PipelineBuilderPanel } from './PipelineBuilderPanel';
+import {
+  DEFAULT_PIPELINE_STAGES,
+  PipelineBuilderPanel,
+  type PipelineStage,
+} from './PipelineBuilderPanel';
 import type { AgentRunSnapshot } from '../services/tauriApi';
 import {
   ChatMode,
@@ -120,6 +124,11 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({
   const [copiedCode, setCopiedCode] = useState<string | null>(null);
   const [confirmCmd, setConfirmCmd] = useState<string | null>(null);
   const [isExportMenuOpen, setIsExportMenuOpen] = useState(false);
+  const [agentRunSnapshot, setAgentRunSnapshot] = useState<AgentRunSnapshot | null>(
+    initialAgentRunSnapshot ?? null
+  );
+  const [agentRunRequestText, setAgentRunRequestText] = useState('');
+  const [pipelineStages, setPipelineStages] = useState<PipelineStage[]>(DEFAULT_PIPELINE_STAGES);
   const chatBottomRef = useRef<HTMLDivElement>(null);
   const chatTextareaRef = useRef<HTMLTextAreaElement>(null);
   const lastAppliedModeSeqRef = useRef<number>(0);
@@ -181,16 +190,26 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({
     setIsExportMenuOpen(false);
   };
 
-  // Close export menu on outside click
+  // Close export menu on outside click or Escape (matches FileTreeSidebar / EditorPane popovers)
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
       if (exportMenuRef.current && !exportMenuRef.current.contains(e.target as Node)) {
         setIsExportMenuOpen(false);
       }
     };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        setIsExportMenuOpen(false);
+      }
+    };
     if (isExportMenuOpen) {
       document.addEventListener('mousedown', handleClickOutside);
-      return () => document.removeEventListener('mousedown', handleClickOutside);
+      document.addEventListener('keydown', handleKeyDown);
+      return () => {
+        document.removeEventListener('mousedown', handleClickOutside);
+        document.removeEventListener('keydown', handleKeyDown);
+      };
     }
   }, [isExportMenuOpen]);
 
@@ -375,7 +394,11 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({
   if (!isOpen) return null;
 
   return (
-    <aside className="ai-sidebar copilot-panel" data-active-tab={currentTab}>
+    <aside
+      className="ai-sidebar copilot-panel"
+      data-active-tab={currentTab}
+      aria-label={t.copilot.title}
+    >
       <div className="sidebar-header">
         <div className="sidebar-title">
           <Bot size={16} />
@@ -388,6 +411,9 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({
               className={`action-btn ${isExportMenuOpen ? 'active' : ''}`}
               onClick={() => setIsExportMenuOpen(!isExportMenuOpen)}
               title={t.copilot.exportChat}
+              aria-label={t.copilot.exportChat}
+              aria-haspopup="menu"
+              aria-expanded={isExportMenuOpen}
               disabled={messages.length <= 1}
             >
               <Download size={13} />
@@ -467,11 +493,17 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({
               className="action-btn"
               onClick={handleClearHistory}
               title={t.common.clear}
+              aria-label={t.common.clear}
             >
               <Trash2 size={13} />
             </button>
           )}
-          <button className="action-btn" onClick={onClose} title={t.common.close}>
+          <button
+            className="action-btn"
+            onClick={onClose}
+            title={t.common.close}
+            aria-label={t.common.close}
+          >
             <X size={14} />
           </button>
         </div>
@@ -701,6 +733,11 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({
                 ? t.aiCommand.promptPlaceholder
                 : t.copilot.promptPlaceholder
             }
+            aria-label={
+              chatMode === 'command'
+                ? t.aiCommand.promptPlaceholder
+                : t.copilot.promptPlaceholder
+            }
             rows={1}
             value={input}
             disabled={chatMode === 'command' && isGenerating}
@@ -718,7 +755,8 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({
             style={{ padding: '6px 10px', borderRadius: '6px' }}
             onClick={handleSubmit}
             disabled={isBusy || !input.trim()}
-            title={chatMode === 'command' ? t.aiCommand.generate : undefined}
+            title={chatMode === 'command' ? t.aiCommand.generate : t.copilot.commandMode.chatLabel}
+            aria-label={chatMode === 'command' ? t.aiCommand.generate : t.copilot.commandMode.chatLabel}
           >
             {isBusy ? (
               <Loader2 size={14} className="animate-spin" />
@@ -747,7 +785,10 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({
             cwd={context.cwd}
             context={context}
             aiConfig={aiConfig}
-            initialSnapshot={initialAgentRunSnapshot}
+            initialSnapshot={agentRunSnapshot}
+            initialRequestText={agentRunRequestText}
+            onSnapshotChange={setAgentRunSnapshot}
+            onRequestTextChange={setAgentRunRequestText}
           />
           <AgentApprovalPanel
             cwd={context.cwd}
@@ -758,7 +799,11 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({
       )}
 
       {currentTab === 'pipeline' && (
-        <PipelineBuilderPanel onExecute={onExecuteCommand} />
+        <PipelineBuilderPanel
+          stages={pipelineStages}
+          onStagesChange={setPipelineStages}
+          onExecute={onExecuteCommand}
+        />
       )}
 
       {currentTab === 'chat' && confirmCmd && (

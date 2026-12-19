@@ -21,6 +21,7 @@ import {
   resumeAgentRunFlow,
   shouldListenAgentRunEvents,
   shouldPollAgentRun,
+  shouldReconnectAgentRun,
   startAgentRunFlow,
   subscribeAgentRunEvents,
   summarizeAgentRunFlow,
@@ -394,5 +395,29 @@ describe('Phase 8 Step 8.3: AgentRunPanel & lifecycle helpers', () => {
     });
     expect(onErrorReject).toHaveBeenCalledWith('Summary failed: offline');
     expect(snap.state).toBe('failed');
+  });
+
+  it('reconnects non-terminal tracked runs on tab return, skips terminal runs, and exposes aria-live status', () => {
+    expect(shouldReconnectAgentRun(null)).toBe(false);
+    expect(shouldReconnectAgentRun(makeSnapshot({ state: 'running', driving: true }))).toBe(true);
+    expect(shouldReconnectAgentRun(makeSnapshot({ state: 'awaiting_approval', driving: false }))).toBe(true);
+    expect(shouldReconnectAgentRun(makeSnapshot({ state: 'completed', driving: false }))).toBe(false);
+    expect(shouldReconnectAgentRun(makeSnapshot({ state: 'failed', driving: false }))).toBe(false);
+    expect(shouldReconnectAgentRun(makeSnapshot({ state: 'cancelled', driving: false }))).toBe(false);
+
+    const html = renderToStaticMarkup(
+      <I18nProvider language="en-US">
+        <AgentRunPanel
+          cwd={baseContext.cwd}
+          context={baseContext}
+          initialSnapshot={makeSnapshot({ state: 'running', driving: true })}
+        />
+      </I18nProvider>
+    );
+    expect(html).toContain('role="status"');
+    expect(html).toContain('aria-live="polite"');
+    expect(html).toContain('aria-atomic="true"');
+    expect(html).toContain('aria-label="Refresh Run"');
+    expect(html).toContain('aria-label="Describe the task for Waddle Dock Agent to plan and run..."');
   });
 });

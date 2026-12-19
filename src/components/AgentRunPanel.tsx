@@ -41,6 +41,10 @@ export function shouldListenAgentRunEvents(snapshot: AgentRunSnapshot | null): b
   return Boolean(snapshot && !isAgentRunTerminalState(snapshot.state));
 }
 
+export function shouldReconnectAgentRun(snapshot: AgentRunSnapshot | null): boolean {
+  return shouldListenAgentRunEvents(snapshot);
+}
+
 export function getAgentRunStateTone(
   state: AgentRunStateName
 ): 'safe' | 'review' | 'block' | 'neutral' | 'active' {
@@ -305,6 +309,8 @@ export interface AgentRunPanelProps {
   aiConfig?: AppConfig['ai'];
   initialSnapshot?: AgentRunSnapshot | null;
   initialRequestText?: string;
+  onSnapshotChange?: (snapshot: AgentRunSnapshot | null) => void;
+  onRequestTextChange?: (requestText: string) => void;
 }
 
 export const AgentRunPanel: React.FC<AgentRunPanelProps> = ({
@@ -313,6 +319,8 @@ export const AgentRunPanel: React.FC<AgentRunPanelProps> = ({
   aiConfig,
   initialSnapshot = null,
   initialRequestText = '',
+  onSnapshotChange,
+  onRequestTextChange,
 }) => {
   const { t } = useI18n();
   const r = t.copilot.agentRun;
@@ -320,6 +328,13 @@ export const AgentRunPanel: React.FC<AgentRunPanelProps> = ({
   const [requestInput, setRequestInput] = useState(initialRequestText);
   const [submittedRequest, setSubmittedRequest] = useState(initialRequestText);
   const [snapshot, setSnapshot] = useState<AgentRunSnapshot | null>(initialSnapshot);
+  const updateSnapshot = useCallback(
+    (next: AgentRunSnapshot | null) => {
+      setSnapshot(next);
+      onSnapshotChange?.(next);
+    },
+    [onSnapshotChange]
+  );
   const [isStarting, setIsStarting] = useState(false);
   const [isResuming, setIsResuming] = useState(false);
   const [isCancelling, setIsCancelling] = useState(false);
@@ -345,23 +360,37 @@ export const AgentRunPanel: React.FC<AgentRunPanelProps> = ({
     };
   }, []);
 
-  const refreshSnapshot = useCallback(async (runId: string) => {
-    if (!runId) return;
-    setIsRefreshing(true);
-    try {
-      const next = await refreshAgentRunSnapshotFlow(runId);
-      if (!mountedRef.current || activeRunIdRef.current !== runId) return;
-      setSnapshot(next);
-      setSnapshotError(null);
-    } catch (err: unknown) {
-      if (!mountedRef.current || activeRunIdRef.current !== runId) return;
-      setSnapshotError(err instanceof Error ? err.message : String(err));
-    } finally {
-      if (mountedRef.current && activeRunIdRef.current === runId) {
-        setIsRefreshing(false);
+  const refreshSnapshot = useCallback(
+    async (runId: string) => {
+      if (!runId) return;
+      setIsRefreshing(true);
+      try {
+        const next = await refreshAgentRunSnapshotFlow(runId);
+        if (!mountedRef.current || activeRunIdRef.current !== runId) return;
+        updateSnapshot(next);
+        setSnapshotError(null);
+      } catch (err: unknown) {
+        if (!mountedRef.current || activeRunIdRef.current !== runId) return;
+        setSnapshotError(err instanceof Error ? err.message : String(err));
+      } finally {
+        if (mountedRef.current && activeRunIdRef.current === runId) {
+          setIsRefreshing(false);
+        }
       }
+    },
+    [updateSnapshot]
+  );
+
+  // When returning to Agent tab with a non-terminal tracked run, pull once immediately
+  // to catch up on any transitions that occurred while the panel was unmounted.
+  const didInitialReconnectRef = useRef(false);
+  useEffect(() => {
+    if (didInitialReconnectRef.current) return;
+    didInitialReconnectRef.current = true;
+    if (initialSnapshot && shouldReconnectAgentRun(initialSnapshot) && isTauriRuntime()) {
+      void refreshSnapshot(initialSnapshot.run_id);
     }
-  }, []);
+  }, [initialSnapshot, refreshSnapshot]);
 
   const activeRunId = snapshot?.run_id ?? null;
   const isTerminal = snapshot ? isAgentRunTerminalState(snapshot.state) : false;
@@ -430,8 +459,9 @@ export const AgentRunPanel: React.FC<AgentRunPanelProps> = ({
       if (!mountedRef.current) return;
       activeRunIdRef.current = res.run_id;
       setSubmittedRequest(trimmed);
+      onRequestTextChange?.(trimmed);
       setExpandedSteps({});
-      setSnapshot(res.snapshot);
+      updateSnapshot(res.snapshot);
     } catch (err: unknown) {
       if (!mountedRef.current) return;
       setActionError(err instanceof Error ? err.message : String(err));
@@ -451,7 +481,7 @@ export const AgentRunPanel: React.FC<AgentRunPanelProps> = ({
     try {
       const next = await resumeAgentRunFlow(runId);
       if (!mountedRef.current || activeRunIdRef.current !== runId) return;
-      setSnapshot(next);
+      updateSnapshot(next);
     } catch (err: unknown) {
       if (!mountedRef.current || activeRunIdRef.current !== runId) return;
       setActionError(err instanceof Error ? err.message : String(err));
@@ -537,6 +567,7 @@ export const AgentRunPanel: React.FC<AgentRunPanelProps> = ({
             onClick={() => void refreshSnapshot(snapshot.run_id)}
             disabled={isRefreshing}
             title={r.refreshBtn}
+            aria-label={r.refreshBtn}
           >
             <RefreshCw size={12} className={isRefreshing ? 'animate-spin' : undefined} />
           </button>
@@ -548,9 +579,14 @@ export const AgentRunPanel: React.FC<AgentRunPanelProps> = ({
           className="agent-run-textarea"
           rows={2}
           placeholder={r.requestPlaceholder}
+          aria-label={r.requestPlaceholder}
           value={requestInput}
           disabled={isStarting}
-          onChange={(e) => setRequestInput(e.target.value)}
+          onChange={(e) => {
+            const val = e.target.value;
+            setRequestInput(val);
+            onRequestTextChange?.(val);
+          }}
         />
         <div className="agent-run-form-actions">
           <button
@@ -595,6 +631,9 @@ export const AgentRunPanel: React.FC<AgentRunPanelProps> = ({
             <span
               className={`agent-run-state-badge tone-${getAgentRunStateTone(snapshot.state)}`}
               data-testid="agent-run-state-badge"
+              role="status"
+              aria-live="polite"
+              aria-atomic="true"
             >
               {r.stateLabels[snapshot.state] ?? snapshot.state}
             </span>

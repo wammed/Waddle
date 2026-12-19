@@ -24,7 +24,11 @@ import { convertFileSrc } from '@tauri-apps/api/core';
 import waddleWallpaper from './assets/waddle-wallpaper.png';
 import { I18nProvider } from './i18n';
 import { useTerminalTabs } from './hooks/useTerminalTabs';
-import { useGlobalShortcuts, computeDockShortcutToggle } from './hooks/useGlobalShortcuts';
+import {
+  useGlobalShortcuts,
+  computeDockShortcutToggle,
+  focusActiveTerminalPane,
+} from './hooks/useGlobalShortcuts';
 
 const DEFAULT_CONFIG: AppConfig = {
   general: {
@@ -104,6 +108,18 @@ export function App() {
   // Modals and panels
   const [isAiCommandOpen, setIsAiCommandOpen] = useState(false);
   const [isAiSidebarOpen, setIsAiSidebarOpen] = useState(false);
+  const prevIsAiSidebarOpenRef = useRef(false);
+  useEffect(() => {
+    if (prevIsAiSidebarOpenRef.current && !isAiSidebarOpen) {
+      if (typeof requestAnimationFrame === 'function') {
+        const rafId = requestAnimationFrame(() => focusActiveTerminalPane());
+        prevIsAiSidebarOpenRef.current = isAiSidebarOpen;
+        return () => cancelAnimationFrame(rafId);
+      }
+      focusActiveTerminalPane();
+    }
+    prevIsAiSidebarOpenRef.current = isAiSidebarOpen;
+  }, [isAiSidebarOpen]);
   const [isEditorOpen, setIsEditorOpen] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [isFileTreeOpen, setIsFileTreeOpen] = useState(true);

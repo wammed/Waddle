@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import {
   computeDockShortcutToggle,
+  focusActiveTerminalPane,
   handleGlobalShortcutKeyDown,
   type UseGlobalShortcutsOptions,
 } from '../useGlobalShortcuts';
@@ -160,5 +161,38 @@ describe('Phase 8 Step 8.6: Ctrl+K and Ctrl+Shift+P Dock shortcuts', () => {
     const h = makeKeyEvent({ key: 'H', code: 'KeyH', ctrlKey: true, shiftKey: true });
     handleGlobalShortcutKeyDown(h.event, opts);
     expect(opts.onOpenHistoryTab).toHaveBeenCalledTimes(1);
+  });
+
+  it('returns focus to the visible active terminal pane when Dock closes unless inside modal/editor', () => {
+    const activeTextareaFocus = vi.fn();
+    const hiddenTextareaFocus = vi.fn();
+    const hiddenWrapper = {
+      style: { display: 'none' },
+      querySelector: () => ({ focus: hiddenTextareaFocus }),
+    };
+    const visibleWrapper = {
+      style: { display: 'block' },
+      querySelector: (selector: string) =>
+        selector.includes('.pane-item.active') ? { focus: activeTextareaFocus } : null,
+    };
+    const doc = {
+      activeElement: { closest: () => null },
+      querySelectorAll: () => [hiddenWrapper, visibleWrapper],
+      querySelector: () => null,
+    } as unknown as Document;
+
+    expect(focusActiveTerminalPane(doc)).toBe(true);
+    expect(activeTextareaFocus).toHaveBeenCalledTimes(1);
+    expect(hiddenTextareaFocus).not.toHaveBeenCalled();
+
+    const insideEditorDoc = {
+      activeElement: {
+        closest: (selector: string) => (selector.includes('.editor-container') ? {} : null),
+      },
+      querySelectorAll: () => [visibleWrapper],
+      querySelector: () => null,
+    } as unknown as Document;
+    expect(focusActiveTerminalPane(insideEditorDoc)).toBe(false);
+    expect(activeTextareaFocus).toHaveBeenCalledTimes(1);
   });
 });
