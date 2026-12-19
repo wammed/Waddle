@@ -871,6 +871,18 @@ body, html {
   z-index: 25;
 }
 
+/* Narrow window overlay mode (D-P8-06: 430px sidebar + 760px terminal min = 1190px) */
+@media (max-width: 1189px) {
+  .ai-sidebar {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 45;
+    box-shadow: -8px 0 28px rgba(0, 0, 0, 0.55);
+  }
+}
+
 .sidebar-header {
   padding: 12px 16px;
   border-bottom: 1px solid var(--border);

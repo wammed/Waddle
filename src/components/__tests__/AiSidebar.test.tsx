@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { describe, it, expect, vi } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { I18nProvider } from '../../i18n';
@@ -100,5 +102,35 @@ describe('AiSidebar (430px 4-tab Copilot panel)', () => {
       </I18nProvider>
     );
     expect(pipelineHtml).toContain('Open Pipeline Builder');
+  });
+
+  it('switches .ai-sidebar to a right-aligned overlay below 1190px while keeping 430px fixed width', () => {
+    const css = readFileSync(resolve(process.cwd(), 'src/index.css'), 'utf8');
+
+    const baseRuleMatch = css.match(/\.ai-sidebar\s*\{([^}]*)\}/);
+    expect(baseRuleMatch).not.toBeNull();
+    const baseRule = baseRuleMatch![1];
+    expect(baseRule).toMatch(/width:\s*430px\s*;/);
+    expect(baseRule).toMatch(/min-width:\s*430px\s*;/);
+    expect(baseRule).toMatch(/flex-shrink:\s*0\s*;/);
+    expect(baseRule).toMatch(/z-index:\s*25\s*;/);
+
+    const mediaQueryMatch = css.match(
+      /@media\s*\(\s*max-width:\s*1189px\s*\)\s*\{\s*\.ai-sidebar\s*\{([^}]*)\}\s*\}/
+    );
+    expect(mediaQueryMatch).not.toBeNull();
+    const overlayRule = mediaQueryMatch![1];
+    expect(overlayRule).toMatch(/position:\s*absolute\s*;/);
+    expect(overlayRule).toMatch(/top:\s*0\s*;/);
+    expect(overlayRule).toMatch(/right:\s*0\s*;/);
+    expect(overlayRule).toMatch(/bottom:\s*0\s*;/);
+    expect(overlayRule).toMatch(/box-shadow:\s*[^;]+;/);
+    expect(overlayRule).not.toMatch(/(?:^|;|\s)(?:min-|max-)?width\s*:/);
+
+    const errorBannerMatch = css.match(/\.error-banner\s*\{([^}]*)\}/);
+    const errorBannerZ = Number(errorBannerMatch?.[1].match(/z-index:\s*(\d+)/)?.[1] ?? 0);
+    const overlayZ = Number(overlayRule.match(/z-index:\s*(\d+)/)?.[1] ?? 0);
+    expect(overlayZ).toBeGreaterThan(errorBannerZ);
+    expect(overlayZ).toBeLessThan(70); // below popovers (70/75/95) and modals (100)
   });
 });
