@@ -519,6 +519,8 @@ impl ProcessSupervisor {
         };
 
         // 3. Subscribe BEFORE writing so fast commands cannot finish before observation starts.
+        // Snapshot the user `\x03` counter baseline (Step 7.7) before sending the command.
+        let baseline_user_interrupts = pty.user_interrupt_count(session_id).await.unwrap_or(0);
         let mut rx = pty
             .subscribe_output(session_id)
             .await
@@ -548,7 +550,12 @@ impl ProcessSupervisor {
                             }
                             Osc133Segment::Event(Osc133Event::CommandEnd { exit_code }) => {
                                 if saw_start {
-                                    let interrupted = interrupt_flag.load(Ordering::SeqCst);
+                                    let user_interrupted = pty
+                                        .user_interrupt_count(session_id)
+                                        .await
+                                        .is_ok_and(|c| c > baseline_user_interrupts);
+                                    let interrupted =
+                                        interrupt_flag.load(Ordering::SeqCst) || user_interrupted;
                                     let status = classify_command_end(exit_code, interrupted);
                                     let trust = if exit_code.is_some() {
                                         TrustLevel::Confirmed
@@ -1070,24 +1077,12 @@ mod tests {
             .unwrap_err();
         assert!(matches!(busy_err, SupervisorError::SessionBusy { .. }));
 
-        // Timeout sends Ctrl+C; depending on pty.rs interrupt chunk discard timing, D;130 yields
-        // Interrupted or (if swallowed in the discarded chunk) Unknown. Either way, shell survives!
+        // Step 7.7: D;130 coalesced with interrupt chunk is now forwarded to observers, so
+        // timeout interrupt must strictly resolve to Interrupted (exit 130), never Unknown.
         let slow_res = handle.await.unwrap().unwrap();
-        assert!(
-            matches!(
-                slow_res.status,
-                CommandState::Interrupted | CommandState::Unknown
-            ),
-            "unexpected status after timeout interrupt: {:?}",
-            slow_res.status
-        );
+        assert_eq!(slow_res.status, CommandState::Interrupted);
+        assert_eq!(slow_res.exit_code, Some(130));
 
-        // Wait briefly for prompt to settle after Ctrl+C if D;130 was swallowed, then run next command.
-        if slow_res.status == CommandState::Unknown {
-            let _ = sup_bg
-                .wait_for_shell_prompt(&pty, &info.id, Duration::from_secs(2))
-                .await;
-        }
         let after = supervisor
             .execute_in_session(
                 &pty,

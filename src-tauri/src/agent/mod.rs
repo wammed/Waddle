@@ -1,5 +1,6 @@
 pub mod analysis;
 pub mod approval_gate;
+pub mod cancellation;
 pub mod context;
 pub mod delegation;
 pub mod execution_context;
@@ -26,6 +27,9 @@ pub use analysis::{
 pub use approval_gate::{
     ApprovalGate, ApprovalGateError, ApprovalGateReadiness, ApprovalStepBinding,
     ApprovalSubmissionSpec,
+};
+pub use cancellation::{
+    cancel_run, finalize_user_interrupt_cancel, CancelRunError, CancelRunOutcome,
 };
 pub use context::{
     assemble_agent_context, load_history_context_for_agent, resolve_model_context_info_or_fallback,

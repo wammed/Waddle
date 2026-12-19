@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 use tauri::{AppHandle, Emitter};
@@ -142,6 +142,9 @@ struct Session {
     output_observers: Arc<parking_lot::Mutex<Vec<tokio::sync::mpsc::UnboundedSender<String>>>>,
     /// Exclusive Run ID holding the session input lock (Step 7.6). `None` for normal user panes.
     locked_by_run: Arc<parking_lot::Mutex<Option<String>>>,
+    /// Monotonic counter incremented when a user `\x03` stop signal passes `PtyManager::write`
+    /// (Step 7.7). Compared against a per-step baseline by `ProcessSupervisor`.
+    user_interrupt_count: Arc<AtomicU64>,
 }
 
 /// Scans output from the child process for Kitty Graphics Protocol escape sequences (`\x1b_G`).
@@ -696,8 +699,18 @@ impl PtyManager {
                             saturated_streak = 0;
                         }
 
-                        // If user sent Ctrl+C during read or sleep, discard this runaway chunk!
+                        // If user sent Ctrl+C during read or sleep, discard this runaway chunk
+                        // from frontend emission. Step 7.7: forward it to output observers first
+                        // so OSC 133 `D;130` coalesced with `^C` is never lost.
                         if interrupt_requested_clone.swap(false, Ordering::SeqCst) {
+                            {
+                                let mut observers = output_observers_clone.lock();
+                                if !observers.is_empty() {
+                                    let discarded =
+                                        String::from_utf8_lossy(&buffer[..n]).into_owned();
+                                    observers.retain(|tx| tx.send(discarded.clone()).is_ok());
+                                }
+                            }
                             pending_bytes.clear();
                             pending_kitty_prefix.clear();
                             saturated_streak = 0;
@@ -817,6 +830,7 @@ impl PtyManager {
             paused,
             output_observers,
             locked_by_run: Arc::new(parking_lot::Mutex::new(None)),
+            user_interrupt_count: Arc::new(AtomicU64::new(0)),
         };
 
         let session_info = PtySessionInfo {
@@ -958,6 +972,9 @@ impl PtyManager {
                     .to_string());
                 }
             }
+            if data.contains('\x03') {
+                session.user_interrupt_count.fetch_add(1, Ordering::SeqCst);
+            }
             Self::write_raw(session, data)
         } else {
             Err("Session not found".to_string())
@@ -1050,6 +1067,17 @@ impl PtyManager {
                 Ok(())
             }
         }
+    }
+
+    /// Returns the monotonic count of user `\x03` stop signals sent via `PtyManager::write`
+    /// on `session_id` (Step 7.7).
+    pub async fn user_interrupt_count(&self, session_id: &str) -> Result<u64, String> {
+        let sessions = self.sessions.lock().await;
+        let session = sessions
+            .get(session_id)
+            .ok_or_else(|| "Session not found".to_string())?;
+        let count = session.user_interrupt_count.load(Ordering::SeqCst);
+        Ok(count)
     }
 
     /// Returns the `run_id` currently holding the session lock, if any.
