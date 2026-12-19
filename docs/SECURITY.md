@@ -59,7 +59,7 @@ Browsing massive directories (such as `node_modules` or system libraries with te
 - **AutoSave Path Traversal & Escape Prevention**: Cache file retrieval (`editor_load_autosave_content`) strictly rejects traversal components (`..`, `/`, `\`) and validates that resolved canonical paths reside strictly inside the autosave cache directory. Stale cache cleanup is bounded by a 7-day TTL (604,800s) preventing unbounded disk consumption.
 
 ### 6. Real-Time Secret Masking & Non-Destructive Visual Redaction (`SecretMasker`)
-Waddle incorporates a multi-layer credential defense engine (`src/services/secretMasker.ts`) guarding against accidental secret leakage across live terminal streams, embedded editor views, session history persistence, and AI copilot context exchanges.
+Waddle incorporates a multi-layer credential defense engine (`src/services/secretMasker.ts`) guarding against accidental secret leakage across live terminal streams, embedded editor views, session history persistence, and Waddle Dock context exchanges.
 - **Modern Credential Signature Matrix**:
   - **GitHub Personal Access Tokens**: Classic (`gh[pousr]_[A-Za-z0-9_]{36,255}`) and Fine-Grained PATs (`github_pat_[A-Za-z0-9_]{22,255}`).
   - **AI Model & LLM API Keys**: OpenAI Classic (`sk-[A-Za-z0-9]{32,50}`), OpenAI Project (`sk-proj-[A-Za-z0-9_-]{40,160}`), OpenAI Admin (`sk-admin-`), Anthropic Claude (`sk-ant-[A-Za-z0-9_-]{40,120}`), and Google Cloud / Gemini (`AIza[0-9A-Za-z_-]{30,40}`).
@@ -74,7 +74,7 @@ Waddle incorporates a multi-layer credential defense engine (`src/services/secre
   - **Toolbar Detection Badge & Toggle**: Displays `[🛡️ N Secrets Detected]` in the editor header with an interactive Eye / Eye-Off toggle button, allowing safe inspection when necessary.
 - **Session Command History & AI Context Sanitization**:
   - **Storage Sanitization**: Commands and output snippets are automatically processed through `maskSecrets()` before serialization to browser `localStorage`.
-  - **AI Copilot Boundaries**: Prior command context (`recent_command`) and output (`recent_output`) are sanitized before dispatching prompt streams to local Ollama endpoints. Chat export files (Markdown/JSON) are also redacted.
+  - **Waddle Dock Boundaries**: Prior command context (`recent_command`) and output (`recent_output`) are sanitized before dispatching prompt streams to local Ollama endpoints. Chat export files (Markdown/JSON) are also redacted.
 
 ---
 

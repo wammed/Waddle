@@ -13,7 +13,7 @@ graph TD
         WallLayer["壁紙レイヤー: カスタム画像 + ぼかし + 透過度オーバーレイ"]
         Editor["内蔵エディタ: ファイルオープン + ターミナル実行 + AIリファクタ"]
         AIOverlay["AI コマンドモーダル Ctrl+K / 自律型 Error Watchdog バナー"]
-        Copilot["AI Copilot サイドバー: コンテキスト認識チャット + エクスポート"]
+        Copilot["Waddle Dock サイドバー: コンテキスト認識チャット + エクスポート"]
         GitUI["Git Quick Popover & Diff Viewer: Push / Pull / ステージング / コミット"]
         NextGenModals["拡張モーダル: SessionHistory + PipelineBuilder + RichPreview + TestPlan"]
         Services["フロントエンドサービス: secretMasker + sessionHistory + kittyGraphics + clipboardService"]

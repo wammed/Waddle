@@ -13,7 +13,7 @@ Welcome to the comprehensive feature guide for **Waddle**, the AI-integrated, pr
 5. [🪟 Flexible Multi-Pane Split & Draggable Resizing (1 to 4 Panes)](#5--flexible-multi-pane-split--draggable-resizing-1-to-4-panes)
 6. [🔎 In-Terminal Log Search (`Ctrl + Shift + F` / `Ctrl + F`)](#6--in-terminal-log-search-ctrl--shift--f--ctrl--f)
 7. [🚨 Intelligent Error Diagnosis & Smart False-Positive Suppression](#7--intelligent-error-diagnosis--smart-false-positive-suppression)
-8. [💬 Context-Aware AI Copilot Sidebar & Chat Session Export](#8--context-aware-ai-copilot-sidebar--chat-session-export)
+8. [💬 Context-Aware Waddle Dock Sidebar & Chat Session Export](#8--context-aware-waddle-dock-sidebar--chat-session-export)
 9. [🦙 Auto-Discovery of Local Ollama Models & Line-Buffered Streaming](#9--auto-discovery-of-local-ollama-models--line-buffered-streaming)
 10. [⚡ High-Performance PTY & Zero-Lag 2D Canvas Acceleration](#10--high-performance-pty--zero-lag-2d-canvas-acceleration)
 11. [🎨 22 Premium Themes & High-Voltage Neon Collection](#11--22-premium-themes--high-voltage-neon-collection)
@@ -275,7 +275,7 @@ Rather than building an all-encompassing heavyweight editor, Waddle intentionall
 
 ---
 
-### 8. 💬 Context-Aware AI Copilot Sidebar & Chat Session Export
+### 8. 💬 Context-Aware Waddle Dock Sidebar & Chat Session Export
 
 - **Deep Context Awareness**:
   - Automatically packages system metadata into prompt context:
@@ -628,7 +628,7 @@ Rather than building an all-encompassing heavyweight editor, Waddle intentionall
   - **Command Output Slicing**: Scans only output generated after the most recent command prompt, eliminating false positives from historical scrollback.
 - **Diagnosis & Fix**:
   - An unobtrusive diagnostic toast/banner appears at the bottom of the active terminal with root-cause analysis.
-  - The AI Copilot sidebar displays a quick action card (`⚠️ Last Error: {cmd} [Fix with AI]`) enabling instant 1-click remediation prompt dispatch to Ollama.
+  - The Waddle Dock sidebar displays a quick action card (`⚠️ Last Error: {cmd} [Fix with AI]`) enabling instant 1-click remediation prompt dispatch to Ollama.
 
 ---
 
@@ -644,7 +644,7 @@ Rather than building an all-encompassing heavyweight editor, Waddle intentionall
 
 ### 22. 📜 Project-Specific & Global Common AI Rules (`.waddle/` & `~/.config/waddle/`)
 
-Waddle's local AI subsystem (`Ctrl+K` command generator, error diagnostic watchdog, Copilot chat, and in-editor refactoring) features a powerful **Two-Tier Hierarchical Rule Discovery Architecture**.
+Waddle's local AI subsystem (`Ctrl+K` command generator, error diagnostic watchdog, Waddle Dock chat, and in-editor refactoring) features a powerful **Two-Tier Hierarchical Rule Discovery Architecture**.
 
 ```mermaid
 flowchart TD

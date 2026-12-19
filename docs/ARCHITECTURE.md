@@ -13,7 +13,7 @@ graph TD
         WallLayer["Wallpaper Layer: Custom Image + Blur + Opacity Overlay"]
         Editor["Embedded Editor: Quick Open + Run in Terminal + AI Refactor"]
         AIOverlay["AI Command Modal Ctrl+K / Autonomous Error Watchdog Banner"]
-        Copilot["AI Copilot Sidebar: Context-Aware Chat + Session Export"]
+        Copilot["Waddle Dock Sidebar: Context-Aware Chat + Session Export"]
         GitUI["Git Quick Popover & Diff Viewer: Push / Pull / Staging / Commits"]
         NextGenModals["Enhanced Modals: SessionHistory + PipelineBuilder + RichPreview + TestPlan"]
         Services["Frontend Services: secretMasker + sessionHistory + kittyGraphics + clipboardService"]

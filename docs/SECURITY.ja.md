@@ -59,7 +59,7 @@ Waddle は正規化パスの前方一致検証（`canonical.starts_with(sys_dir)
 - **AutoSave パストラバーサル脱出防止 & GC ガード**: キャッシュ復元・読込時（`editor_load_autosave_content`）に相対パス記号（`..`）やセパレータ（`/`, `\`）の混入を厳格排除し、正規化パスが `~/.cache/waddle/autosave/` 内部に完全に収まっていることを強制検証。7 日（604,800秒）TTL による定期自動ガベージコレクション（GC）でディスク肥大化を完全防止。
 
 ### 6. リアルタイム・シークレットマスキング & 非破壊視覚保護 (`SecretMasker`)
-Waddle は多層防御シークレット保護エンジン（`src/services/secretMasker.ts`）を搭載し、ライブターミナルストリーム、内蔵エディタ、セッション履歴永続化、AI Copilot コンテキスト送信における意図しない機密情報の漏洩を物理遮断します。
+Waddle は多層防御シークレット保護エンジン（`src/services/secretMasker.ts`）を搭載し、ライブターミナルストリーム、内蔵エディタ、セッション履歴永続化、Waddle Dock コンテキスト送信における意図しない機密情報の漏洩を物理遮断します。
 - **最新クレデンシャル・シグネチャマトリクス**:
   - **GitHub パーソナルアクセストークン**: クラシック PAT（`gh[pousr]_[A-Za-z0-9_]{36,255}`）および新世代 Fine-Grained PAT（`github_pat_[A-Za-z0-9_]{22,255}`）。
   - **AI モデル & LLM API キー**: OpenAI Classic（`sk-[A-Za-z0-9]{32,50}`）、OpenAI Project（`sk-proj-[A-Za-z0-9_-]{40,160}`）、OpenAI Admin（`sk-admin-`）、Anthropic Claude（`sk-ant-[A-Za-z0-9_-]{40,120}`）、Google Cloud / Gemini（`AIza[0-9A-Za-z_-]{30,40}`）。
@@ -74,7 +74,7 @@ Waddle は多層防御シークレット保護エンジン（`src/services/secre
   - **ツールバー検知バッジ & トグル**: エディタヘッダーに `[🛡️ N 件のシークレットを検知]` バッジを表示。👁️ アイコンのクリックで、必要に応じて一時的な平文表示/マスクを瞬時に切り替え可能です。
 - **セッション履歴 & AI コンテキストサニタイズ**:
   - **ストレージ保存前サニタイズ**: 実行コマンドおよび出力スニペットを `localStorage` に保存する直前に `maskSecrets()` を通過させ、生トークンがブラウザストレージに平文残留するのを防護。
-  - **AI Copilot 境界防護**: ローカル Ollama 等の AI エンドポイントへコンテキスト（直前コマンド・出力）を送信する前にシークレットを自動マスキング。チャット履歴エクスポート時（Markdown/JSON）も機密情報を保護。
+  - **Waddle Dock 境界防護**: ローカル Ollama 等の AI エンドポイントへコンテキスト（直前コマンド・出力）を送信する前にシークレットを自動マスキング。チャット履歴エクスポート時（Markdown/JSON）も機密情報を保護。
 
 ---
 
