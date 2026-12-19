@@ -10,7 +10,9 @@ import {
   Database,
   ChevronLeft,
   ChevronRight,
+  ChevronDown,
   AlertTriangle,
+  Activity,
   History as HistoryIcon,
 } from 'lucide-react';
 import { TauriApi, type CommandPolicyEvaluation } from '../services/tauriApi';
@@ -20,18 +22,212 @@ import type {
   CommandState,
   ExecutionRecord,
   HistoryStats,
+  WatchdogAuditEntry,
 } from '../types';
 import { CollapsibleStepRow, formatExecutionTimestamp } from './CollapsibleStepRow';
 
-export type HistorySubView = 'commands' | 'audit';
+export type HistorySubView = 'commands' | 'audit' | 'watchdog';
 export type HistoryStatusFilter = 'all' | 'completed' | 'failed' | 'interrupted' | 'unknown';
 
 export const HISTORY_PAGE_SIZE = 50;
+
+// Authoritative event_kind values from watchdog_audit_log SQLite CHECK constraint
+// (src-tauri/src/history_store.rs) and runtime emitters (src-tauri/src/watchdog/runtime.rs).
+export const WATCHDOG_DIAGNOSIS_EVENT_KINDS = new Set<string>([
+  'diagnosis_requested',
+  'diagnosis_completed',
+  'diagnosis_failed',
+]);
+
+export function isWatchdogDiagnosisEvent(eventKind: string): boolean {
+  return WATCHDOG_DIAGNOSIS_EVENT_KINDS.has(eventKind);
+}
+
+export function getWatchdogEventTone(
+  eventKind: string
+): 'active' | 'safe' | 'block' | 'review' | 'neutral' {
+  switch (eventKind) {
+    case 'diagnosis_requested':
+      return 'active';
+    case 'diagnosis_completed':
+      return 'safe';
+    case 'diagnosis_failed':
+      return 'block';
+    case 'duplicates_suppressed':
+      return 'review';
+    default:
+      return 'neutral';
+  }
+}
+
+export interface WatchdogAuditEntryViewLabels {
+  diagnosisCardBadge: string;
+  suppressedCount: (count: number) => string;
+  firstSeen: string;
+  lastSeen: string;
+  detail: string;
+  requestId: string;
+  clusterId: string;
+  sessionId: string;
+}
+
+export const WatchdogAuditEntryView: React.FC<{
+  entry: WatchdogAuditEntry;
+  isExpanded: boolean;
+  onToggleExpand: (id: string) => void;
+  labels: WatchdogAuditEntryViewLabels;
+}> = ({ entry, isExpanded, onToggleExpand, labels }) => {
+  const tone = getWatchdogEventTone(entry.event_kind);
+  const isDiagnosis = isWatchdogDiagnosisEvent(entry.event_kind);
+  const isSuppressed = entry.event_kind === 'duplicates_suppressed';
+  const exitText =
+    entry.exit_code !== null && entry.exit_code !== undefined ? `exit ${entry.exit_code}` : null;
+
+  if (isDiagnosis) {
+    return (
+      <div
+        className={`watchdog-diagnosis-card tone-${tone}`}
+        data-testid="watchdog-diagnosis-card"
+        data-watchdog-audit-id={entry.id}
+        data-event-kind={entry.event_kind}
+      >
+        <div className="watchdog-card-header">
+          <div className="watchdog-card-badges">
+            <span className={`watchdog-event-badge tone-${tone}`}>
+              <Activity size={11} />
+              <span>{labels.diagnosisCardBadge}</span>
+            </span>
+            <span className="history-meta-chip">{entry.event_kind}</span>
+            <span className="history-meta-chip">{entry.classification}</span>
+            {entry.trigger && <span className="history-meta-chip">{entry.trigger}</span>}
+          </div>
+          <span className="history-step-time">
+            {exitText ? `${exitText} · ` : ''}
+            {formatExecutionTimestamp(entry.created_at)}
+          </span>
+        </div>
+
+        {entry.command_masked && (
+          <pre className="history-step-full-cmd">{entry.command_masked}</pre>
+        )}
+
+        {entry.detail && (
+          <div className="watchdog-card-detail">
+            <strong>{labels.detail}:</strong> {entry.detail}
+          </div>
+        )}
+
+        <button
+          type="button"
+          className="watchdog-expand-btn"
+          aria-expanded={isExpanded}
+          onClick={() => onToggleExpand(entry.id)}
+        >
+          {isExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+          <span>
+            {labels.requestId} / {labels.clusterId} / {labels.sessionId}
+          </span>
+        </button>
+
+        {isExpanded && (
+          <div className="watchdog-entry-meta-grid">
+            <div>
+              <strong>{labels.sessionId}:</strong> <code>{entry.session_id}</code>
+            </div>
+            {entry.request_id && (
+              <div>
+                <strong>{labels.requestId}:</strong> <code>{entry.request_id}</code>
+              </div>
+            )}
+            {entry.cluster_id && (
+              <div>
+                <strong>{labels.clusterId}:</strong> <code>{entry.cluster_id}</code>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <div
+      className="history-step-row watchdog-audit-row"
+      data-testid="watchdog-audit-row"
+      data-watchdog-audit-id={entry.id}
+      data-event-kind={entry.event_kind}
+    >
+      <button
+        type="button"
+        className="history-step-summary watchdog-row-summary"
+        aria-expanded={isExpanded}
+        onClick={() => onToggleExpand(entry.id)}
+      >
+        {isExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+        <span className={`watchdog-event-badge tone-${tone}`}>{entry.event_kind}</span>
+        <span className="history-meta-chip">{entry.classification}</span>
+        {entry.trigger && <span className="history-meta-chip">{entry.trigger}</span>}
+        {exitText && <span className="history-meta-chip">{exitText}</span>}
+        <span className="watchdog-row-cmd">{entry.command_masked || '—'}</span>
+        <span className="history-step-time">{formatExecutionTimestamp(entry.created_at)}</span>
+      </button>
+
+      {isSuppressed && (
+        <div className="watchdog-suppressed-meta" data-testid="watchdog-suppressed-meta">
+          <span className="watchdog-suppressed-count">
+            {labels.suppressedCount(entry.suppressed_count)}
+          </span>
+          {entry.first_seen_at !== null && entry.first_seen_at !== undefined && (
+            <span>
+              {labels.firstSeen}: {formatExecutionTimestamp(entry.first_seen_at)}
+            </span>
+          )}
+          {entry.last_seen_at !== null && entry.last_seen_at !== undefined && (
+            <span>
+              {labels.lastSeen}: {formatExecutionTimestamp(entry.last_seen_at)}
+            </span>
+          )}
+        </div>
+      )}
+
+      {isExpanded && (
+        <div className="watchdog-entry-detail">
+          {entry.command_masked && (
+            <pre className="history-step-full-cmd">{entry.command_masked}</pre>
+          )}
+          {entry.detail && (
+            <div className="watchdog-card-detail">
+              <strong>{labels.detail}:</strong> {entry.detail}
+            </div>
+          )}
+          <div className="watchdog-entry-meta-grid">
+            <div>
+              <strong>{labels.sessionId}:</strong> <code>{entry.session_id}</code>
+            </div>
+            {entry.request_id && (
+              <div>
+                <strong>{labels.requestId}:</strong> <code>{entry.request_id}</code>
+              </div>
+            )}
+            {entry.cluster_id && (
+              <div>
+                <strong>{labels.clusterId}:</strong> <code>{entry.cluster_id}</code>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
 
 export interface HistoryPanelTabProps {
   activeSessionId?: string;
   onInsertCommand: (command: string) => void;
   onDiagnoseRecord?: (record: ExecutionRecord) => void;
+  initialSubView?: HistorySubView;
+  initialAuditEntries?: AgentAuditEntry[];
+  initialWatchdogEntries?: WatchdogAuditEntry[];
 }
 
 type ConfirmAction =
@@ -161,11 +357,14 @@ export const HistoryPanelTab: React.FC<HistoryPanelTabProps> = ({
   activeSessionId,
   onInsertCommand,
   onDiagnoseRecord,
+  initialSubView = 'commands',
+  initialAuditEntries,
+  initialWatchdogEntries,
 }) => {
   const { t } = useI18n();
   const h = t.copilot.history;
 
-  const [subView, setSubView] = useState<HistorySubView>('commands');
+  const [subView, setSubView] = useState<HistorySubView>(initialSubView);
   const [searchQuery, setSearchQuery] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<HistoryStatusFilter>('all');
@@ -177,7 +376,13 @@ export const HistoryPanelTab: React.FC<HistoryPanelTabProps> = ({
   const [hasMore, setHasMore] = useState(false);
   const [knownSessions, setKnownSessions] = useState<string[]>([]);
 
-  const [auditEntries, setAuditEntries] = useState<AgentAuditEntry[]>([]);
+  const [auditEntries, setAuditEntries] = useState<AgentAuditEntry[]>(
+    initialAuditEntries ?? []
+  );
+  const [watchdogAuditEntries, setWatchdogAuditEntries] = useState<WatchdogAuditEntry[]>(
+    initialWatchdogEntries ?? []
+  );
+  const [expandedWatchdogIds, setExpandedWatchdogIds] = useState<Record<string, boolean>>({});
   const [stats, setStats] = useState<HistoryStats | null>(null);
   const [isLoading, setIsLoading] = useState(false);
 
@@ -258,13 +463,27 @@ export const HistoryPanelTab: React.FC<HistoryPanelTabProps> = ({
     }
   }, []);
 
+  const loadWatchdogAuditLog = useCallback(async () => {
+    setIsLoading(true);
+    try {
+      const entries = await TauriApi.historyQueryWatchdogAuditLog(undefined, HISTORY_PAGE_SIZE);
+      setWatchdogAuditEntries(entries);
+    } catch {
+      // Keep UI stable
+    } finally {
+      setIsLoading(false);
+    }
+  }, []);
+
   const refreshActiveView = useCallback(() => {
     if (subView === 'commands') {
       void loadCommandHistory();
-    } else {
+    } else if (subView === 'audit') {
       void loadAuditLog();
+    } else {
+      void loadWatchdogAuditLog();
     }
-  }, [subView, loadCommandHistory, loadAuditLog]);
+  }, [subView, loadCommandHistory, loadAuditLog, loadWatchdogAuditLog]);
 
   useEffect(() => {
     refreshActiveView();
@@ -459,6 +678,17 @@ export const HistoryPanelTab: React.FC<HistoryPanelTabProps> = ({
           <ShieldCheck size={13} />
           <span>{h.auditLogTab}</span>
           {stats ? <span className="history-count-pill">{stats.audit_records}</span> : null}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={subView === 'watchdog'}
+          data-subview="watchdog"
+          className={`history-subview-btn ${subView === 'watchdog' ? 'active' : ''}`}
+          onClick={() => setSubView('watchdog')}
+        >
+          <Activity size={13} />
+          <span>{h.watchdogAuditTab}</span>
         </button>
         <button
           type="button"
@@ -667,8 +897,8 @@ export const HistoryPanelTab: React.FC<HistoryPanelTabProps> = ({
             )}
           </div>
         </>
-      ) : (
-        /* Separate Agent Audit Log View (never mixed with regular history) */
+      ) : subView === 'audit' ? (
+        /* Separate Agent Audit Log View (never mixed with regular history or watchdog audit) */
         <div className="history-audit-container">
           <div className="history-audit-header-note">{h.auditLogReadOnlyNote}</div>
           <div className="history-list-container">
@@ -696,6 +926,39 @@ export const HistoryPanelTab: React.FC<HistoryPanelTabProps> = ({
                       : ''}
                   </div>
                 </div>
+              ))
+            )}
+          </div>
+        </div>
+      ) : (
+        /* Separate Read-Only Watchdog Audit Sub-view (never mixed with Agent Audit Log) */
+        <div className="history-audit-container" data-testid="watchdog-audit-view">
+          <div className="history-audit-header-note">{h.watchdogAuditReadOnlyNote}</div>
+          <div className="history-list-container">
+            {watchdogAuditEntries.length === 0 ? (
+              <div className="history-empty-state">
+                {isLoading ? h.loading : h.emptyWatchdogAudit}
+              </div>
+            ) : (
+              watchdogAuditEntries.map((entry) => (
+                <WatchdogAuditEntryView
+                  key={entry.id}
+                  entry={entry}
+                  isExpanded={Boolean(expandedWatchdogIds[entry.id])}
+                  onToggleExpand={(id) =>
+                    setExpandedWatchdogIds((prev) => ({ ...prev, [id]: !prev[id] }))
+                  }
+                  labels={{
+                    diagnosisCardBadge: h.watchdogDiagnosisCardBadge,
+                    suppressedCount: h.watchdogSuppressedCount,
+                    firstSeen: h.watchdogFirstSeen,
+                    lastSeen: h.watchdogLastSeen,
+                    detail: h.watchdogDetail,
+                    requestId: h.watchdogRequestId,
+                    clusterId: h.watchdogClusterId,
+                    sessionId: h.watchdogSessionId,
+                  }}
+                />
               ))
             )}
           </div>

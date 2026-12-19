@@ -472,6 +472,30 @@ export interface AgentAuditEntry {
   created_at: number;
 }
 
+// Phase 8 (Step 8.4 / D-P8-07): Append-only watchdog_audit_log read DTO (D-P7-05)
+export type WatchdogAuditEventKind =
+  | 'diagnosis_requested'
+  | 'diagnosis_completed'
+  | 'diagnosis_failed'
+  | 'duplicates_suppressed';
+
+export interface WatchdogAuditEntry {
+  id: string;
+  session_id: string;
+  event_kind: string;
+  classification: string;
+  trigger?: string | null;
+  request_id?: string | null;
+  cluster_id?: string | null;
+  command_masked: string;
+  exit_code?: number | null;
+  suppressed_count: number;
+  first_seen_at?: number | null;
+  last_seen_at?: number | null;
+  detail: string;
+  created_at: number;
+}
+
 // Phase 2 (Step 2.5): History retention, pruning, legacy migration, and scoped AI context
 export interface PruneReport {
   expired_deleted: number;

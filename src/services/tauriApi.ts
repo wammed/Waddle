@@ -26,6 +26,7 @@ import {
   HistoryQueryResult,
   HistoryStats,
   AgentAuditEntry,
+  WatchdogAuditEntry,
   PruneReport,
   LegacySessionHistoryEntry,
   AiHistoryContext,
@@ -836,6 +837,17 @@ export const TauriApi = {
     if (!isTauri()) return [];
     return await invoke<AgentAuditEntry[]>('history_query_audit_log', {
       runId: runId ?? null,
+      limit: limit ?? null,
+    });
+  },
+
+  async historyQueryWatchdogAuditLog(
+    sessionId?: string,
+    limit?: number
+  ): Promise<WatchdogAuditEntry[]> {
+    if (!isTauri()) return [];
+    return await invoke<WatchdogAuditEntry[]>('history_query_watchdog_audit_log', {
+      sessionId: sessionId ?? null,
       limit: limit ?? null,
     });
   },

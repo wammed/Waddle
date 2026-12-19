@@ -282,6 +282,7 @@ export interface Translations {
       subViewLabel: string;
       commandHistoryTab: string;
       auditLogTab: string;
+      watchdogAuditTab: string;
       refresh: string;
       searchPlaceholder: string;
       statusFilterLabel: string;
@@ -307,11 +308,21 @@ export interface Translations {
       loading: string;
       emptyHistory: string;
       emptyAuditLog: string;
+      emptyWatchdogAudit: string;
       prevPage: string;
       nextPage: string;
       dbStatsTooltip: string;
       corruptionRecoveredNotice: string;
       auditLogReadOnlyNote: string;
+      watchdogAuditReadOnlyNote: string;
+      watchdogDiagnosisCardBadge: string;
+      watchdogSuppressedCount: (count: number) => string;
+      watchdogFirstSeen: string;
+      watchdogLastSeen: string;
+      watchdogDetail: string;
+      watchdogRequestId: string;
+      watchdogClusterId: string;
+      watchdogSessionId: string;
       insert: string;
       insertBlocked: string;
       copy: string;
@@ -846,6 +857,7 @@ export const translations: Record<Language, Translations> = {
         subViewLabel: 'History view selector',
         commandHistoryTab: 'Command History',
         auditLogTab: 'Agent Audit Log',
+        watchdogAuditTab: 'Watchdog Audit',
         refresh: 'Refresh history',
         searchPlaceholder: 'Search commands, output, or path...',
         statusFilterLabel: 'Filter by execution status',
@@ -872,6 +884,7 @@ export const translations: Record<Language, Translations> = {
         loading: 'Loading...',
         emptyHistory: 'No command execution records found.',
         emptyAuditLog: 'No agent audit log entries recorded yet.',
+        emptyWatchdogAudit: 'No watchdog audit entries recorded yet.',
         prevPage: 'Previous page',
         nextPage: 'Next page',
         dbStatsTooltip: 'SQLite history database size',
@@ -879,6 +892,16 @@ export const translations: Record<Language, Translations> = {
           'Corrupted history database was quarantined and recreated automatically.',
         auditLogReadOnlyNote:
           'Agent policy and approval records (separated from terminal command history).',
+        watchdogAuditReadOnlyNote:
+          'Read-only Watchdog diagnosis & suppression audit log (append-only, separated from Agent Audit Log and command history).',
+        watchdogDiagnosisCardBadge: 'Diagnosis',
+        watchdogSuppressedCount: (count: number) => `Suppressed ×${count}`,
+        watchdogFirstSeen: 'First seen',
+        watchdogLastSeen: 'Last seen',
+        watchdogDetail: 'Detail',
+        watchdogRequestId: 'Request ID',
+        watchdogClusterId: 'Cluster ID',
+        watchdogSessionId: 'Session ID',
         insert: 'Insert to Input',
         insertBlocked: 'Blocked by Policy',
         copy: 'Copy',
@@ -1422,6 +1445,7 @@ export const translations: Record<Language, Translations> = {
         subViewLabel: 'History view selector',
         commandHistoryTab: 'Command History',
         auditLogTab: 'Agent Audit Log',
+        watchdogAuditTab: 'Watchdog Audit',
         refresh: 'Refresh history',
         searchPlaceholder: 'Search commands, output, or path...',
         statusFilterLabel: 'Filter by execution status',
@@ -1448,6 +1472,7 @@ export const translations: Record<Language, Translations> = {
         loading: 'Loading...',
         emptyHistory: 'No command execution records found.',
         emptyAuditLog: 'No agent audit log entries recorded yet.',
+        emptyWatchdogAudit: 'No watchdog audit entries recorded yet.',
         prevPage: 'Previous page',
         nextPage: 'Next page',
         dbStatsTooltip: 'SQLite history database size',
@@ -1455,6 +1480,16 @@ export const translations: Record<Language, Translations> = {
           'Corrupted history database was quarantined and recreated automatically.',
         auditLogReadOnlyNote:
           'Agent policy and approval records (separated from terminal command history).',
+        watchdogAuditReadOnlyNote:
+          'Read-only Watchdog diagnosis & suppression audit log (append-only, separated from Agent Audit Log and command history).',
+        watchdogDiagnosisCardBadge: 'Diagnosis',
+        watchdogSuppressedCount: (count: number) => `Suppressed ×${count}`,
+        watchdogFirstSeen: 'First seen',
+        watchdogLastSeen: 'Last seen',
+        watchdogDetail: 'Detail',
+        watchdogRequestId: 'Request ID',
+        watchdogClusterId: 'Cluster ID',
+        watchdogSessionId: 'Session ID',
         insert: 'Insert to Input',
         insertBlocked: 'Blocked by Policy',
         copy: 'Copy',
@@ -1998,6 +2033,7 @@ export const translations: Record<Language, Translations> = {
         subViewLabel: '履歴ビュー切り替え',
         commandHistoryTab: 'コマンド履歴',
         auditLogTab: 'Agent 監査ログ',
+        watchdogAuditTab: 'Watchdog 監査',
         refresh: '履歴を再読み込み',
         searchPlaceholder: 'コマンド・出力・パスを検索...',
         statusFilterLabel: 'ステータスで絞り込み',
@@ -2024,6 +2060,7 @@ export const translations: Record<Language, Translations> = {
         loading: '読み込み中...',
         emptyHistory: 'コマンド実行履歴はありません。',
         emptyAuditLog: 'Agent 監査ログはまだありません。',
+        emptyWatchdogAudit: 'Watchdog 監査ログはまだありません。',
         prevPage: '前のページ',
         nextPage: '次のページ',
         dbStatsTooltip: 'SQLite 履歴データベースサイズ',
@@ -2031,6 +2068,16 @@ export const translations: Record<Language, Translations> = {
           '破損した履歴データベースを自動隔離し、新規データベースで復旧しました。',
         auditLogReadOnlyNote:
           'Agent ポリシー判定・承認ログ（通常のコマンド履歴とは分離表示されます）。',
+        watchdogAuditReadOnlyNote:
+          'Watchdog 診断・抑制の読み取り専用監査ログ（追記専用・Agent 監査ログおよびコマンド履歴とは分離表示されます）。',
+        watchdogDiagnosisCardBadge: '診断記録',
+        watchdogSuppressedCount: (count: number) => `抑制 ${count}回`,
+        watchdogFirstSeen: '初出',
+        watchdogLastSeen: '最終検出',
+        watchdogDetail: '詳細',
+        watchdogRequestId: 'Request ID',
+        watchdogClusterId: 'Cluster ID',
+        watchdogSessionId: 'Session ID',
         insert: '入力欄へ挿入',
         insertBlocked: 'ポリシーにより挿入禁止',
         copy: 'コピー',

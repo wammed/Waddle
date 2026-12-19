@@ -1,8 +1,10 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { describe, it, expect, vi } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { I18nProvider } from '../../i18n';
 import { TauriApi } from '../../services/tauriApi';
-import type { ExecutionRecord } from '../../types';
+import type { AgentAuditEntry, ExecutionRecord, WatchdogAuditEntry } from '../../types';
 import {
   CollapsibleStepRow,
   formatExecutionStatusBadge,
@@ -12,6 +14,8 @@ import {
 import {
   HistoryPanelTab,
   HistoryStatusNoticeBanner,
+  WatchdogAuditEntryView,
+  isWatchdogDiagnosisEvent,
   formatDbSize,
   getIntraSessionRelated,
   evaluateBeforeInsert,
@@ -264,13 +268,14 @@ describe('HistoryPanelTab SSR rendering', () => {
 
     expect(html).toContain('Command History');
     expect(html).toContain('Agent Audit Log');
+    expect(html).toContain('Watchdog Audit');
     expect(html).toContain('Current Session');
     expect(html).toContain('Prune');
     expect(html).toContain('Clear All');
     const auditMethods = Object.keys(TauriApi).filter((key) =>
       key.toLowerCase().includes('audit')
     );
-    expect(auditMethods).toEqual(['historyQueryAuditLog']);
+    expect(auditMethods).toEqual(['historyQueryAuditLog', 'historyQueryWatchdogAuditLog']);
   });
 
   it('renders top status notice banner with distinct Safe, Review, Block policy styling and icons', () => {
@@ -367,5 +372,210 @@ describe('HistoryPanelTab SSR rendering', () => {
       />
     );
     expect(inconsistentHtml).not.toContain('history-explicit-diagnose-btn');
+  });
+});
+
+function makeWatchdogAuditEntry(
+  overrides: Partial<WatchdogAuditEntry> = {}
+): WatchdogAuditEntry {
+  return {
+    id: 'wd-audit-1',
+    session_id: 'sess-wd-1',
+    event_kind: 'diagnosis_requested',
+    classification: 'fatal_pattern',
+    trigger: 'fatal_pattern',
+    request_id: 'req-wd-1',
+    cluster_id: 'cls-wd-1',
+    command_masked: 'npm run dev',
+    exit_code: 1,
+    suppressed_count: 0,
+    first_seen_at: null,
+    last_seen_at: null,
+    detail: 'Detected EADDRINUSE on port 3000',
+    created_at: 1_766_000_005_000,
+    ...overrides,
+  };
+}
+
+const watchdogLabels = {
+  diagnosisCardBadge: 'Diagnosis',
+  suppressedCount: (count: number) => `Suppressed ×${count}`,
+  firstSeen: 'First seen',
+  lastSeen: 'Last seen',
+  detail: 'Detail',
+  requestId: 'Request ID',
+  clusterId: 'Cluster ID',
+  sessionId: 'Session ID',
+};
+
+describe('Phase 8 Step 8.4: Watchdog Audit sub-view & diagnosis cards', () => {
+  it('classifies only the 3 authoritative diagnosis event_kind values as diagnosis cards', () => {
+    expect(isWatchdogDiagnosisEvent('diagnosis_requested')).toBe(true);
+    expect(isWatchdogDiagnosisEvent('diagnosis_completed')).toBe(true);
+    expect(isWatchdogDiagnosisEvent('diagnosis_failed')).toBe(true);
+    expect(isWatchdogDiagnosisEvent('duplicates_suppressed')).toBe(false);
+    expect(isWatchdogDiagnosisEvent('unknown_event')).toBe(false);
+  });
+
+  it('renders diagnosis entries as cards with classification, trigger, command, exit, detail, and expandable IDs', () => {
+    const entry = makeWatchdogAuditEntry({
+      id: 'wd-diag-fail',
+      event_kind: 'diagnosis_failed',
+      trigger: 'explicit_user_request',
+      classification: 'explicit_diagnosis',
+      exit_code: 127,
+      detail: 'Ollama connection refused',
+    });
+
+    const collapsedHtml = renderToStaticMarkup(
+      <WatchdogAuditEntryView
+        entry={entry}
+        isExpanded={false}
+        onToggleExpand={vi.fn()}
+        labels={watchdogLabels}
+      />
+    );
+    expect(collapsedHtml).toContain('data-testid="watchdog-diagnosis-card"');
+    expect(collapsedHtml).not.toContain('data-testid="watchdog-audit-row"');
+    expect(collapsedHtml).toContain('diagnosis_failed');
+    expect(collapsedHtml).toContain('explicit_diagnosis');
+    expect(collapsedHtml).toContain('explicit_user_request');
+    expect(collapsedHtml).toContain('npm run dev');
+    expect(collapsedHtml).toContain('exit 127');
+    expect(collapsedHtml).toContain('Ollama connection refused');
+    expect(collapsedHtml).toContain('aria-expanded="false"');
+    expect(collapsedHtml).not.toContain('req-wd-1');
+    expect(collapsedHtml).not.toContain('lucide-trash-2');
+    expect(collapsedHtml).not.toContain('Diagnose with Watchdog');
+
+    const expandedHtml = renderToStaticMarkup(
+      <WatchdogAuditEntryView
+        entry={entry}
+        isExpanded={true}
+        onToggleExpand={vi.fn()}
+        labels={watchdogLabels}
+      />
+    );
+    expect(expandedHtml).toContain('aria-expanded="true"');
+    expect(expandedHtml).toContain('req-wd-1');
+    expect(expandedHtml).toContain('cls-wd-1');
+    expect(expandedHtml).toContain('sess-wd-1');
+  });
+
+  it('renders duplicates_suppressed as a normal collapsible row with count and first/last seen times', () => {
+    const suppressed = makeWatchdogAuditEntry({
+      id: 'wd-sup-1',
+      event_kind: 'duplicates_suppressed',
+      classification: 'fatal_pattern',
+      trigger: 'fatal_pattern',
+      suppressed_count: 4,
+      first_seen_at: 1_766_000_000_000,
+      last_seen_at: 1_766_000_004_000,
+      detail: 'Suppressed 4 duplicate fatal alerts',
+    });
+
+    const collapsedHtml = renderToStaticMarkup(
+      <WatchdogAuditEntryView
+        entry={suppressed}
+        isExpanded={false}
+        onToggleExpand={vi.fn()}
+        labels={watchdogLabels}
+      />
+    );
+    expect(collapsedHtml).toContain('data-testid="watchdog-audit-row"');
+    expect(collapsedHtml).not.toContain('data-testid="watchdog-diagnosis-card"');
+    expect(collapsedHtml).toContain('data-testid="watchdog-suppressed-meta"');
+    expect(collapsedHtml).toContain('Suppressed ×4');
+    expect(collapsedHtml).toContain('First seen:');
+    expect(collapsedHtml).toContain('Last seen:');
+    expect(collapsedHtml).not.toContain('req-wd-1');
+    expect(collapsedHtml).not.toContain('lucide-trash-2');
+
+    const expandedHtml = renderToStaticMarkup(
+      <WatchdogAuditEntryView
+        entry={suppressed}
+        isExpanded={true}
+        onToggleExpand={vi.fn()}
+        labels={watchdogLabels}
+      />
+    );
+    expect(expandedHtml).toContain('Suppressed 4 duplicate fatal alerts');
+    expect(expandedHtml).toContain('req-wd-1');
+    expect(expandedHtml).toContain('cls-wd-1');
+    expect(expandedHtml).toContain('sess-wd-1');
+  });
+
+  it('renders empty state, read-only note, zero delete controls, and keeps Agent Audit Log separated', () => {
+    const agentOnly: AgentAuditEntry[] = [
+      {
+        id: 'agent-only-1',
+        run_id: 'run-1',
+        step_index: 0,
+        command_masked: 'agent-only-cmd',
+        policy_action: 'AgentReview',
+        policy_reason: 'Needs review',
+        approval_status: 'pending',
+        exit_code: null,
+        created_at: 1_766_000_001_000,
+      },
+    ];
+
+    const emptyHtml = renderToStaticMarkup(
+      <I18nProvider language="en-US">
+        <HistoryPanelTab
+          activeSessionId="sess-wd-1"
+          onInsertCommand={vi.fn()}
+          initialSubView="watchdog"
+          initialAuditEntries={agentOnly}
+          initialWatchdogEntries={[]}
+        />
+      </I18nProvider>
+    );
+    expect(emptyHtml).toContain('data-testid="watchdog-audit-view"');
+    expect(emptyHtml).toContain('No watchdog audit entries recorded yet.');
+    expect(emptyHtml).toContain('Read-only Watchdog diagnosis &amp; suppression audit log');
+    expect(emptyHtml).not.toContain('agent-only-cmd'); // never mixed
+    expect(emptyHtml).not.toContain('Prune');
+    expect(emptyHtml).not.toContain('Clear All');
+    expect(emptyHtml).not.toContain('lucide-trash-2');
+
+    const populatedHtml = renderToStaticMarkup(
+      <I18nProvider language="ja">
+        <HistoryPanelTab
+          activeSessionId="sess-wd-1"
+          onInsertCommand={vi.fn()}
+          initialSubView="watchdog"
+          initialAuditEntries={agentOnly}
+          initialWatchdogEntries={[
+            makeWatchdogAuditEntry({ id: 'wd-card', event_kind: 'diagnosis_completed' }),
+            makeWatchdogAuditEntry({
+              id: 'wd-row',
+              event_kind: 'duplicates_suppressed',
+              suppressed_count: 3,
+              first_seen_at: 1_766_000_000_000,
+              last_seen_at: 1_766_000_003_000,
+            }),
+          ]}
+        />
+      </I18nProvider>
+    );
+    expect(populatedHtml).toContain('Watchdog 監査');
+    expect(populatedHtml).toContain('診断記録');
+    expect(populatedHtml).toContain('抑制 3回');
+    expect(populatedHtml).toContain('data-testid="watchdog-diagnosis-card"');
+    expect(populatedHtml).toContain('data-testid="watchdog-audit-row"');
+    expect(populatedHtml).not.toContain('agent-only-cmd'); // never mixed
+    expect(populatedHtml).not.toContain('lucide-trash-2');
+  });
+
+  it('wires loadWatchdogAuditLog to TauriApi.historyQueryWatchdogAuditLog with HISTORY_PAGE_SIZE', () => {
+    const src = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/components/HistoryPanelTab.tsx'),
+      'utf8'
+    );
+    expect(src).toContain(
+      'TauriApi.historyQueryWatchdogAuditLog(undefined, HISTORY_PAGE_SIZE)'
+    );
+    expect(src).toContain("void loadWatchdogAuditLog()");
   });
 });

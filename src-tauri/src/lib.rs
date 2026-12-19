@@ -38,7 +38,7 @@ use config::ConfigManager;
 use execution_types::{ExecutionRecord, TerminalEvent};
 use history_store::{
     AgentAuditEntry, AiHistoryContext, HistoryQuery, HistoryQueryResult, HistoryStats,
-    HistoryStore, LegacySessionHistoryEntry, PruneReport,
+    HistoryStore, LegacySessionHistoryEntry, PruneReport, WatchdogAuditEntry,
 };
 use project_rules::{load_project_rules_info, ProjectRulesInfo};
 use pty::{PtyCreateOptions, PtyManager, PtySessionInfo};
@@ -545,6 +545,17 @@ fn history_query_audit_log(
     state
         .history_store
         .query_audit_entries(run_id.as_deref(), limit)
+}
+
+#[tauri::command]
+fn history_query_watchdog_audit_log(
+    state: State<'_, AppState>,
+    session_id: Option<String>,
+    limit: Option<usize>,
+) -> Result<Vec<WatchdogAuditEntry>, String> {
+    state
+        .history_store
+        .query_watchdog_audit_entries(session_id.as_deref(), limit)
 }
 
 #[tauri::command]
@@ -1168,6 +1179,7 @@ pub fn run() {
             history_clear_records,
             history_get_stats,
             history_query_audit_log,
+            history_query_watchdog_audit_log,
             history_delete_before,
             history_prune_now,
             history_migrate_legacy,
