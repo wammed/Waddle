@@ -819,11 +819,12 @@ async fn finalize_delegation_outcome(
     now_ms: i64,
     cancel_requested: Option<&AtomicBool>,
 ) -> Result<RunExecutionOutcome, RunWiringError> {
+    // Apply real CommandResult states first (including §9.3 shell exit -> Failed(ShellExitedUnexpectedly))
+    // so rev-1 terminal results are recorded and last_terminal is accurate before syncing replan revisions.
+    apply_recorded_results(run, &recorded, now_ms)?;
+
     // Sync any replan revisions returned by Phase 4 into ManagedTaskPlan with index offsetting.
     sync_replan_revisions(run, plan_manager, result, now_ms);
-
-    // Apply real CommandResult states (including §9.3 shell exit -> Failed(ShellExitedUnexpectedly)).
-    apply_recorded_results(run, &recorded, now_ms)?;
 
     let had_execution_deferred = result.step_records.iter().any(|r| r.execution_deferred);
 
@@ -906,24 +907,63 @@ fn sync_replan_revisions(
             .map(|(&idx, _)| idx)
             .max()
             .unwrap_or(0);
-        let mut offset_plan = offset_replan_step_indices(next_plan.clone(), last_terminal);
-        offset_plan.status = PlanStatus::Pending;
-        offset_plan.stop_reason = None;
+        let offset_plan = offset_replan_step_indices(next_plan.clone(), last_terminal);
+        let rev = offset_plan.revision;
+
+        // Never overwrite a replan revision's status or stop_reason.
+        if offset_plan.status == PlanStatus::Stopped {
+            let stop_reason = offset_plan.stop_reason.clone();
+            plan_manager.archive_revision(offset_plan);
+            if !run.state().is_terminal() {
+                let (target_state, reason) = map_stopped_plan(run.state(), stop_reason.as_ref());
+                let _ = run.transition(target_state, reason, now_ms);
+            }
+            break;
+        }
+
+        if offset_plan.status != PlanStatus::Pending {
+            // Preserve post-execution revision snapshots (e.g., Completed / Failed) immutably
+            // without forcing them back to Pending or calling adopt_plan.
+            plan_manager.archive_revision(offset_plan);
+            continue;
+        }
+
         if run
             .transition(
                 AgentRunState::Planning,
                 RunTransitionReason::ReplanRequested {
-                    new_revision: offset_plan.revision,
+                    new_revision: rev,
                     detail: "phase 4 delegation replan".to_string(),
                 },
                 now_ms,
             )
             .is_ok()
         {
-            if plan_manager.adopt_plan(run, offset_plan).is_ok() {
-                let _ = plan_manager.apply_planning_transition(run, now_ms);
-            } else {
-                break;
+            match plan_manager.adopt_plan(run, offset_plan) {
+                Ok(()) => {
+                    if let Err(err) = plan_manager.apply_planning_transition(run, now_ms) {
+                        let _ = run.transition(
+                            AgentRunState::Failed,
+                            RunTransitionReason::ExecutionError {
+                                detail: format!(
+                                    "replan revision {rev} planning transition failed: {err}"
+                                ),
+                            },
+                            now_ms,
+                        );
+                        break;
+                    }
+                }
+                Err(err) => {
+                    let _ = run.transition(
+                        AgentRunState::Failed,
+                        RunTransitionReason::ExecutionError {
+                            detail: format!("replan revision {rev} adoption failed: {err}"),
+                        },
+                        now_ms,
+                    );
+                    break;
+                }
             }
         }
     }
@@ -1699,5 +1739,140 @@ mod tests {
         let offset = offset_replan_step_indices(plan, 3);
         assert_eq!(offset.steps[0].step_index, 4);
         assert_eq!(offset.steps[1].step_index, 5);
+    }
+
+    #[test]
+    fn sync_replan_revisions_preserves_stopped_revision_and_never_makes_it_executable() {
+        let ws = TempWorkspace::new("replan_stopped");
+        let mut run = AgentRun::new_default("run-replan-stop", "sess-replan-stop").unwrap();
+        let mut plan_manager = ManagedTaskPlan::new();
+
+        let rev1 = make_plan(vec![safe_exec_step(1, "pwd", ws.path())]);
+        run.transition(
+            AgentRunState::Planning,
+            RunTransitionReason::PlanningStarted,
+            100,
+        )
+        .unwrap();
+        plan_manager.adopt_plan(&run, rev1.clone()).unwrap();
+        plan_manager
+            .apply_planning_transition(&mut run, 101)
+            .unwrap();
+        run.record_step_state(1, CommandState::Completed).unwrap();
+        assert_eq!(run.state(), AgentRunState::Running);
+
+        let rev2_steps: Vec<PlannedStep> = (1..=21)
+            .map(|i| safe_exec_step(i, "pwd", ws.path()))
+            .collect();
+        let mut rev2 = make_plan(rev2_steps);
+        rev2.revision = 2;
+        rev2.step_limit = StepLimitCheck {
+            max_steps: 20,
+            actual_steps: 21,
+            exceeded: true,
+        };
+        rev2.mark_stopped(PlanStopReason::StepLimitExceeded {
+            actual_steps: 21,
+            max_steps: 20,
+        });
+
+        let result = DelegationResult {
+            run_id: "run-replan-stop".to_string(),
+            final_status: PlanStatus::Stopped,
+            stop_reason: rev2.stop_reason.clone(),
+            final_plan: rev2.clone(),
+            plan_revisions: vec![rev1, rev2],
+            step_records: Vec::new(),
+            total_steps_executed: 1,
+            replans_used: 1,
+            latest_investigation: None,
+            latest_analysis: None,
+            latest_review: None,
+            step_logs_for_sliding_window: Vec::new(),
+            older_step_summaries: Vec::new(),
+        };
+
+        sync_replan_revisions(&mut run, &mut plan_manager, &result, 200);
+
+        // Stopped revision must never become active/executable.
+        assert_eq!(plan_manager.active_plan().unwrap().revision, 1);
+        assert_eq!(plan_manager.archived_revisions().len(), 1);
+        let archived = &plan_manager.archived_revisions()[0];
+        assert_eq!(archived.revision, 2);
+        assert_eq!(archived.status, PlanStatus::Stopped);
+        assert_eq!(
+            archived.stop_reason,
+            Some(PlanStopReason::StepLimitExceeded {
+                actual_steps: 21,
+                max_steps: 20,
+            })
+        );
+        // Stop reason must propagate to run terminal state.
+        assert_eq!(run.state(), AgentRunState::Failed);
+        assert_eq!(
+            run.terminal_reason(),
+            Some(&RunTransitionReason::LimitReached {
+                kind: crate::agent::run_state::RunLimitKind::StepLimitExceeded {
+                    actual_steps: 21,
+                    max_steps: 20,
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn sync_replan_revisions_records_adopt_plan_failure_instead_of_leaving_run_in_planning() {
+        let ws = TempWorkspace::new("replan_adopt_fail");
+        let mut run = AgentRun::new_default("run-replan-fail", "sess-replan-fail").unwrap();
+        let mut plan_manager = ManagedTaskPlan::new();
+
+        let rev1 = make_plan(vec![safe_exec_step(1, "pwd", ws.path())]);
+        run.transition(
+            AgentRunState::Planning,
+            RunTransitionReason::PlanningStarted,
+            100,
+        )
+        .unwrap();
+        plan_manager.adopt_plan(&run, rev1.clone()).unwrap();
+        plan_manager
+            .apply_planning_transition(&mut run, 101)
+            .unwrap();
+        run.record_step_state(1, CommandState::Completed).unwrap();
+        assert_eq!(run.state(), AgentRunState::Running);
+
+        // Pending revision with 21 steps violates adopt_plan's step limit check.
+        let rev2_steps: Vec<PlannedStep> = (1..=21)
+            .map(|i| safe_exec_step(i, "pwd", ws.path()))
+            .collect();
+        let mut rev2 = make_plan(rev2_steps);
+        rev2.revision = 2;
+        assert_eq!(rev2.status, PlanStatus::Pending);
+
+        let result = DelegationResult {
+            run_id: "run-replan-fail".to_string(),
+            final_status: PlanStatus::Failed,
+            stop_reason: None,
+            final_plan: rev2.clone(),
+            plan_revisions: vec![rev1, rev2],
+            step_records: Vec::new(),
+            total_steps_executed: 1,
+            replans_used: 1,
+            latest_investigation: None,
+            latest_analysis: None,
+            latest_review: None,
+            step_logs_for_sliding_window: Vec::new(),
+            older_step_summaries: Vec::new(),
+        };
+
+        sync_replan_revisions(&mut run, &mut plan_manager, &result, 200);
+
+        assert_eq!(plan_manager.active_plan().unwrap().revision, 1);
+        assert_eq!(run.state(), AgentRunState::Failed);
+        match run.terminal_reason() {
+            Some(RunTransitionReason::ExecutionError { detail }) => {
+                assert!(detail.contains("replan revision 2 adoption failed"));
+            }
+            other => panic!("expected ExecutionError on adoption failure, got {other:?}"),
+        }
     }
 }

@@ -450,6 +450,19 @@ impl ManagedTaskPlan {
         &self.archived_revisions
     }
 
+    /// Archives a non-adopted revision (such as a `Stopped` replan revision or a
+    /// post-execution revision snapshot) immutably without modifying `active_plan`
+    /// or making any of its steps executable.
+    pub fn archive_revision(&mut self, plan: TaskPlan) {
+        if !self
+            .archived_revisions
+            .iter()
+            .any(|rev| rev.revision == plan.revision)
+        {
+            self.archived_revisions.push(plan);
+        }
+    }
+
     /// Looks up an immutable `PlannedStep` in the currently active plan.
     pub fn step(&self, step_index: u32) -> Option<&PlannedStep> {
         self.active_plan
