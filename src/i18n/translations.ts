@@ -190,6 +190,13 @@ export interface Translations {
     recentError: string;
     askFixBtn: string;
     askFixPrompt: (command: string, errSnippet: string) => string;
+    commandMode: {
+      modeToggleLabel: string;
+      chatLabel: string;
+      commandLabel: string;
+      resultTitle: string;
+      errorPrefix: string;
+    };
     tabs: {
       chat: string;
       agent: string;
@@ -701,6 +708,13 @@ export const translations: Record<Language, Translations> = {
       askFixBtn: 'Ask AI to Fix',
       askFixPrompt: (command: string, errSnippet: string) =>
         `The previous command \`${command}\` failed with the following error. Please explain the cause and provide the exact fix command:\n\n\`\`\`\n${errSnippet}\n\`\`\``,
+      commandMode: {
+        modeToggleLabel: 'Input mode',
+        chatLabel: 'Chat',
+        commandLabel: 'Command',
+        resultTitle: 'Generated Command',
+        errorPrefix: 'Failed to generate command',
+      },
       tabs: {
         chat: 'Chat',
         agent: 'Agent',
@@ -1227,6 +1241,13 @@ export const translations: Record<Language, Translations> = {
       askFixBtn: 'Ask AI to Fix',
       askFixPrompt: (command: string, errSnippet: string) =>
         `The previous command \`${command}\` failed with the following error. Please explain the cause and provide the exact fix command:\n\n\`\`\`\n${errSnippet}\n\`\`\``,
+      commandMode: {
+        modeToggleLabel: 'Input mode',
+        chatLabel: 'Chat',
+        commandLabel: 'Command',
+        resultTitle: 'Generated Command',
+        errorPrefix: 'Failed to generate command',
+      },
       tabs: {
         chat: 'Chat',
         agent: 'Agent',
@@ -1753,6 +1774,13 @@ export const translations: Record<Language, Translations> = {
       askFixBtn: 'エラー修正を質問',
       askFixPrompt: (command: string, errSnippet: string) =>
         `直前のコマンド \`${command}\` で以下のエラーが発生しました。原因と具体的な修正コマンドを教えてください:\n\n\`\`\`\n${errSnippet}\n\`\`\``,
+      commandMode: {
+        modeToggleLabel: '入力モード',
+        chatLabel: 'Chat',
+        commandLabel: 'コマンド生成',
+        resultTitle: '生成されたコマンド',
+        errorPrefix: 'コマンド生成に失敗しました',
+      },
       tabs: {
         chat: 'Chat',
         agent: 'Agent',

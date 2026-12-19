@@ -17,16 +17,24 @@ import {
   MessageSquare,
   History,
   SlidersHorizontal,
+  BookOpen,
 } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { AppConfig, ChatMessage, ExecutionRecord, TerminalContext, AgentApprovalSnapshot } from '../types';
+import { AppConfig, ChatMessage, ExecutionRecord, TerminalContext, AgentApprovalSnapshot, ProjectRulesInfo } from '../types';
 import { TauriApi } from '../services/tauriApi';
 import { useI18n } from '../i18n';
-import { DangerousCommandModal, isDangerousCommand } from './DangerousCommandModal';
+import { DangerousCommandModal } from './DangerousCommandModal';
 import { maskSecrets } from '../services/secretMasker';
 import { HistoryPanelTab } from './HistoryPanelTab';
 import { AgentApprovalPanel } from './AgentApprovalPanel';
+import {
+  ChatMode,
+  CommandSuggestionCard,
+  dispatchCommandRun,
+  formatProjectRulesBadge,
+  selectSuggestionAlternative,
+} from './CommandSuggestionCard';
 
 export type CopilotTab = 'chat' | 'agent' | 'history' | 'pipeline';
 
@@ -43,6 +51,9 @@ export interface AiSidebarProps {
   onDiagnoseRecord?: (record: ExecutionRecord) => void;
   aiConfig?: AppConfig['ai'];
   initialAgentSnapshot?: AgentApprovalSnapshot;
+  initialChatMode?: ChatMode;
+  initialMessages?: ChatMessage[];
+  initialProjectRules?: ProjectRulesInfo | null;
 }
 
 export const AiSidebar: React.FC<AiSidebarProps> = ({
@@ -58,6 +69,9 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({
   onDiagnoseRecord,
   aiConfig,
   initialAgentSnapshot,
+  initialChatMode,
+  initialMessages,
+  initialProjectRules,
 }) => {
   const { t } = useI18n();
   const [internalTab, setInternalTab] = useState<CopilotTab>('chat');
@@ -66,15 +80,25 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({
     setInternalTab(tab);
     onTabChange?.(tab);
   };
-  const [messages, setMessages] = useState<ChatMessage[]>([
-    {
-      id: 'welcome',
-      role: 'assistant',
-      content: t.copilot.welcomeMessage,
-    },
-  ]);
+  const [chatMode, setChatMode] = useState<ChatMode>(initialChatMode ?? 'chat');
+  const [messages, setMessages] = useState<ChatMessage[]>(
+    initialMessages ?? [
+      {
+        id: 'welcome',
+        role: 'assistant',
+        content: t.copilot.welcomeMessage,
+      },
+    ]
+  );
   const [input, setInput] = useState('');
   const [isStreaming, setIsStreaming] = useState(false);
+  const [isGenerating, setIsGenerating] = useState(false);
+  const [activeRules, setActiveRules] = useState<ProjectRulesInfo | null>(
+    initialProjectRules ?? null
+  );
+  const loadedRulesKeyRef = useRef<string | null>(
+    initialProjectRules !== undefined ? `${context.cwd}::${context.language ?? ''}` : null
+  );
   const [copiedCode, setCopiedCode] = useState<string | null>(null);
   const [confirmCmd, setConfirmCmd] = useState<string | null>(null);
   const [isExportMenuOpen, setIsExportMenuOpen] = useState(false);
@@ -133,14 +157,29 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({
     }
   }, [isExportMenuOpen]);
 
-  const handleRun = (cmd: string) => {
-    if (isDangerousCommand(cmd)) {
-      setConfirmCmd(cmd);
-    } else {
-      onExecuteCommand(cmd);
-    }
+  const handleRun = (cmd: string, forceDangerous = false) => {
+    dispatchCommandRun(cmd, forceDangerous, setConfirmCmd, onExecuteCommand);
   };
   const activeStreamCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    if (!isOpen || currentTab !== 'chat' || chatMode !== 'command' || !context.cwd) {
+      return;
+    }
+    const rulesKey = `${context.cwd}::${context.language ?? ''}`;
+    if (loadedRulesKeyRef.current === rulesKey) {
+      return;
+    }
+    let cancelled = false;
+    TauriApi.getProjectRules(context.cwd, context.language).then((rules) => {
+      if (cancelled) return;
+      loadedRulesKeyRef.current = rulesKey;
+      setActiveRules(rules);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, currentTab, chatMode, context.cwd, context.language]);
 
   const hasErrorInRecentOutput = React.useMemo(() => {
     if (!context.recent_output) return false;
@@ -158,7 +197,7 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({
 
   useEffect(() => {
     chatBottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages, isStreaming]);
+  }, [messages, isStreaming, isGenerating]);
 
   const handleSend = async () => {
     if (!input.trim() || isStreaming) return;
@@ -215,6 +254,66 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({
     activeStreamCleanupRef.current = cleanup;
   };
 
+  const handleGenerateCommand = async () => {
+    const prompt = input.trim();
+    if (!prompt || isGenerating) return;
+
+    const userMsg: ChatMessage = {
+      id: 'user-' + Date.now(),
+      role: 'user',
+      content: prompt,
+    };
+
+    setMessages((prev) => [...prev, userMsg]);
+    setInput('');
+    setIsGenerating(true);
+
+    try {
+      const suggestion = await TauriApi.generateCommand(prompt, context);
+      const assistantMsg: ChatMessage = {
+        id: 'cmd-' + Date.now(),
+        role: 'assistant',
+        content: `\`\`\`\n${suggestion.command}\n\`\`\`\n\n${suggestion.explanation}`,
+        commandSuggestion: suggestion,
+      };
+      setMessages((prev) => [...prev, assistantMsg]);
+    } catch (err: unknown) {
+      const errMsg: ChatMessage = {
+        id: 'cmd-err-' + Date.now(),
+        role: 'assistant',
+        content: `${t.copilot.commandMode.errorPrefix}: ${String(err)}`,
+      };
+      setMessages((prev) => [...prev, errMsg]);
+    } finally {
+      setIsGenerating(false);
+    }
+  };
+
+  const handleSelectAlternative = (msgId: string | undefined, alt: string) => {
+    if (!msgId) return;
+    setMessages((prev) =>
+      prev.map((msg) => {
+        if (msg.id !== msgId || !msg.commandSuggestion) return msg;
+        const nextSuggestion = selectSuggestionAlternative(msg.commandSuggestion, alt);
+        return {
+          ...msg,
+          content: `\`\`\`\n${nextSuggestion.command}\n\`\`\`\n\n${nextSuggestion.explanation}`,
+          commandSuggestion: nextSuggestion,
+        };
+      })
+    );
+  };
+
+  const handleSubmit = () => {
+    if (chatMode === 'command') {
+      void handleGenerateCommand();
+    } else {
+      void handleSend();
+    }
+  };
+
+  const isBusy = chatMode === 'command' ? isGenerating : isStreaming;
+
   const handleClearHistory = () => {
     if (activeStreamCleanupRef.current) {
       activeStreamCleanupRef.current();
@@ -227,6 +326,7 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({
       },
     ]);
     setIsStreaming(false);
+    setIsGenerating(false);
   };
 
   const handleCopy = (code: string) => {
@@ -389,7 +489,16 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({
           <div className="chat-history">
         {messages.map((msg, index) => (
           <div key={msg.id || index} className={`chat-bubble ${msg.role}`}>
-            {msg.role === 'assistant' ? (
+            {msg.role === 'assistant' && msg.commandSuggestion ? (
+              <CommandSuggestionCard
+                suggestion={msg.commandSuggestion}
+                copiedCommand={copiedCode}
+                onCopy={handleCopy}
+                onInsert={onInsertCommand}
+                onRun={handleRun}
+                onSelectAlternative={(alt) => handleSelectAlternative(msg.id, alt)}
+              />
+            ) : msg.role === 'assistant' ? (
               <div className="chat-markdown">
                 <ReactMarkdown
                   remarkPlugins={[remarkGfm]}
@@ -507,17 +616,61 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({
           </div>
         )}
 
+        <div className="chat-mode-bar">
+          <div
+            className="chat-mode-toggle"
+            role="group"
+            aria-label={t.copilot.commandMode.modeToggleLabel}
+          >
+            <button
+              type="button"
+              className={`chat-mode-chip ${chatMode === 'chat' ? 'active' : ''}`}
+              aria-pressed={chatMode === 'chat'}
+              data-mode="chat"
+              onClick={() => setChatMode('chat')}
+            >
+              <MessageSquare size={11} />
+              <span>{t.copilot.commandMode.chatLabel}</span>
+            </button>
+            <button
+              type="button"
+              className={`chat-mode-chip ${chatMode === 'command' ? 'active' : ''}`}
+              aria-pressed={chatMode === 'command'}
+              data-mode="command"
+              onClick={() => setChatMode('command')}
+            >
+              <Sparkles size={11} />
+              <span>{t.copilot.commandMode.commandLabel}</span>
+            </button>
+          </div>
+
+          {chatMode === 'command' && activeRules && (() => {
+            const badge = formatProjectRulesBadge(activeRules, context.language);
+            return (
+              <span className="chat-rules-badge" title={badge.tooltip}>
+                <BookOpen size={11} />
+                <span>{badge.label} {badge.localeTag}</span>
+              </span>
+            );
+          })()}
+        </div>
+
         <div className="chat-input-box">
           <textarea
             className="chat-textarea"
-            placeholder={t.copilot.promptPlaceholder}
+            placeholder={
+              chatMode === 'command'
+                ? t.aiCommand.promptPlaceholder
+                : t.copilot.promptPlaceholder
+            }
             rows={1}
             value={input}
+            disabled={chatMode === 'command' && isGenerating}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault();
-                handleSend();
+                handleSubmit();
               }
             }}
           />
@@ -525,11 +678,14 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({
             id="btn-send-chat"
             className="btn-primary"
             style={{ padding: '6px 10px', borderRadius: '6px' }}
-            onClick={handleSend}
-            disabled={isStreaming || !input.trim()}
+            onClick={handleSubmit}
+            disabled={isBusy || !input.trim()}
+            title={chatMode === 'command' ? t.aiCommand.generate : undefined}
           >
-            {isStreaming ? (
+            {isBusy ? (
               <Loader2 size={14} className="animate-spin" />
+            ) : chatMode === 'command' ? (
+              <Sparkles size={14} />
             ) : (
               <Send size={14} />
             )}

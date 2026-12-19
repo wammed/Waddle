@@ -133,4 +133,76 @@ describe('AiSidebar (430px 4-tab Copilot panel)', () => {
     expect(overlayZ).toBeGreaterThan(errorBannerZ);
     expect(overlayZ).toBeLessThan(70); // below popovers (70/75/95) and modals (100)
   });
+
+  it('renders explicit Chat/Command mode toggle and hides rules badge in default chat mode', () => {
+    const html = renderToStaticMarkup(
+      <I18nProvider language="en-US">
+        <AiSidebar
+          isOpen={true}
+          onClose={vi.fn()}
+          context={baseContext}
+          onInsertCommand={vi.fn()}
+          onExecuteCommand={vi.fn()}
+          activeTab="chat"
+        />
+      </I18nProvider>
+    );
+    expect(html).toContain('role="group"');
+    expect(html).toContain('data-mode="chat"');
+    expect(html).toContain('data-mode="command"');
+    expect(html).toContain('chat-mode-chip active');
+    expect(html).not.toContain('chat-rules-badge');
+  });
+
+  it('renders command generation mode with project rules badge and structured card in history', () => {
+    const html = renderToStaticMarkup(
+      <I18nProvider language="ja">
+        <AiSidebar
+          isOpen={true}
+          onClose={vi.fn()}
+          context={{ ...baseContext, language: 'ja' }}
+          onInsertCommand={vi.fn()}
+          onExecuteCommand={vi.fn()}
+          activeTab="chat"
+          initialChatMode="command"
+          initialProjectRules={{
+            content: '# project rules',
+            filename: 'rules_ja.md',
+            relative_path: '.waddle/rules_ja.md',
+          }}
+          initialMessages={[
+            { id: 'u1', role: 'user', content: '8080番ポートのプロセスを終了' },
+            {
+              id: 'c1',
+              role: 'assistant',
+              content: 'lsof -ti:8080 | xargs kill',
+              commandSuggestion: {
+                command: 'lsof -ti:8080 | xargs kill',
+                explanation: '8080番ポートで待ち受けているプロセスを終了します。',
+                is_dangerous: true,
+                alternatives: ['fuser -k 8080/tcp'],
+              },
+            },
+          ]}
+        />
+      </I18nProvider>
+    );
+    expect(html).toContain('コマンド生成');
+    expect(html).toContain('chat-rules-badge');
+    expect(html).toContain('Private Rules JA');
+    expect(html).toContain('data-testid="command-suggestion-card"');
+    expect(html).toContain('data-dangerous="true"');
+    expect(html).toContain('DANGEROUS');
+    expect(html).toContain('lsof -ti:8080 | xargs kill');
+    expect(html).toContain('fuser -k 8080/tcp');
+    expect(html).toContain('ターミナルに挿入');
+    expect(html).toContain('実行');
+  });
+
+  it('passes raw TerminalContext to TauriApi.generateCommand and guards duplicate getProjectRules fetches', () => {
+    const src = readFileSync(resolve(process.cwd(), 'src/components/AiSidebar.tsx'), 'utf8');
+    expect(src).toContain('TauriApi.generateCommand(prompt, context)');
+    expect(src).toContain('TauriApi.getProjectRules(context.cwd, context.language)');
+    expect(src).toContain('loadedRulesKeyRef.current === rulesKey');
+  });
 });
