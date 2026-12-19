@@ -45,6 +45,23 @@ import {
 
 export type CopilotTab = 'chat' | 'agent' | 'history' | 'pipeline';
 
+export const CHAT_TEXTAREA_MAX_HEIGHT_PX = 100;
+
+export function computeChatTextareaHeight(
+  scrollHeight: number,
+  value: string,
+  maxHeight: number = CHAT_TEXTAREA_MAX_HEIGHT_PX
+): { heightPx: number | null; overflowY: 'auto' | 'hidden' } {
+  if (!value) {
+    return { heightPx: null, overflowY: 'hidden' };
+  }
+  const normalized = Number.isFinite(scrollHeight) ? Math.max(0, Math.ceil(scrollHeight)) : 0;
+  if (normalized > maxHeight) {
+    return { heightPx: maxHeight, overflowY: 'auto' };
+  }
+  return { heightPx: normalized, overflowY: 'hidden' };
+}
+
 export interface ChatModeRequest {
   mode: ChatMode;
   seq: number;
@@ -256,6 +273,15 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({
   useEffect(() => {
     chatBottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages, isStreaming, isGenerating]);
+
+  useEffect(() => {
+    const el = chatTextareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    const next = computeChatTextareaHeight(el.scrollHeight, input);
+    el.style.height = next.heightPx === null ? '' : `${next.heightPx}px`;
+    el.style.overflowY = next.overflowY;
+  }, [input, isOpen, currentTab]);
 
   const handleSend = async () => {
     if (!input.trim() || isStreaming) return;
@@ -574,6 +600,13 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({
                 <ReactMarkdown
                   remarkPlugins={[remarkGfm]}
                   components={{
+                    table({ node: _node, children, ...props }) {
+                      return (
+                        <div className="chat-table-scroll">
+                          <table {...props}>{children}</table>
+                        </div>
+                      );
+                    },
                     code({ node, className, children, ...props }) {
                       const match = /language-(\w+)/.exec(className || '');
                       const codeContent = String(children).replace(/\n$/, '');
@@ -584,7 +617,7 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({
                       }
 
                       return (
-                        <div style={{ position: 'relative', margin: '8px 0' }}>
+                        <div style={{ position: 'relative', margin: '8px 0', minWidth: 0, maxWidth: '100%' }}>
                           <pre>
                             <code>{children}</code>
                           </pre>
@@ -754,7 +787,7 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({
           <button
             id="btn-send-chat"
             className="btn-primary"
-            style={{ padding: '6px 10px', borderRadius: '6px' }}
+            style={{ padding: '6px 10px', borderRadius: '6px', flexShrink: 0 }}
             onClick={handleSubmit}
             disabled={isBusy || !input.trim()}
             title={chatMode === 'command' ? t.aiCommand.generate : t.copilot.commandMode.chatLabel}

@@ -3,7 +3,11 @@ import { resolve } from 'node:path';
 import { describe, it, expect, vi } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { I18nProvider } from '../../i18n';
-import { AiSidebar } from '../AiSidebar';
+import {
+  AiSidebar,
+  CHAT_TEXTAREA_MAX_HEIGHT_PX,
+  computeChatTextareaHeight,
+} from '../AiSidebar';
 import { TerminalContext } from '../../types';
 
 const baseContext: TerminalContext = {
@@ -259,5 +263,112 @@ describe('AiSidebar (430px 4-tab Copilot panel)', () => {
     expect(src).toContain('stages={pipelineStages}');
     expect(src).toContain('onStagesChange={setPipelineStages}');
     expect(src).toContain("if (e.key === 'Escape')");
+  });
+
+  it('auto-grows chat textarea up to 100px, scrolls past cap, and collapses when empty', () => {
+    expect(CHAT_TEXTAREA_MAX_HEIGHT_PX).toBe(100);
+    expect(computeChatTextareaHeight(24, '')).toEqual({
+      heightPx: null,
+      overflowY: 'hidden',
+    });
+    expect(computeChatTextareaHeight(56, 'line1\nline2')).toEqual({
+      heightPx: 56,
+      overflowY: 'hidden',
+    });
+    expect(computeChatTextareaHeight(100, 'l1\nl2\nl3\nl4')).toEqual({
+      heightPx: 100,
+      overflowY: 'hidden',
+    });
+    expect(computeChatTextareaHeight(180, 'l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8')).toEqual({
+      heightPx: 100,
+      overflowY: 'auto',
+    });
+    expect(computeChatTextareaHeight(Number.NaN, 'abc')).toEqual({
+      heightPx: 0,
+      overflowY: 'hidden',
+    });
+
+    const src = readFileSync(resolve(process.cwd(), 'src/components/AiSidebar.tsx'), 'utf8');
+    expect(src).toContain("el.style.height = 'auto';");
+    expect(src).toContain('computeChatTextareaHeight(el.scrollHeight, input)');
+    expect(src).toContain("if (e.key === 'Enter' && !e.shiftKey)");
+
+    const css = readFileSync(resolve(process.cwd(), 'src/index.css'), 'utf8');
+    const inputBoxRule = css.match(/\.chat-input-box\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(inputBoxRule).toMatch(/align-items:\s*flex-end\s*;/);
+    const textareaRule = css.match(/\.chat-textarea\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(textareaRule).toMatch(/max-height:\s*100px\s*;/);
+    expect(textareaRule).toMatch(/min-width:\s*0\s*;/);
+  });
+
+  it('guards chat bubbles, markdown text, inline code, code blocks, and GFM tables against horizontal overflow', () => {
+    const longToken = 'A'.repeat(120);
+    const longUrl = `https://example.com/${'segment/'.repeat(15)}endpoint?token=abc123`;
+    const longInlineCode = `very_long_identifier_${'x'.repeat(80)}`;
+    const html = renderToStaticMarkup(
+      <I18nProvider language="en-US">
+        <AiSidebar
+          isOpen={true}
+          onClose={vi.fn()}
+          context={baseContext}
+          onInsertCommand={vi.fn()}
+          onExecuteCommand={vi.fn()}
+          activeTab="chat"
+          initialMessages={[
+            { id: 'u-long', role: 'user', content: longToken },
+            {
+              id: 'a-long',
+              role: 'assistant',
+              content: [
+                longToken,
+                '',
+                longUrl,
+                '',
+                `Inline: \`${longInlineCode}\``,
+                '',
+                '```bash',
+                `echo ${'long_arg_'.repeat(15)}`,
+                '```',
+                '',
+                '| Col1 | Col2 | Col3 | Col4 | Col5 | Col6 |',
+                '| --- | --- | --- | --- | --- | --- |',
+                '| val1 | val2 | val3 | val4 | val5 | val6 |',
+              ].join('\n'),
+            },
+          ]}
+        />
+      </I18nProvider>
+    );
+    expect(html).toContain(longToken);
+    expect(html).toContain(longUrl);
+    expect(html).toContain(`<code>${longInlineCode}</code>`);
+    expect(html).toContain('<pre><code>echo ');
+    expect(html).toContain('<div class="chat-table-scroll"><table>');
+
+    const css = readFileSync(resolve(process.cwd(), 'src/index.css'), 'utf8');
+    const historyRule = css.match(/\.chat-history\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(historyRule).toMatch(/min-width:\s*0\s*;/);
+
+    const bubbleRule = css.match(/\.chat-bubble\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(bubbleRule).toMatch(/min-width:\s*0\s*;/);
+    expect(bubbleRule).toMatch(/overflow-wrap:\s*anywhere\s*;/);
+
+    const markdownRule = css.match(/\.chat-markdown\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(markdownRule).toMatch(/min-width:\s*0\s*;/);
+    expect(markdownRule).toMatch(/overflow-wrap:\s*anywhere\s*;/);
+
+    const inlineCodeRule = css.match(/\.chat-markdown code\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(inlineCodeRule).toMatch(/overflow-wrap:\s*anywhere\s*;/);
+
+    const preRule = css.match(/\.chat-markdown pre\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(preRule).toMatch(/overflow-x:\s*auto\s*;/);
+    expect(preRule).toMatch(/max-width:\s*100%\s*;/);
+
+    const preCodeRule = css.match(/\.chat-markdown pre code\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(preCodeRule).toMatch(/overflow-wrap:\s*normal\s*;/);
+
+    const tableScrollRule = css.match(/\.chat-table-scroll\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(tableScrollRule).toMatch(/overflow-x:\s*auto\s*;/);
+    expect(tableScrollRule).toMatch(/max-width:\s*100%\s*;/);
   });
 });
