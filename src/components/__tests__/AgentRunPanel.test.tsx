@@ -1,4 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import fs from 'node:fs';
+import path from 'node:path';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { I18nProvider } from '../../i18n';
 import {
@@ -419,5 +421,49 @@ describe('Phase 8 Step 8.3: AgentRunPanel & lifecycle helpers', () => {
     expect(html).toContain('aria-atomic="true"');
     expect(html).toContain('aria-label="Refresh Run"');
     expect(html).toContain('aria-label="Describe the task for Waddle Dock Agent to plan and run..."');
+  });
+
+  it('renders open-in-editor buttons for real file:line references in terminal_error and omits when absent (Step 8.9)', () => {
+    const withRefHtml = renderToStaticMarkup(
+      <I18nProvider language="en-US">
+        <AgentRunPanel
+          cwd="/home/user/project"
+          context={baseContext}
+          initialSnapshot={makeSnapshot({
+            state: 'failed',
+            driving: false,
+            terminal_error: 'Build failed at src/main.rs:42:7',
+          })}
+          onOpenFile={vi.fn()}
+        />
+      </I18nProvider>
+    );
+    expect(withRefHtml).toContain('data-testid="agent-error-jump-links"');
+    expect(withRefHtml).toContain('Open in Editor (main.rs:42)');
+    expect(withRefHtml).toContain('title="/home/user/project/src/main.rs:42"');
+
+    const withoutRefHtml = renderToStaticMarkup(
+      <I18nProvider language="en-US">
+        <AgentRunPanel
+          cwd="/home/user/project"
+          context={baseContext}
+          initialSnapshot={makeSnapshot({
+            state: 'failed',
+            driving: false,
+            terminal_error: 'Command exited with status 1',
+          })}
+          onOpenFile={vi.fn()}
+        />
+      </I18nProvider>
+    );
+    expect(withoutRefHtml).not.toContain('agent-error-jump-links');
+    expect(withoutRefHtml).not.toContain('editor-line-jump-btn');
+
+    const src = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/components/AgentRunPanel.tsx'),
+      'utf8'
+    );
+    expect(src).toContain('extractFileLineReferences(step.output_masked, cwd)');
+    expect(src).toContain('onOpenFile(ref.resolvedPath, ref.line)');
   });
 });

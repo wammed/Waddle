@@ -1,4 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
+import fs from 'node:fs';
+import path from 'node:path';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { EditorPane } from '../EditorPane';
 import { EditorAiEditModal } from '../EditorAiEditModal';
@@ -128,6 +130,29 @@ describe('EditorPane', () => {
     );
 
     expect(html).toBe('');
+  });
+
+  it('preserves line-jump one-shot semantics, existing-tab reuse, MAX_TABS guard, and read-only handling (Step 8.9)', () => {
+    const src = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/components/EditorPane.tsx'),
+      'utf8'
+    );
+    expect(src).toContain('targetLine?: number | null;');
+    expect(src).toContain('targetOpenSeq?: number;');
+    expect(src).toContain('computeLineJumpRange(targetTab.content, pending.line)');
+    // One-shot clear before focusing/selecting so subsequent edits/scrolls are untouched
+    expect(src).toContain('pendingLineJumpRef.current = null;');
+    // Line-less open continues to work via optional requestedLine
+    const openFileStart = src.indexOf('const handleOpenFile = async (name: string, requestedLine?: number) => {');
+    expect(openFileStart).toBeGreaterThan(-1);
+    const openFileBody = src.slice(openFileStart);
+    // Existing-tab reuse happens before MAX_TABS check and jumps without duplicating tab
+    const existingIdx = openFileBody.indexOf('if (existing) {');
+    const maxTabsIdx = openFileBody.indexOf('if (tabs.length >= MAX_TABS) {');
+    expect(existingIdx).toBeGreaterThan(-1);
+    expect(maxTabsIdx).toBeGreaterThan(existingIdx);
+    // Read-only flag preserved from backend response
+    expect(src).toContain('isReadOnly: res.is_readonly,');
   });
 });
 

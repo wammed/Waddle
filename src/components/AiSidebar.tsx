@@ -56,6 +56,7 @@ export interface AiSidebarProps {
   context: TerminalContext;
   onInsertCommand: (command: string) => void;
   onExecuteCommand: (command: string, confirmed?: boolean) => void;
+  onOpenFile?: (filePath: string, line?: number) => void;
   activeTab?: CopilotTab;
   onTabChange?: (tab: CopilotTab) => void;
   activeSessionId?: string;
@@ -76,6 +77,7 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({
   context,
   onInsertCommand,
   onExecuteCommand,
+  onOpenFile,
   activeTab,
   onTabChange,
   activeSessionId,
@@ -774,8 +776,10 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({
       {currentTab === 'history' && (
         <HistoryPanelTab
           activeSessionId={activeSessionId}
+          cwd={context.cwd}
           onInsertCommand={onInsertCommand}
           onDiagnoseRecord={onDiagnoseRecord}
+          onOpenFile={onOpenFile}
         />
       )}
 
@@ -789,6 +793,7 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({
             initialRequestText={agentRunRequestText}
             onSnapshotChange={setAgentRunSnapshot}
             onRequestTextChange={setAgentRunRequestText}
+            onOpenFile={onOpenFile}
           />
           <AgentApprovalPanel
             cwd={context.cwd}

@@ -182,6 +182,7 @@ export interface Translations {
     recentError: string;
     askFixBtn: string;
     askFixPrompt: (command: string, errSnippet: string) => string;
+    openInEditor: (target: string) => string;
     commandMode: {
       modeToggleLabel: string;
       chatLabel: string;
@@ -739,6 +740,7 @@ export const translations: Record<Language, Translations> = {
       askFixBtn: 'Ask AI to Fix',
       askFixPrompt: (command: string, errSnippet: string) =>
         `The previous command \`${command}\` failed with the following error. Please explain the cause and provide the exact fix command:\n\n\`\`\`\n${errSnippet}\n\`\`\``,
+      openInEditor: (target: string) => `Open in Editor (${target})`,
       commandMode: {
         modeToggleLabel: 'Input mode',
         chatLabel: 'Chat',
@@ -1313,6 +1315,7 @@ export const translations: Record<Language, Translations> = {
       askFixBtn: 'Ask AI to Fix',
       askFixPrompt: (command: string, errSnippet: string) =>
         `The previous command \`${command}\` failed with the following error. Please explain the cause and provide the exact fix command:\n\n\`\`\`\n${errSnippet}\n\`\`\``,
+      openInEditor: (target: string) => `Open in Editor (${target})`,
       commandMode: {
         modeToggleLabel: 'Input mode',
         chatLabel: 'Chat',
@@ -1887,6 +1890,7 @@ export const translations: Record<Language, Translations> = {
       askFixBtn: 'エラー修正を質問',
       askFixPrompt: (command: string, errSnippet: string) =>
         `直前のコマンド \`${command}\` で以下のエラーが発生しました。原因と具体的な修正コマンドを教えてください:\n\n\`\`\`\n${errSnippet}\n\`\`\``,
+      openInEditor: (target: string) => `エディタで開く (${target})`,
       commandMode: {
         modeToggleLabel: '入力モード',
         chatLabel: 'Chat',

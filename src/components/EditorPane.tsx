@@ -42,6 +42,7 @@ import {
   TextMatch,
 } from '../services/editorService';
 import { writeClipboardText, readClipboardText } from '../services/clipboardService';
+import { computeLineJumpRange } from '../services/editorLineJump';
 import { EditorAiEditModal } from './EditorAiEditModal';
 import {
   AiEditApplyTarget,
@@ -177,6 +178,8 @@ interface EditorPaneProps {
   onExecuteInTerminal: (command: string, confirmed?: boolean) => void;
   onInsertInTerminal?: (command: string) => void;
   targetFilePath?: string | null;
+  targetLine?: number | null;
+  targetOpenSeq?: number;
   onRichPreview?: (filePath: string, fileName: string, content: string) => void;
 }
 
@@ -189,6 +192,8 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
   onExecuteInTerminal,
   onInsertInTerminal,
   targetFilePath,
+  targetLine,
+  targetOpenSeq,
   onRichPreview,
 }) => {
   const { t, language } = useI18n();
@@ -248,6 +253,8 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
   // DOM Refs
   const editorContainerRef = useRef<HTMLElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const pendingLineJumpRef = useRef<{ tabId: string; line: number } | null>(null);
+  const [jumpSignal, setJumpSignal] = useState(0);
   const lineNumbersRef = useRef<HTMLDivElement>(null);
   const highlightRef = useRef<HTMLPreElement>(null);
   const searchOverlayRef = useRef<HTMLPreElement>(null);
@@ -302,12 +309,43 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
     }
   }, [isOpen, loadDirectoryFiles]);
 
-  // Open target file passed from props
+  // Open target file passed from props (supports optional 1-based targetLine jump)
   useEffect(() => {
     if (targetFilePath && isOpen) {
-      handleOpenFile(targetFilePath);
+      handleOpenFile(targetFilePath, targetLine ?? undefined);
     }
-  }, [targetFilePath, isOpen]);
+  }, [targetFilePath, targetLine, targetOpenSeq, isOpen]);
+
+  // Execute one-shot line jump after target tab is active and content is mounted in textarea
+  useEffect(() => {
+    const pending = pendingLineJumpRef.current;
+    if (!pending || !activeTabId || pending.tabId !== activeTabId) return;
+    const targetTab = tabs.find((tab) => tab.id === pending.tabId);
+    const el = textareaRef.current;
+    if (!targetTab || !el || el.value !== targetTab.content) return;
+
+    // Clear immediately so subsequent user edits or scrolls are never interfered with
+    pendingLineJumpRef.current = null;
+    const range = computeLineJumpRange(targetTab.content, pending.line);
+    el.focus();
+    el.setSelectionRange(range.start, range.end);
+
+    const lineHeight = 1.5 * config.terminal.font_size;
+    const targetScrollTop = Math.max(0, (range.line - 5) * lineHeight);
+    el.scrollTop = targetScrollTop;
+    if (lineNumbersRef.current) {
+      lineNumbersRef.current.scrollTop = targetScrollTop;
+    }
+    if (highlightRef.current) {
+      highlightRef.current.scrollTop = targetScrollTop;
+    }
+    if (searchOverlayRef.current) {
+      searchOverlayRef.current.scrollTop = targetScrollTop;
+    }
+    if (secretOverlayRef.current) {
+      secretOverlayRef.current.scrollTop = targetScrollTop;
+    }
+  }, [activeTabId, tabs, jumpSignal, config.terminal.font_size]);
 
   // Sync scroll between textarea, line numbers, and syntax highlight layer
   const handleScroll = () => {
@@ -364,7 +402,7 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
   };
 
   // Open file with comprehensive backend verification
-  const handleOpenFile = async (name: string) => {
+  const handleOpenFile = async (name: string, requestedLine?: number) => {
     const fullPath = name.startsWith('/') ? name : `${cwd.replace(/\/$/, '')}/${name}`;
 
     // Check if file is already open in an existing tab
@@ -373,6 +411,10 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
     );
     if (existing) {
       setActiveTabId(existing.id);
+      if (requestedLine !== undefined && requestedLine !== null) {
+        pendingLineJumpRef.current = { tabId: existing.id, line: requestedLine };
+        setJumpSignal((s) => s + 1);
+      }
       return;
     }
 
@@ -411,6 +453,10 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
       setTabs((prev) => [...prev, newTab]);
       setActiveTabId(tabId);
       setQuickPathInput('');
+      if (requestedLine !== undefined && requestedLine !== null) {
+        pendingLineJumpRef.current = { tabId, line: requestedLine };
+        setJumpSignal((s) => s + 1);
+      }
 
       // If readonly with reason, show warning toast
       if (res.is_readonly && res.readonly_reason) {

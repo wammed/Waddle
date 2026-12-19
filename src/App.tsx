@@ -121,6 +121,15 @@ export function App() {
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [isFileTreeOpen, setIsFileTreeOpen] = useState(true);
   const [targetEditorFile, setTargetEditorFile] = useState<string | null>(null);
+  const [targetEditorLine, setTargetEditorLine] = useState<number | null>(null);
+  const [targetEditorSeq, setTargetEditorSeq] = useState(0);
+
+  const handleOpenFileInEditor = useCallback((filePath: string, line?: number) => {
+    setTargetEditorFile(filePath);
+    setTargetEditorLine(line ?? null);
+    setTargetEditorSeq((prev) => prev + 1);
+    setIsEditorOpen(true);
+  }, []);
 
   // Waddle Dock active tab, chat mode & Rich Preview modal
   const [copilotTab, setCopilotTab] = useState<CopilotTab>('chat');
@@ -232,6 +241,7 @@ export function App() {
     // 1. Close open editor & reset target file
     setIsEditorOpen(false);
     setTargetEditorFile(null);
+    setTargetEditorLine(null);
 
     // 2. Close Waddle Dock, git popovers and diff modal
     setIsAiSidebarOpen(false);
@@ -464,8 +474,7 @@ export function App() {
                 : undefined
             }
             onOpenFile={(filePath) => {
-              setTargetEditorFile(filePath);
-              setIsEditorOpen(true);
+              handleOpenFileInEditor(filePath);
             }}
             onInsertToTerminal={handleInsertCommand}
             onOpenDiff={(filePath, isStaged) => {
@@ -555,6 +564,7 @@ export function App() {
             onClose={() => {
               setIsEditorOpen(false);
               setTargetEditorFile(null);
+              setTargetEditorLine(null);
             }}
             cwd={activePane?.cwd || activeTab?.cwd || '/'}
             config={config}
@@ -562,6 +572,8 @@ export function App() {
             onExecuteInTerminal={handleExecuteCommand}
             onInsertInTerminal={handleInsertCommand}
             targetFilePath={targetEditorFile}
+            targetLine={targetEditorLine}
+            targetOpenSeq={targetEditorSeq}
             onRichPreview={handleRichPreview}
           />
 
@@ -578,6 +590,7 @@ export function App() {
             onChatModeChange={setDockChatMode}
             activeSessionId={(activePane || activeTab?.panes[0])?.sessionId}
             onDiagnoseRecord={handleExplicitWatchdogDiagnose}
+            onOpenFile={handleOpenFileInEditor}
             aiConfig={config.ai}
           />
         </main>

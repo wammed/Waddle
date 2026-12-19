@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   ChevronDown,
   ChevronRight,
+  FileCode,
   Loader2,
   Lock,
   Play,
@@ -26,6 +27,7 @@ import {
   type AgentStartRunResponse,
 } from '../services/tauriApi';
 import type { AppConfig, TerminalContext } from '../types';
+import { extractFileLineReferences } from '../services/editorLineJump';
 
 export const AGENT_RUN_POLL_INTERVAL_MS = 1500;
 
@@ -311,6 +313,7 @@ export interface AgentRunPanelProps {
   initialRequestText?: string;
   onSnapshotChange?: (snapshot: AgentRunSnapshot | null) => void;
   onRequestTextChange?: (requestText: string) => void;
+  onOpenFile?: (filePath: string, line?: number) => void;
 }
 
 export const AgentRunPanel: React.FC<AgentRunPanelProps> = ({
@@ -321,6 +324,7 @@ export const AgentRunPanel: React.FC<AgentRunPanelProps> = ({
   initialRequestText = '',
   onSnapshotChange,
   onRequestTextChange,
+  onOpenFile,
 }) => {
   const { t } = useI18n();
   const r = t.copilot.agentRun;
@@ -751,7 +755,30 @@ export const AgentRunPanel: React.FC<AgentRunPanelProps> = ({
                     {isExpanded && (
                       <div className="agent-run-step-detail">
                         {step.output_masked ? (
-                          <pre className="agent-approval-cmd">{step.output_masked}</pre>
+                          <>
+                            <pre className="agent-approval-cmd">{step.output_masked}</pre>
+                            {onOpenFile && (() => {
+                              const refs = extractFileLineReferences(step.output_masked, cwd);
+                              if (refs.length === 0) return null;
+                              return (
+                                <div className="editor-line-jump-links" data-testid="agent-step-jump-links">
+                                  {refs.map((ref) => (
+                                    <button
+                                      key={`${ref.resolvedPath}:${ref.line}`}
+                                      type="button"
+                                      className="editor-line-jump-btn"
+                                      data-testid="editor-line-jump-btn"
+                                      title={`${ref.resolvedPath}:${ref.line}`}
+                                      onClick={() => onOpenFile(ref.resolvedPath, ref.line)}
+                                    >
+                                      <FileCode size={11} />
+                                      <span>{t.copilot.openInEditor(ref.displayLabel)}</span>
+                                    </button>
+                                  ))}
+                                </div>
+                              );
+                            })()}
+                          </>
                         ) : (
                           <div className="agent-approval-desc">{r.noOutput}</div>
                         )}
@@ -772,9 +799,32 @@ export const AgentRunPanel: React.FC<AgentRunPanelProps> = ({
                 </div>
               )}
               {snapshot.terminal_error && (
-                <div className="agent-approval-detail-line agent-run-terminal-error">
-                  <strong>{r.errorLabel}:</strong> {snapshot.terminal_error}
-                </div>
+                <>
+                  <div className="agent-approval-detail-line agent-run-terminal-error">
+                    <strong>{r.errorLabel}:</strong> {snapshot.terminal_error}
+                  </div>
+                  {onOpenFile && (() => {
+                    const refs = extractFileLineReferences(snapshot.terminal_error, cwd);
+                    if (refs.length === 0) return null;
+                    return (
+                      <div className="editor-line-jump-links" data-testid="agent-error-jump-links">
+                        {refs.map((ref) => (
+                          <button
+                            key={`${ref.resolvedPath}:${ref.line}`}
+                            type="button"
+                            className="editor-line-jump-btn"
+                            data-testid="editor-line-jump-btn"
+                            title={`${ref.resolvedPath}:${ref.line}`}
+                            onClick={() => onOpenFile(ref.resolvedPath, ref.line)}
+                          >
+                            <FileCode size={11} />
+                            <span>{t.copilot.openInEditor(ref.displayLabel)}</span>
+                          </button>
+                        ))}
+                      </div>
+                    );
+                  })()}
+                </>
               )}
 
               <div className="agent-run-summary-actions">

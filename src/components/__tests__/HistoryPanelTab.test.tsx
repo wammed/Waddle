@@ -578,4 +578,67 @@ describe('Phase 8 Step 8.4: Watchdog Audit sub-view & diagnosis cards', () => {
     );
     expect(src).toContain("void loadWatchdogAuditLog()");
   });
+
+  it('renders open-in-editor buttons only on diagnosis cards with file:line references, never on suppressed rows (Step 8.9)', () => {
+    const labelsWithOpen = {
+      ...watchdogLabels,
+      openInEditor: (target: string) => `Open in Editor (${target})`,
+    };
+
+    const diagWithRef = makeWatchdogAuditEntry({
+      id: 'wd-diag-ref',
+      event_kind: 'diagnosis_completed',
+      detail: 'Panic in src/server.rs:88:3 when binding socket',
+    });
+    const diagHtml = renderToStaticMarkup(
+      <WatchdogAuditEntryView
+        entry={diagWithRef}
+        isExpanded={false}
+        onToggleExpand={vi.fn()}
+        labels={labelsWithOpen}
+        cwd="/repo"
+        onOpenFile={vi.fn()}
+      />
+    );
+    expect(diagHtml).toContain('data-testid="watchdog-jump-links"');
+    expect(diagHtml).toContain('Open in Editor (server.rs:88)');
+    expect(diagHtml).toContain('title="/repo/src/server.rs:88"');
+
+    const diagNoRef = makeWatchdogAuditEntry({
+      id: 'wd-diag-no-ref',
+      event_kind: 'diagnosis_failed',
+      detail: 'Ollama connection refused on 127.0.0.1:11434',
+    });
+    const diagNoRefHtml = renderToStaticMarkup(
+      <WatchdogAuditEntryView
+        entry={diagNoRef}
+        isExpanded={false}
+        onToggleExpand={vi.fn()}
+        labels={labelsWithOpen}
+        cwd="/repo"
+        onOpenFile={vi.fn()}
+      />
+    );
+    expect(diagNoRefHtml).not.toContain('watchdog-jump-links');
+    expect(diagNoRefHtml).not.toContain('editor-line-jump-btn');
+
+    const suppressedWithRef = makeWatchdogAuditEntry({
+      id: 'wd-sup-ref',
+      event_kind: 'duplicates_suppressed',
+      suppressed_count: 2,
+      detail: 'Repeated error in src/server.rs:88:3',
+    });
+    const suppressedHtml = renderToStaticMarkup(
+      <WatchdogAuditEntryView
+        entry={suppressedWithRef}
+        isExpanded={true}
+        onToggleExpand={vi.fn()}
+        labels={labelsWithOpen}
+        cwd="/repo"
+        onOpenFile={vi.fn()}
+      />
+    );
+    expect(suppressedHtml).not.toContain('watchdog-jump-links');
+    expect(suppressedHtml).not.toContain('editor-line-jump-btn');
+  });
 });

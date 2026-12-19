@@ -13,6 +13,7 @@ import {
   ChevronDown,
   AlertTriangle,
   Activity,
+  FileCode,
   History as HistoryIcon,
 } from 'lucide-react';
 import { TauriApi, type CommandPolicyEvaluation } from '../services/tauriApi';
@@ -25,6 +26,7 @@ import type {
   WatchdogAuditEntry,
 } from '../types';
 import { CollapsibleStepRow, formatExecutionTimestamp } from './CollapsibleStepRow';
+import { extractFileLineReferences } from '../services/editorLineJump';
 
 export type HistorySubView = 'commands' | 'audit' | 'watchdog';
 export type HistoryStatusFilter = 'all' | 'completed' | 'failed' | 'interrupted' | 'unknown';
@@ -69,6 +71,7 @@ export interface WatchdogAuditEntryViewLabels {
   requestId: string;
   clusterId: string;
   sessionId: string;
+  openInEditor?: (target: string) => string;
 }
 
 export const WatchdogAuditEntryView: React.FC<{
@@ -76,7 +79,9 @@ export const WatchdogAuditEntryView: React.FC<{
   isExpanded: boolean;
   onToggleExpand: (id: string) => void;
   labels: WatchdogAuditEntryViewLabels;
-}> = ({ entry, isExpanded, onToggleExpand, labels }) => {
+  cwd?: string;
+  onOpenFile?: (filePath: string, line?: number) => void;
+}> = ({ entry, isExpanded, onToggleExpand, labels, cwd, onOpenFile }) => {
   const tone = getWatchdogEventTone(entry.event_kind);
   const isDiagnosis = isWatchdogDiagnosisEvent(entry.event_kind);
   const isSuppressed = entry.event_kind === 'duplicates_suppressed';
@@ -116,6 +121,28 @@ export const WatchdogAuditEntryView: React.FC<{
             <strong>{labels.detail}:</strong> {entry.detail}
           </div>
         )}
+
+        {onOpenFile && labels.openInEditor && (() => {
+          const refs = extractFileLineReferences(entry.detail, cwd);
+          if (refs.length === 0) return null;
+          return (
+            <div className="editor-line-jump-links" data-testid="watchdog-jump-links">
+              {refs.map((ref) => (
+                <button
+                  key={`${ref.resolvedPath}:${ref.line}`}
+                  type="button"
+                  className="editor-line-jump-btn"
+                  data-testid="editor-line-jump-btn"
+                  title={`${ref.resolvedPath}:${ref.line}`}
+                  onClick={() => onOpenFile(ref.resolvedPath, ref.line)}
+                >
+                  <FileCode size={11} />
+                  <span>{labels.openInEditor!(ref.displayLabel)}</span>
+                </button>
+              ))}
+            </div>
+          );
+        })()}
 
         <button
           type="button"
@@ -223,8 +250,10 @@ export const WatchdogAuditEntryView: React.FC<{
 
 export interface HistoryPanelTabProps {
   activeSessionId?: string;
+  cwd?: string;
   onInsertCommand: (command: string) => void;
   onDiagnoseRecord?: (record: ExecutionRecord) => void;
+  onOpenFile?: (filePath: string, line?: number) => void;
   initialSubView?: HistorySubView;
   initialAuditEntries?: AgentAuditEntry[];
   initialWatchdogEntries?: WatchdogAuditEntry[];
@@ -355,8 +384,10 @@ export async function evaluateBeforeInsert(
 
 export const HistoryPanelTab: React.FC<HistoryPanelTabProps> = ({
   activeSessionId,
+  cwd,
   onInsertCommand,
   onDiagnoseRecord,
+  onOpenFile,
   initialSubView = 'commands',
   initialAuditEntries,
   initialWatchdogEntries,
@@ -957,7 +988,10 @@ export const HistoryPanelTab: React.FC<HistoryPanelTabProps> = ({
                     requestId: h.watchdogRequestId,
                     clusterId: h.watchdogClusterId,
                     sessionId: h.watchdogSessionId,
+                    openInEditor: t.copilot.openInEditor,
                   }}
+                  cwd={cwd}
+                  onOpenFile={onOpenFile}
                 />
               ))
             )}
