@@ -76,6 +76,13 @@ pub struct AppState {
 
 // --- PTY Commands ---
 
+fn resolve_effective_pty_shell(
+    explicit: Option<String>,
+    configured: Option<String>,
+) -> Option<String> {
+    normalize_opt_string(explicit).or_else(|| normalize_opt_string(configured))
+}
+
 #[tauri::command]
 async fn create_pty(
     app: AppHandle,
@@ -85,7 +92,8 @@ async fn create_pty(
     cwd: Option<String>,
     shell: Option<String>,
 ) -> Result<PtySessionInfo, String> {
-    let mode = state.config_manager.load().terminal.shell_integration;
+    let terminal_cfg = state.config_manager.load().terminal;
+    let effective_shell = resolve_effective_pty_shell(shell, terminal_cfg.shell);
     state
         .pty_manager
         .create_pty(
@@ -94,10 +102,10 @@ async fn create_pty(
                 rows,
                 cols,
                 cwd,
-                shell,
+                shell: effective_shell,
             },
             &state.shell_integration_manager,
-            mode,
+            terminal_cfg.shell_integration,
         )
         .await
 }
@@ -1212,5 +1220,50 @@ mod step6_7_tests {
 
         // PolicyAction::Safe is allowed directly
         assert!(enforce_pty_write_policy("git status\n", None).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod pty_shell_tests {
+    use super::resolve_effective_pty_shell;
+
+    #[test]
+    fn test_resolve_effective_pty_shell_precedence_and_blanks() {
+        // Explicit argument wins over configured terminal.shell
+        assert_eq!(
+            resolve_effective_pty_shell(
+                Some("/bin/bash".to_string()),
+                Some("/usr/bin/zsh".to_string())
+            ),
+            Some("/bin/bash".to_string())
+        );
+        // Configured terminal.shell applies when argument is omitted
+        assert_eq!(
+            resolve_effective_pty_shell(None, Some("/usr/bin/zsh".to_string())),
+            Some("/usr/bin/zsh".to_string())
+        );
+        // Whitespace-only or empty argument falls back to configured terminal.shell
+        assert_eq!(
+            resolve_effective_pty_shell(
+                Some("   ".to_string()),
+                Some(" /usr/bin/zsh ".to_string())
+            ),
+            Some("/usr/bin/zsh".to_string())
+        );
+        // Whitespace-only or empty config returns None ($SHELL fallback in PtyManager)
+        assert_eq!(
+            resolve_effective_pty_shell(None, Some("".to_string())),
+            None
+        );
+        assert_eq!(
+            resolve_effective_pty_shell(None, Some("  \t  ".to_string())),
+            None
+        );
+        assert_eq!(resolve_effective_pty_shell(None, None), None);
+        // Nonexistent paths are passed through unmodified (PtyManager handles errors)
+        assert_eq!(
+            resolve_effective_pty_shell(None, Some("/nonexistent/shell".to_string())),
+            Some("/nonexistent/shell".to_string())
+        );
     }
 }
