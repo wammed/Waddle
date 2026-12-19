@@ -39,9 +39,10 @@ use pty::{PtyCreateOptions, PtyManager, PtySessionInfo};
 use shell_integration::{ShellIntegrationManager, ShellIntegrationStatus};
 use tauri::{AppHandle, Emitter, State};
 use watchdog::{
-    WatchdogDiagnosisFailure, WatchdogDiagnosisRequestOptions, WatchdogDiagnosisResult,
-    WatchdogDiagnosisTrigger, WatchdogIngestResponse, WatchdogServerHealthEvidence,
-    WatchdogService, WatchdogSuppressionMetrics,
+    record_watchdog_diagnosis_failure_audit, WatchdogDiagnosisFailure,
+    WatchdogDiagnosisRequestOptions, WatchdogDiagnosisResult, WatchdogDiagnosisTrigger,
+    WatchdogIngestResponse, WatchdogServerHealthEvidence, WatchdogService,
+    WatchdogSuppressionMetrics,
 };
 
 pub use clipboard_ops::*;
@@ -592,9 +593,13 @@ fn watchdog_ingest_execution_record(
         shell,
         user_note: None,
     };
-    Ok(state
-        .watchdog_service
-        .ingest_execution_record(true, &record, occurred_at_ms, options))
+    Ok(state.watchdog_service.ingest_execution_record_with_audit(
+        true,
+        &record,
+        occurred_at_ms,
+        options,
+        Some(&state.history_store),
+    ))
 }
 
 #[tauri::command]
@@ -619,9 +624,12 @@ fn watchdog_ingest_terminal_event(
         shell,
         user_note: None,
     };
-    Ok(state
-        .watchdog_service
-        .ingest_terminal_event(true, &event, options))
+    Ok(state.watchdog_service.ingest_terminal_event_with_audit(
+        true,
+        &event,
+        options,
+        Some(&state.history_store),
+    ))
 }
 
 #[tauri::command]
@@ -654,36 +662,56 @@ async fn watchdog_run_diagnosis(
         user_note,
     };
 
-    let req = match state.watchdog_service.prepare_diagnosis_request(
+    let (req, req_audit_error) = match state.watchdog_service.prepare_diagnosis_request_with_audit(
         enabled,
         cluster_id.as_deref(),
         record.as_ref(),
         occurred_at_ms,
         trigger,
         options,
+        Some(&state.history_store),
     ) {
-        Ok(req) => req,
-        Err(failure) => return Ok(WatchdogDiagnosisResult::Failed { failure }),
+        Ok(pair) => pair,
+        Err(failure) => {
+            return Ok(WatchdogDiagnosisResult::Failed {
+                failure,
+                audit_error: None,
+            });
+        }
     };
 
     let (backend, model) = match resolve_active_ai_backend_raw(&state, &cfg.ai).await {
         Ok(pair) => pair,
         Err(ai_err) => {
-            return Ok(WatchdogDiagnosisResult::Failed {
-                failure: WatchdogDiagnosisFailure::from_ai_error(&req, ai_err),
-            });
+            let failure = WatchdogDiagnosisFailure::from_ai_error(&req, ai_err);
+            let fail_audit_err = record_watchdog_diagnosis_failure_audit(
+                Some(&state.history_store),
+                &req,
+                &failure,
+                current_epoch_ms(),
+            );
+            let mut result = WatchdogDiagnosisResult::Failed {
+                failure,
+                audit_error: fail_audit_err,
+            };
+            result.merge_audit_error(req_audit_error);
+            return Ok(result);
         }
     };
 
-    Ok(state
+    let mut result = state
         .watchdog_service
-        .execute_diagnosis(
+        .execute_diagnosis_with_audit(
             backend.as_ref(),
             &state.ai_capability_registry,
             &model,
             &req,
+            Some(&state.history_store),
+            current_epoch_ms(),
         )
-        .await)
+        .await;
+    result.merge_audit_error(req_audit_error);
+    Ok(result)
 }
 
 #[tauri::command]

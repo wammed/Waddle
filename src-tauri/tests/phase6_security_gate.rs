@@ -202,7 +202,7 @@ fn test_phase6_security_gate_disallowed_ops_approval_bypass_toctou_and_audit() {
 
     let db_path = base.join("audit/history.db");
     let store = HistoryStore::open_at(db_path).unwrap();
-    assert_eq!(store.user_version().unwrap(), 2);
+    assert_eq!(store.user_version().unwrap(), 3);
 
     let ws_anchor = WorkspaceAnchor::pin(&ws).unwrap();
     let cwd_anchor = CwdAnchor::pin_under_workspace(&ws_anchor, &sub).unwrap();

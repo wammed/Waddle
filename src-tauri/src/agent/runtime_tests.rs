@@ -1060,6 +1060,9 @@ async fn runtime_5_cancellation_interrupts_active_step_skips_trailing_and_surviv
         wait_for_osc133_c(rx_cancel, Duration::from_secs(5)).await,
         "expected OSC 133;C before issuing cancel"
     );
+    // Bash emits OSC 133;C from PS0 before completing fork/tcsetpgrp for `sleep 10`.
+    // Wait briefly so Ctrl+C is delivered to `sleep 10` rather than racing bash's setup.
+    tokio::time::sleep(Duration::from_millis(50)).await;
 
     let cancel_outcome = {
         let ctx_snapshot = contexts.lock().clone();
@@ -1276,6 +1279,8 @@ async fn runtime_7_manual_input_rejected_except_etx_and_restored_after_handoff()
             wait_for_osc133_c(rx_user, Duration::from_secs(5)).await,
             "expected OSC 133;C before probing manual input lock"
         );
+        // Bash emits OSC 133;C from PS0 before completing fork/tcsetpgrp for `sleep 10`.
+        tokio::time::sleep(Duration::from_millis(50)).await;
         let err_char = pty_user.write(&sid_user, "a").await;
         let err_paste = pty_user.write(&sid_user, "echo pasted\n").await;
         let err_mixed = pty_user.write(&sid_user, "x\x03").await;
@@ -1283,16 +1288,20 @@ async fn runtime_7_manual_input_rejected_except_etx_and_restored_after_handoff()
         (err_char, err_paste, err_mixed, ok_etx)
     });
 
-    let outcome = resume_wired_run_after_approvals(
-        &mut run,
-        &sid,
-        &ScriptedDriver,
-        &DelegationConfig::default(),
-        input,
-        &mut handles,
-        300,
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(5),
+        resume_wired_run_after_approvals(
+            &mut run,
+            &sid,
+            &ScriptedDriver,
+            &DelegationConfig::default(),
+            input,
+            &mut handles,
+            300,
+        ),
     )
     .await
+    .expect("user ETX must interrupt immediately without waiting for the 10s step timeout")
     .unwrap();
     let (err_char, err_paste, err_mixed, ok_etx) = user_probe.await.unwrap();
     assert!(err_char.is_err());

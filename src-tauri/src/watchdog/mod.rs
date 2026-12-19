@@ -7,7 +7,7 @@
 //! windows, same-session correlation clusters, and suppression metrics. Step 5.4 adds
 //! structured diagnosis request generation and the fail-closed `ai_backend` diagnosis
 //! boundary without implementing ON/OFF UI (Step 5.5), UI notifications (Phase 8), or
-//! audit-log wiring (Phase 6/7).
+//! audit-log wiring (completed in Phase 7 `D-P7-05` via `watchdog_audit_log`).
 
 pub mod classifier;
 pub mod corpus;
@@ -47,4 +47,7 @@ pub use events::{
     WatchdogExclusionConfigSlot, WatchdogExclusionMode, WatchdogIngressStatus,
     WatchdogServerHealthEvidence, WatchdogTerminationKind,
 };
-pub use runtime::{WatchdogDiagnosisResult, WatchdogIngestResponse, WatchdogService};
+pub use runtime::{
+    record_watchdog_diagnosis_failure_audit, WatchdogDiagnosisResult, WatchdogIngestResponse,
+    WatchdogService,
+};

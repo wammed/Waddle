@@ -130,6 +130,9 @@ pub struct HistoryStats {
     pub recovered_from_corruption: bool,
 }
 
+/// Maximum UTF-8 byte length persisted in `watchdog_audit_log.detail` (D-P7-05).
+pub const WATCHDOG_AUDIT_DETAIL_MAX_BYTES: usize = 4 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentAuditEntry {
     pub id: String,
@@ -140,6 +143,25 @@ pub struct AgentAuditEntry {
     pub policy_reason: String,
     pub approval_status: String,
     pub exit_code: Option<i32>,
+    pub created_at: i64,
+}
+
+/// Append-only audit entry stored in the dedicated `watchdog_audit_log` table (`D-P7-05`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchdogAuditEntry {
+    pub id: String,
+    pub session_id: String,
+    pub event_kind: String,
+    pub classification: String,
+    pub trigger: Option<String>,
+    pub request_id: Option<String>,
+    pub cluster_id: Option<String>,
+    pub command_masked: String,
+    pub exit_code: Option<i32>,
+    pub suppressed_count: u64,
+    pub first_seen_at: Option<i64>,
+    pub last_seen_at: Option<i64>,
+    pub detail: String,
     pub created_at: i64,
 }
 
@@ -445,12 +467,51 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
                 SELECT RAISE(ABORT, 'agent_audit_log cannot be deleted (D-P2-03)');
             END;
 
+            CREATE TABLE IF NOT EXISTS watchdog_audit_log (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                event_kind TEXT NOT NULL CHECK (
+                    event_kind IN (
+                        'diagnosis_requested',
+                        'diagnosis_completed',
+                        'diagnosis_failed',
+                        'duplicates_suppressed'
+                    )
+                ),
+                classification TEXT NOT NULL CHECK (
+                    classification IN ('record_only', 'explicit_diagnosis', 'fatal_pattern')
+                ),
+                trigger TEXT CHECK (
+                    trigger IS NULL OR trigger IN ('fatal_pattern', 'explicit_user_request')
+                ),
+                request_id TEXT,
+                cluster_id TEXT,
+                command_masked TEXT NOT NULL DEFAULT '',
+                exit_code INTEGER,
+                suppressed_count INTEGER NOT NULL DEFAULT 0,
+                first_seen_at INTEGER,
+                last_seen_at INTEGER,
+                detail TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_watchdog_audit_log_session
+                ON watchdog_audit_log (session_id, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_watchdog_audit_log_created
+                ON watchdog_audit_log (created_at DESC);
+
+            CREATE TRIGGER IF NOT EXISTS prevent_watchdog_audit_log_delete
+                BEFORE DELETE ON watchdog_audit_log
+            BEGIN
+                SELECT RAISE(ABORT, 'watchdog_audit_log cannot be deleted (D-P7-05)');
+            END;
+
             CREATE TABLE IF NOT EXISTS history_meta (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
 
-            PRAGMA user_version = 2;
+            PRAGMA user_version = 3;
             ",
         )
         .map_err(|e| format!("Failed to initialize SQLite history schema: {}", e))?;
@@ -459,6 +520,10 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
 
     if user_version < 2 {
         migrate_audit_log_v1_to_v2(conn)?;
+    }
+
+    if user_version < 3 {
+        migrate_watchdog_audit_v2_to_v3(conn)?;
     }
 
     Ok(())
@@ -565,6 +630,97 @@ fn migrate_audit_log_v1_to_v2(conn: &Connection) -> Result<(), String> {
     tx.commit()
         .map_err(|e| format!("Failed to commit v1->v2 audit migration transaction: {}", e))?;
     Ok(())
+}
+
+/// Migrates schema `user_version` 2 -> 3 by adding the dedicated `watchdog_audit_log` table
+/// without touching `agent_audit_log` data (verified via pre/post row-count equality, `D-P7-05`).
+fn migrate_watchdog_audit_v2_to_v3(conn: &Connection) -> Result<(), String> {
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| format!("Failed to begin v2->v3 watchdog audit migration: {}", e))?;
+
+    let pre_agent_count: i64 = tx
+        .query_row("SELECT COUNT(*) FROM agent_audit_log", [], |row| row.get(0))
+        .map_err(|e| format!("Failed to count pre-migration agent_audit_log rows: {}", e))?;
+
+    tx.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS watchdog_audit_log (
+            id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            event_kind TEXT NOT NULL CHECK (
+                event_kind IN (
+                    'diagnosis_requested',
+                    'diagnosis_completed',
+                    'diagnosis_failed',
+                    'duplicates_suppressed'
+                )
+            ),
+            classification TEXT NOT NULL CHECK (
+                classification IN ('record_only', 'explicit_diagnosis', 'fatal_pattern')
+            ),
+            trigger TEXT CHECK (
+                trigger IS NULL OR trigger IN ('fatal_pattern', 'explicit_user_request')
+            ),
+            request_id TEXT,
+            cluster_id TEXT,
+            command_masked TEXT NOT NULL DEFAULT '',
+            exit_code INTEGER,
+            suppressed_count INTEGER NOT NULL DEFAULT 0,
+            first_seen_at INTEGER,
+            last_seen_at INTEGER,
+            detail TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_watchdog_audit_log_session
+            ON watchdog_audit_log (session_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_watchdog_audit_log_created
+            ON watchdog_audit_log (created_at DESC);
+
+        CREATE TRIGGER IF NOT EXISTS prevent_watchdog_audit_log_delete
+            BEFORE DELETE ON watchdog_audit_log
+        BEGIN
+            SELECT RAISE(ABORT, 'watchdog_audit_log cannot be deleted (D-P7-05)');
+        END;
+
+        PRAGMA user_version = 3;
+        ",
+    )
+    .map_err(|e| format!("Failed to create v3 watchdog_audit_log table: {}", e))?;
+
+    let post_agent_count: i64 = tx
+        .query_row("SELECT COUNT(*) FROM agent_audit_log", [], |row| row.get(0))
+        .map_err(|e| format!("Failed to count post-migration agent_audit_log rows: {}", e))?;
+
+    if post_agent_count != pre_agent_count {
+        return Err(format!(
+            "Watchdog audit v2->v3 migration altered agent_audit_log row count (expected {}, got {})",
+            pre_agent_count, post_agent_count
+        ));
+    }
+
+    tx.commit()
+        .map_err(|e| format!("Failed to commit v2->v3 watchdog audit migration: {}", e))?;
+    Ok(())
+}
+
+/// Masks secrets and enforces the UTF-8-safe `WATCHDOG_AUDIT_DETAIL_MAX_BYTES` cap (4 KiB).
+fn sanitize_watchdog_audit_detail(raw: &str) -> String {
+    let masked = secret_masker::mask_all(raw).masked_text;
+    if masked.len() <= WATCHDOG_AUDIT_DETAIL_MAX_BYTES {
+        return masked;
+    }
+    const MARKER: &str = " [truncated]";
+    let limit = WATCHDOG_AUDIT_DETAIL_MAX_BYTES.saturating_sub(MARKER.len());
+    let mut end = limit.min(masked.len());
+    while end > 0 && !masked.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + MARKER.len());
+    out.push_str(&masked[..end]);
+    out.push_str(MARKER);
+    out
 }
 
 fn reconcile_interrupted_records_inner(conn: &Connection) -> Result<usize, String> {
@@ -1374,6 +1530,142 @@ impl HistoryStore {
             .unwrap();
         } else {
             conn.execute_batch("DROP TRIGGER IF EXISTS test_abort_audit_insert;")
+                .unwrap();
+        }
+    }
+
+    /// Inserts an append-only Watchdog audit row into `watchdog_audit_log` (`D-P7-05`).
+    ///
+    /// Enforces `secret_masker` on `command_masked` (16 KiB cap) and `detail`
+    /// (`WATCHDOG_AUDIT_DETAIL_MAX_BYTES` = 4 KiB cap). Kept `pub(crate)` so untrusted UI
+    /// callers cannot fabricate audit rows via IPC.
+    pub(crate) fn insert_watchdog_audit_entry(
+        &self,
+        entry: &WatchdogAuditEntry,
+    ) -> Result<(), String> {
+        let sanitized_cmd = secret_masker::sanitize_command_for_history(&entry.command_masked);
+        let sanitized_detail = sanitize_watchdog_audit_detail(&entry.detail);
+        let suppressed_i64 = i64::try_from(entry.suppressed_count).unwrap_or(i64::MAX);
+
+        let conn = self.conn.lock();
+        conn.execute(
+            "
+            INSERT INTO watchdog_audit_log (
+                id, session_id, event_kind, classification, trigger,
+                request_id, cluster_id, command_masked, exit_code,
+                suppressed_count, first_seen_at, last_seen_at, detail, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+            ",
+            params![
+                entry.id,
+                entry.session_id,
+                entry.event_kind,
+                entry.classification,
+                entry.trigger,
+                entry.request_id,
+                entry.cluster_id,
+                sanitized_cmd.text,
+                entry.exit_code,
+                suppressed_i64,
+                entry.first_seen_at,
+                entry.last_seen_at,
+                sanitized_detail,
+                entry.created_at,
+            ],
+        )
+        .map_err(|e| format!("Failed to insert watchdog_audit_log entry: {}", e))?;
+        Ok(())
+    }
+
+    /// Queries rows from `watchdog_audit_log` ordered chronologically by `(created_at ASC, id ASC)`
+    /// (for a specific session) or `(created_at DESC, id DESC)` (across all sessions).
+    pub fn query_watchdog_audit_entries(
+        &self,
+        session_id: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<Vec<WatchdogAuditEntry>, String> {
+        let effective_limit = limit.unwrap_or(DEFAULT_AUDIT_LIMIT).min(MAX_QUERY_LIMIT);
+        let conn = self.conn.lock();
+
+        let (sql, query_params): (&str, Vec<Value>) = match session_id {
+            Some(sid) => (
+                "
+                SELECT
+                    id, session_id, event_kind, classification, trigger,
+                    request_id, cluster_id, command_masked, exit_code,
+                    suppressed_count, first_seen_at, last_seen_at, detail, created_at
+                FROM watchdog_audit_log
+                WHERE session_id = ?1
+                ORDER BY created_at ASC, id ASC
+                LIMIT ?2
+                ",
+                vec![
+                    Value::Text(sid.to_string()),
+                    Value::Integer(effective_limit as i64),
+                ],
+            ),
+            None => (
+                "
+                SELECT
+                    id, session_id, event_kind, classification, trigger,
+                    request_id, cluster_id, command_masked, exit_code,
+                    suppressed_count, first_seen_at, last_seen_at, detail, created_at
+                FROM watchdog_audit_log
+                ORDER BY created_at DESC, id DESC
+                LIMIT ?1
+                ",
+                vec![Value::Integer(effective_limit as i64)],
+            ),
+        };
+
+        let mut stmt = conn
+            .prepare(sql)
+            .map_err(|e| format!("Failed to prepare watchdog_audit_log query: {}", e))?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(query_params), |row| {
+                let suppressed_raw: i64 = row.get(9)?;
+                Ok(WatchdogAuditEntry {
+                    id: row.get(0)?,
+                    session_id: row.get(1)?,
+                    event_kind: row.get(2)?,
+                    classification: row.get(3)?,
+                    trigger: row.get(4)?,
+                    request_id: row.get(5)?,
+                    cluster_id: row.get(6)?,
+                    command_masked: row.get(7)?,
+                    exit_code: row.get(8)?,
+                    suppressed_count: u64::try_from(suppressed_raw).unwrap_or(0),
+                    first_seen_at: row.get(10)?,
+                    last_seen_at: row.get(11)?,
+                    detail: row.get(12)?,
+                    created_at: row.get(13)?,
+                })
+            })
+            .map_err(|e| format!("Failed to query watchdog_audit_log: {}", e))?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| format!("Failed to decode watchdog_audit_log row: {}", e))?);
+        }
+        Ok(out)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn debug_set_fail_watchdog_audit_inserts(&self, fail: bool) {
+        let conn = self.conn.lock();
+        if fail {
+            conn.execute_batch(
+                "
+                CREATE TRIGGER IF NOT EXISTS test_abort_watchdog_audit_insert
+                    BEFORE INSERT ON watchdog_audit_log
+                BEGIN
+                    SELECT RAISE(ABORT, 'injected watchdog audit write failure');
+                END;
+                ",
+            )
+            .unwrap();
+        } else {
+            conn.execute_batch("DROP TRIGGER IF EXISTS test_abort_watchdog_audit_insert;")
                 .unwrap();
         }
     }
@@ -2841,7 +3133,7 @@ mod tests {
         create_v1_audit_db(&path_zero, &[]);
 
         let store_zero = HistoryStore::open_at(path_zero).unwrap();
-        assert_eq!(store_zero.user_version().unwrap(), 2);
+        assert_eq!(store_zero.user_version().unwrap(), 3);
         assert_eq!(store_zero.get_stats().unwrap().audit_records, 0);
         assert!(!store_zero.recovered_from_corruption);
 
@@ -2908,7 +3200,7 @@ mod tests {
         create_v1_audit_db(&path_rows, &seeds);
 
         let store_rows = HistoryStore::open_at(path_rows.clone()).unwrap();
-        assert_eq!(store_rows.user_version().unwrap(), 2);
+        assert_eq!(store_rows.user_version().unwrap(), 3);
         assert_eq!(store_rows.get_stats().unwrap().audit_records, seeds.len());
         let migrated = store_rows
             .query_audit_entries(Some("run_old"), None)
@@ -2944,14 +3236,14 @@ mod tests {
         fs::write(&path_corrupt, b"corrupt-sqlite-header-data").unwrap();
         let recovered = HistoryStore::open_at(path_corrupt).unwrap();
         assert!(recovered.recovered_from_corruption);
-        assert_eq!(recovered.user_version().unwrap(), 2);
+        assert_eq!(recovered.user_version().unwrap(), 3);
     }
 
     #[test]
     fn test_step6_8_audit_log_secret_masking_and_append_only_no_deletion() {
         let dir = TempDirGuard::new();
         let store = HistoryStore::open_at(dir.db_path()).expect("open_at");
-        assert_eq!(store.user_version().unwrap(), 2);
+        assert_eq!(store.user_version().unwrap(), 3);
 
         let fake_gh = format!("ghp_{}", "A1B2C3D4E5F6".repeat(3));
         let fake_bearer = format!("Bearer tok_{}", "z9y8x7w6v5".repeat(2));
@@ -2994,5 +3286,228 @@ mod tests {
             );
         }
         assert_eq!(store.get_stats().unwrap().audit_records, 1);
+    }
+
+    fn create_v2_audit_db(path: &Path) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE command_history (
+                id TEXT PRIMARY KEY,
+                pane_id TEXT NOT NULL,
+                terminal_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                source TEXT NOT NULL CHECK (source IN ('user', 'pipeline', 'agent')),
+                agent_run_id TEXT,
+                command_masked TEXT NOT NULL,
+                command_origin TEXT NOT NULL CHECK (
+                    command_origin IN ('osc633', 'osc133_cmdline_url', 'input_tracking', 'agent')
+                ),
+                status TEXT NOT NULL CHECK (
+                    status IN ('pending', 'running', 'completed', 'failed', 'interrupted', 'unknown')
+                ),
+                trust TEXT NOT NULL CHECK (trust IN ('confirmed', 'inferred', 'unknown')),
+                related_events_json TEXT NOT NULL DEFAULT '[]',
+                cwd TEXT NOT NULL,
+                started_at INTEGER,
+                finished_at INTEGER,
+                duration_ms INTEGER,
+                exit_code INTEGER,
+                output_masked TEXT NOT NULL DEFAULT '',
+                output_truncated INTEGER NOT NULL DEFAULT 0,
+                osc133 INTEGER NOT NULL DEFAULT 0,
+                inconsistent INTEGER NOT NULL DEFAULT 0,
+                inconsistency_reason TEXT,
+                redaction_count INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE agent_audit_log (
+                id TEXT PRIMARY KEY,
+                run_id TEXT NOT NULL,
+                step_index INTEGER NOT NULL,
+                command_masked TEXT NOT NULL,
+                policy_action TEXT NOT NULL CHECK (
+                    policy_action IN ('AgentSafe', 'AgentReview', 'AgentBlock')
+                ),
+                policy_reason TEXT NOT NULL,
+                approval_status TEXT NOT NULL CHECK (
+                    approval_status IN (
+                        'auto', 'awaiting_approval', 'approved', 'denied',
+                        'timeout', 'blocked', 'deferred', 'limit_stopped'
+                    )
+                ),
+                exit_code INTEGER,
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE TRIGGER prevent_agent_audit_log_delete
+                BEFORE DELETE ON agent_audit_log
+            BEGIN
+                SELECT RAISE(ABORT, 'agent_audit_log cannot be deleted (D-P2-03)');
+            END;
+
+            INSERT INTO agent_audit_log VALUES (
+                'v2_seed_1', 'run_v2_seed', 1, 'pwd', 'AgentSafe', 'read-only', 'auto', 0, 1766000000000
+            );
+
+            PRAGMA user_version = 2;
+            ",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn test_dp7_05_schema_v2_to_v3_migration_preserves_agent_audit_and_enables_watchdog_audit() {
+        // Fresh DB starts directly at v3
+        let fresh = HistoryStore::open_in_memory().unwrap();
+        assert_eq!(fresh.user_version().unwrap(), 3);
+        assert!(fresh
+            .query_watchdog_audit_entries(None, None)
+            .unwrap()
+            .is_empty());
+
+        // Existing v2 DB with agent_audit_log row migrates cleanly to v3 preserving existing rows
+        let dir = TempDirGuard::new();
+        let path = dir.db_path();
+        create_v2_audit_db(&path);
+
+        let store = HistoryStore::open_at(path).unwrap();
+        assert_eq!(store.user_version().unwrap(), 3);
+        assert!(!store.recovered_from_corruption);
+        let agent_rows = store
+            .query_audit_entries(Some("run_v2_seed"), None)
+            .unwrap();
+        assert_eq!(agent_rows.len(), 1);
+        assert_eq!(agent_rows[0].id, "v2_seed_1");
+        assert_eq!(agent_rows[0].exit_code, Some(0));
+
+        // All 4 event_kind vocabulary values succeed
+        for (i, kind) in [
+            "diagnosis_requested",
+            "diagnosis_completed",
+            "diagnosis_failed",
+            "duplicates_suppressed",
+        ]
+        .iter()
+        .enumerate()
+        {
+            store
+                .insert_watchdog_audit_entry(&WatchdogAuditEntry {
+                    id: format!("wd_mig_{i}"),
+                    session_id: "sess-wd".to_string(),
+                    event_kind: (*kind).to_string(),
+                    classification: "fatal_pattern".to_string(),
+                    trigger: if *kind == "duplicates_suppressed" {
+                        None
+                    } else {
+                        Some("fatal_pattern".to_string())
+                    },
+                    request_id: Some("req-1".to_string()),
+                    cluster_id: Some("clu-1".to_string()),
+                    command_masked: "./worker".to_string(),
+                    exit_code: Some(139),
+                    suppressed_count: u64::from(*kind == "duplicates_suppressed"),
+                    first_seen_at: Some(1_766_000_000_000),
+                    last_seen_at: Some(1_766_000_005_000),
+                    detail: format!("kind={kind}"),
+                    created_at: 1_766_000_000_000 + i as i64,
+                })
+                .unwrap();
+        }
+        assert_eq!(
+            store
+                .query_watchdog_audit_entries(Some("sess-wd"), None)
+                .unwrap()
+                .len(),
+            4
+        );
+
+        // Unknown event_kind is rejected by CHECK constraint
+        let bad_kind = store.insert_watchdog_audit_entry(&WatchdogAuditEntry {
+            id: "wd_bad_kind".to_string(),
+            session_id: "sess-wd".to_string(),
+            event_kind: "record_only_spam".to_string(),
+            classification: "fatal_pattern".to_string(),
+            trigger: None,
+            request_id: None,
+            cluster_id: None,
+            command_masked: "ls".to_string(),
+            exit_code: Some(1),
+            suppressed_count: 0,
+            first_seen_at: None,
+            last_seen_at: None,
+            detail: String::new(),
+            created_at: 1_766_000_000_010,
+        });
+        assert!(bad_kind.is_err(), "expected CHECK constraint rejection");
+    }
+
+    #[test]
+    fn test_dp7_05_watchdog_audit_masking_truncation_and_append_only_no_delete() {
+        let store = HistoryStore::open_in_memory().unwrap();
+        let fake_gh = format!("ghp_{}", "A1B2C3D4E5F6".repeat(3));
+        let long_detail = format!(
+            "tok={} {}",
+            fake_gh,
+            "x".repeat(WATCHDOG_AUDIT_DETAIL_MAX_BYTES + 2048)
+        );
+
+        store
+            .insert_watchdog_audit_entry(&WatchdogAuditEntry {
+                id: "wd_sec_1".to_string(),
+                session_id: "sess-sec".to_string(),
+                event_kind: "diagnosis_requested".to_string(),
+                classification: "fatal_pattern".to_string(),
+                trigger: Some("fatal_pattern".to_string()),
+                request_id: Some("req-sec".to_string()),
+                cluster_id: Some("clu-sec".to_string()),
+                command_masked: format!("curl --token {fake_gh} https://example.com"),
+                exit_code: Some(139),
+                suppressed_count: 0,
+                first_seen_at: Some(100),
+                last_seen_at: Some(100),
+                detail: long_detail,
+                created_at: 100,
+            })
+            .unwrap();
+
+        let rows = store
+            .query_watchdog_audit_entries(Some("sess-sec"), None)
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(!rows[0].command_masked.contains(&fake_gh));
+        assert!(rows[0].command_masked.contains("[REDACTED"));
+        assert!(!rows[0].detail.contains(&fake_gh));
+        assert!(rows[0].detail.contains("[REDACTED"));
+        assert!(rows[0].detail.len() <= WATCHDOG_AUDIT_DETAIL_MAX_BYTES);
+        assert!(rows[0].detail.ends_with(" [truncated]"));
+
+        // Neither history clear/delete/prune nor raw DELETE may remove watchdog_audit_log rows
+        store.clear_all_records().unwrap();
+        store.delete_records_before(i64::MAX).unwrap();
+        store.prune_expired_and_oversized().unwrap();
+        {
+            let conn = store.conn.lock();
+            let del_err = conn
+                .execute("DELETE FROM watchdog_audit_log", [])
+                .unwrap_err();
+            assert!(
+                del_err.to_string().contains("D-P7-05"),
+                "Expected D-P7-05 append-only trigger rejection, got: {}",
+                del_err
+            );
+        }
+        assert_eq!(
+            store
+                .query_watchdog_audit_entries(Some("sess-sec"), None)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }
