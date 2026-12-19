@@ -629,8 +629,8 @@ Waddle の内蔵エディタは、「何でもできる巨大なエディタ」�
 
 ### 21. 🔗 ビジュアル パイプライン ビルダー (`Ctrl + Shift + P`)
 
-- **ワークフロー自動化 (`PipelineBuilderModal`)**:
-  - `Ctrl + Shift + P` で **Waddle Dock の Pipeline タブ** を開閉（タイトルバーのボタンからも従来モーダルを起動可能）。複数のコマンドステップ（ビルド、テスト、リンティング、デプロイ等）を視覚的に定義。
+- **ワークフロー自動化 (`PipelineBuilderPanel`)**:
+  - `Ctrl + Shift + P` または **Waddle Dock** のタブから **Pipeline タブ** を開閉。複数のコマンドステップ（ビルド、テスト、リンティング、デプロイ等）を視覚的に定義。
 - **実行制御**:
   - 各ステップの順序入れ替え、有効/無効の切り替え、「エラー発生時に中断 (Stop on Error)」の条件指定が可能。
   - 「パイプライン実行」をクリックすると、現在のペインで各コマンドが順次自動実行され、結果がリアルタイムにストリーミング出力。
@@ -680,8 +680,8 @@ flowchart TD
   - ツールチップ:
     - プロジェクト個別ルール適用時: `Private Rules JA (.waddle/rules_ja.md)` / `Private Rules US (.waddle/rules.md)` / `Private Rules UK (.waddle/rules.md)`
     - グローバル共通ルール適用時: `Global Rules JA (~/.config/waddle/rules_ja.md)` / `Global Rules US (~/.config/waddle/rules.md)` / `Global Rules UK (~/.config/waddle/rules.md)`
-- **AI コマンドモーダル (`Ctrl + K`)**:
-  - タイトルヘッダー横に `Private Rules JA`（または `Global Rules JA` / `US` / `UK`）のスマートバッジが点灯し、ホバーで詳細パスを表示。
+- **Waddle Dock コマンド生成モード (`Ctrl + K`)**:
+  - 入力欄上部に `Private Rules JA`（または `Global Rules JA` / `US` / `UK`）のスマートバッジが点灯し、ホバーで詳細パスを表示。
 - **リッチなサンプルテンプレートの標準配備**:
   - `.waddle/rules.md` (英語) および `.waddle/rules_ja.md` (日本語) に、概要、コマンド実行ポリシー、コーディング規約、Conventional Commits、セキュリティガードレールを網羅したサンプルテンプレートが記述済み。
 

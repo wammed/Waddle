@@ -634,8 +634,8 @@ Rather than building an all-encompassing heavyweight editor, Waddle intentionall
 
 ### 21. 🔗 Visual Pipeline Builder (`Ctrl + Shift + P`)
 
-- **Workflow Orchestration (`PipelineBuilderModal`)**:
-  - Open **Waddle Dock** directly on the **Pipeline** tab with `Ctrl + Shift + P` (or use the legacy modal via the title bar button). Graphically configure sequential build, test, lint, and deploy workflows.
+- **Workflow Orchestration (`PipelineBuilderPanel`)**:
+  - Open **Waddle Dock** directly on the **Pipeline** tab with `Ctrl + Shift + P` (or via the Waddle Dock tab bar). Graphically configure sequential build, test, lint, and deploy workflows.
 - **Execution & Controls**:
   - Reorder steps, toggle steps on/off, and specify "Stop on Error" thresholds.
   - Clicking "Run Pipeline" streams outputs directly to the active terminal pane with live progress tracking.
@@ -685,8 +685,8 @@ flowchart TD
   - Tooltip:
     - Project-specific: `Private Rules JA (.waddle/rules_ja.md)` / `Private Rules US (.waddle/rules.md)` / `Private Rules UK (.waddle/rules.md)`
     - Global common: `Global Rules JA (~/.config/waddle/rules_ja.md)` / `Global Rules US (~/.config/waddle/rules.md)` / `Global Rules UK (~/.config/waddle/rules.md)`
-- **AI Command Modal (`Ctrl + K`)**:
-  - Header badge illuminates `Private Rules JA` (or `Global Rules JA` / `US` / `UK`) with detailed path on hover.
+- **Waddle Dock Command Mode (`Ctrl + K`)**:
+  - Rules badge illuminates `Private Rules JA` (or `Global Rules JA` / `US` / `UK`) with detailed path on hover.
 - **Pre-Configured Sample Templates**:
   - `.waddle/rules.md` (English) and `.waddle/rules_ja.md` (Japanese) provide complete, battle-tested templates covering tech stack overview, command policies, coding guidelines, Conventional Commits, and security guardrails.
 

@@ -12,7 +12,7 @@ graph TD
         TermView["Terminal View: xterm.js + WebLinks + Canvas + Search + Fit"]
         WallLayer["Wallpaper Layer: Custom Image + Blur + Opacity Overlay"]
         Editor["Embedded Editor: Quick Open + Run in Terminal + AI Refactor"]
-        AIOverlay["AI Command Modal Ctrl+K / Autonomous Error Watchdog Banner"]
+        AIOverlay["Autonomous Error Watchdog Banner"]
         Copilot["Waddle Dock Sidebar: Context-Aware Chat + Session Export"]
         GitUI["Git Quick Popover & Diff Viewer: Push / Pull / Staging / Commits"]
         NextGenModals["Enhanced Modals: SessionHistory + PipelineBuilder + RichPreview + TestPlan"]
@@ -72,7 +72,7 @@ Waddle is built on a hybrid architecture combining a high-performance **Rust bac
   - `src/services/clipboardService.ts`: Bidirectional clipboard abstraction layer featuring three-tier fallback across Rust IPC (`clipboard_write_text`, `clipboard_read_text`), `navigator.clipboard`, and DOM `execCommand`.
 - **Modals & Visual Tools**:
   - `SessionHistoryModal.tsx`: Time travel session replay and snapshot restoration (`Ctrl+Shift+H`).
-  - `PipelineBuilderModal.tsx`: Visual multi-step command chaining and sequential execution (`Ctrl+Shift+P`).
+  - `PipelineBuilderPanel.tsx`: Visual multi-step command chaining and sequential execution inside Waddle Dock Pipeline tab (`Ctrl+Shift+P`).
   - `RichPreviewModal.tsx`: Formatted Markdown, sortable/filterable CSV table, and collapsible JSON tree visualizer.
   - `TestPlanModal.tsx`: Interactive verification form for 87 test cases across 10 suites with Markdown/JSON export.
 - **State Management**:

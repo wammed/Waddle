@@ -2,7 +2,6 @@ import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { TitleBar } from './components/TitleBar';
 import { TerminalPane } from './components/TerminalPane';
 import { StatusBar } from './components/StatusBar';
-import { AiCommandModal } from './components/AiCommandModal';
 import { AiErrorBanner } from './components/AiErrorBanner';
 import { AiSidebar, ChatModeRequest, CopilotTab } from './components/AiSidebar';
 import type { ChatMode } from './components/CommandSuggestionCard';
@@ -11,7 +10,6 @@ import { FileTreeSidebar } from './components/FileTreeSidebar';
 import { GitQuickPopover } from './components/GitQuickPopover';
 import { GitDiffModal } from './components/GitDiffModal';
 import { SettingsModal } from './components/SettingsModal';
-import { PipelineBuilderModal } from './components/PipelineBuilderModal';
 import { RichPreviewModal } from './components/RichPreviewModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { AppConfig, ExecutionRecord, SystemInfo, TerminalContext, WatchdogAlert } from './types';
@@ -106,7 +104,6 @@ export function App() {
   }, []);
 
   // Modals and panels
-  const [isAiCommandOpen, setIsAiCommandOpen] = useState(false);
   const [isAiSidebarOpen, setIsAiSidebarOpen] = useState(false);
   const prevIsAiSidebarOpenRef = useRef(false);
   useEffect(() => {
@@ -125,11 +122,10 @@ export function App() {
   const [isFileTreeOpen, setIsFileTreeOpen] = useState(true);
   const [targetEditorFile, setTargetEditorFile] = useState<string | null>(null);
 
-  // Waddle Dock active tab, chat mode & New Modals: Pipeline Builder, Rich Preview
+  // Waddle Dock active tab, chat mode & Rich Preview modal
   const [copilotTab, setCopilotTab] = useState<CopilotTab>('chat');
   const [dockChatMode, setDockChatMode] = useState<ChatMode>('chat');
   const [chatModeRequest, setChatModeRequest] = useState<ChatModeRequest | null>(null);
-  const [isPipelineBuilderOpen, setIsPipelineBuilderOpen] = useState(false);
   const [richPreviewState, setRichPreviewState] = useState<{
     isOpen: boolean;
     filePath: string;
@@ -142,7 +138,6 @@ export function App() {
     content: '',
   });
 
-  const handleCloseAiCommand = useCallback(() => setIsAiCommandOpen(false), []);
   const handleCloseSettings = useCallback(() => setIsSettingsOpen(false), []);
   const handleOpenHistoryTab = useCallback(() => {
     const next = computeDockShortcutToggle(isAiSidebarOpen, copilotTab, dockChatMode, 'history');
@@ -173,7 +168,6 @@ export function App() {
       setIsAiSidebarOpen(true);
     }
   }, [isAiSidebarOpen, copilotTab, dockChatMode]);
-  const handleClosePipelineBuilder = useCallback(() => setIsPipelineBuilderOpen(false), []);
   const handleCloseRichPreview = useCallback(() => setRichPreviewState((prev) => ({ ...prev, isOpen: false })), []);
 
   const handleRichPreview = useCallback(async (filePath: string, fileName: string, content?: string) => {
@@ -239,8 +233,7 @@ export function App() {
     setIsEditorOpen(false);
     setTargetEditorFile(null);
 
-    // 2. Close AI command modal, AI sidebar, git popovers and diff modal
-    setIsAiCommandOpen(false);
+    // 2. Close Waddle Dock, git popovers and diff modal
     setIsAiSidebarOpen(false);
     setIsGitPopoverOpen(false);
     setDiffModalState({
@@ -447,14 +440,11 @@ export function App() {
           onCloseTab={closeTab}
           onNewTab={createNewTab}
           onSelectLayout={handleApplyLayout}
-          onOpenAiCommand={() => setIsAiCommandOpen(true)}
           onToggleEditor={() => setIsEditorOpen((prev) => !prev)}
           onToggleAiSidebar={() => setIsAiSidebarOpen((prev) => !prev)}
           onToggleFileTree={() => setIsFileTreeOpen((prev) => !prev)}
           onOpenSettings={() => setIsSettingsOpen(true)}
           onRefreshAll={handleFullWorkspaceRefresh}
-          onOpenHistory={handleOpenHistoryTab}
-          onOpenPipelineBuilder={() => setIsPipelineBuilderOpen(true)}
           isEditorOpen={isEditorOpen}
           isAiSidebarOpen={isAiSidebarOpen}
           isFileTreeOpen={isFileTreeOpen}
@@ -606,11 +596,11 @@ export function App() {
         config={config}
         systemInfo={systemInfo}
         shellIntegration={activePane?.shellIntegration}
-        onOpenAiCommand={() => setIsAiCommandOpen(true)}
+        onOpenAiCommand={handleOpenCommandTab}
         onOpenSettings={() => setIsSettingsOpen(true)}
         onToggleGitPopover={() => setIsGitPopoverOpen((prev) => !prev)}
         isGitPopoverOpen={isGitPopoverOpen}
-        isAiActive={isAiCommandOpen || isAiSidebarOpen}
+        isAiActive={isAiSidebarOpen}
         aiConnectionStatus={aiConnectionStatus}
         onCheckAiConnection={handleCheckAiConnection}
       />
@@ -650,17 +640,6 @@ export function App() {
         />
       )}
 
-      {/* AI Command Generator Modal (Ctrl+K) */}
-      {isAiCommandOpen && (
-        <AiCommandModal
-          isOpen={isAiCommandOpen}
-          onClose={handleCloseAiCommand}
-          context={currentAiContext}
-          onInsertCommand={handleInsertCommand}
-          onExecuteCommand={handleExecuteCommand}
-        />
-      )}
-
       {/* Settings Modal */}
       {isSettingsOpen && (
         <SettingsModal
@@ -668,15 +647,6 @@ export function App() {
           onClose={handleCloseSettings}
           config={config}
           onSaveConfig={handleUpdateConfig}
-        />
-      )}
-
-      {/* Visual Pipeline Builder Modal (Ctrl+Shift+P) */}
-      {isPipelineBuilderOpen && (
-        <PipelineBuilderModal
-          isOpen={isPipelineBuilderOpen}
-          onClose={handleClosePipelineBuilder}
-          onExecute={handleExecuteCommand}
         />
       )}
 

@@ -14,9 +14,8 @@ import {
   removePipelineStage,
   updatePipelineStage,
 } from '../PipelineBuilderPanel';
-import { PipelineBuilderModal } from '../PipelineBuilderModal';
 
-describe('Phase 8 Step 8.5: PipelineBuilderPanel & PipelineBuilderModal', () => {
+describe('Phase 8 Step 8.5/8.8: PipelineBuilderPanel', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
   });
@@ -103,32 +102,6 @@ describe('Phase 8 Step 8.5: PipelineBuilderPanel & PipelineBuilderModal', () => 
     expect(html).not.toContain('aria-label="Close"');
   });
 
-  it('renders PipelineBuilderModal as a thin wrapper around the same PipelineBuilderPanel', () => {
-    const closedHtml = renderToStaticMarkup(
-      <I18nProvider language="en-US">
-        <PipelineBuilderModal isOpen={false} onClose={vi.fn()} onExecute={vi.fn()} />
-      </I18nProvider>
-    );
-    expect(closedHtml).toBe('');
-
-    const openHtml = renderToStaticMarkup(
-      <I18nProvider language="ja">
-        <PipelineBuilderModal
-          isOpen={true}
-          onClose={vi.fn()}
-          onExecute={vi.fn()}
-          initialCommand="git log --oneline | head -n 5"
-        />
-      </I18nProvider>
-    );
-    expect(openHtml).toContain('pipeline-modal-backdrop');
-    expect(openHtml).toContain('ビジュアル パイプライン ビルダー');
-    expect(openHtml).toContain('aria-label="Close"');
-    expect(openHtml).toContain('data-testid="pipeline-builder-panel"');
-    expect(openHtml).toContain('git log --oneline | head -n 5');
-    expect(openHtml).toContain('ターミナルで即時実行');
-  });
-
   it('passes " | "-joined pipeline command to onExecute and ignores empty pipelines', () => {
     const onExecute = vi.fn();
     const sent = executePipelineCommand(
@@ -169,18 +142,16 @@ describe('Phase 8 Step 8.5: PipelineBuilderPanel & PipelineBuilderModal', () => 
     expect(html).toContain('aria-label="Move stage down"');
     expect(html).toContain('aria-label="Remove stage"');
 
-    // Modal wrapper keeps uncontrolled behavior with initialCommand
-    const modalHtml = renderToStaticMarkup(
+    // Uncontrolled mode initializes independently from initialCommand
+    const uncontrolledHtml = renderToStaticMarkup(
       <I18nProvider language="en-US">
-        <PipelineBuilderModal
-          isOpen={true}
-          onClose={vi.fn()}
-          onExecute={vi.fn()}
+        <PipelineBuilderPanel
           initialCommand="echo hi | cat"
+          onExecute={vi.fn()}
         />
       </I18nProvider>
     );
-    expect(modalHtml).toContain('echo hi | cat');
-    expect(modalHtml).not.toContain('ls -la | grep Cargo');
+    expect(uncontrolledHtml).toContain('echo hi | cat');
+    expect(uncontrolledHtml).not.toContain('ls -la | grep Cargo');
   });
 });

@@ -24,8 +24,6 @@ export interface Translations {
     filesTooltip: string;
     layout: string;
     layoutTooltip: string;
-    aiPrompt: string;
-    aiPromptTooltip: string;
     editor: string;
     editorTooltip: string;
     copilot: string;
@@ -38,10 +36,6 @@ export interface Translations {
     refreshAllTooltip: string;
     testPlan: string;
     testPlanTooltip: string;
-    pipeline: string;
-    pipelineTooltip: string;
-    history: string;
-    historyTooltip: string;
     refreshModalTitle: string;
     refreshModalDesc: string;
     refreshModalBulletTabs: string;
@@ -169,13 +163,11 @@ export interface Translations {
     noBackups: string;
   };
   aiCommand: {
-    title: string;
     promptPlaceholder: string;
     generate: string;
     dangerous: string;
     dangerousTooltip: string;
     alternatives: string;
-    footerTip: string;
     insertBtn: string;
     runBtn: string;
   };
@@ -272,11 +264,6 @@ export interface Translations {
         failed: string;
         cancelled: string;
       };
-    };
-    pipelineTab: {
-      title: string;
-      description: string;
-      openBuilderBtn: string;
     };
     history: {
       subViewLabel: string;
@@ -591,8 +578,6 @@ export const translations: Record<Language, Translations> = {
       filesTooltip: 'Toggle File Tree Sidebar (Ctrl+B)',
       layout: 'Layout',
       layoutTooltip: 'Choose Split Layout (Alt+L, Alt+1~4)',
-      aiPrompt: 'AI Prompt',
-      aiPromptTooltip: 'AI Command Generator',
       editor: 'Editor',
       editorTooltip: 'Toggle Embedded Editor (Ctrl+E)',
       copilot: 'Dock',
@@ -605,10 +590,6 @@ export const translations: Record<Language, Translations> = {
       refreshAllTooltip: 'Refresh workspace (tabs, panes, directory)',
       testPlan: 'Test Plan',
       testPlanTooltip: 'Open Comprehensive Test Verification Form',
-      pipeline: 'Pipeline',
-      pipelineTooltip: 'Visual Pipeline Builder',
-      history: 'History',
-      historyTooltip: 'Waddle Dock Execution History (Ctrl+Shift+H)',
       refreshModalTitle: 'Reset Entire Workspace?',
       refreshModalDesc: 'This will close all open tabs and split panes, terminate running processes, clear saved session state, and return to a fresh terminal in your home directory.',
       refreshModalBulletTabs: 'Close all tabs and split panes',
@@ -737,13 +718,11 @@ export const translations: Record<Language, Translations> = {
       noBackups: 'No backups available',
     },
     aiCommand: {
-      title: 'AI Command Assistant',
       promptPlaceholder: 'Describe what you want to do in natural language (e.g., undo last commit, kill process on port 8080)',
       generate: 'Generate',
       dangerous: 'DANGEROUS',
       dangerousTooltip: 'Caution: Potentially destructive command',
       alternatives: 'Alternatives:',
-      footerTip: 'Press Enter to Insert, Ctrl+Enter to Run immediately, Esc to Cancel',
       insertBtn: 'Insert to Terminal',
       runBtn: 'Run',
     },
@@ -847,12 +826,6 @@ export const translations: Record<Language, Translations> = {
           cancelled: 'Cancelled',
         },
       },
-      pipelineTab: {
-        title: 'Multi-Step Pipelines',
-        description:
-          'Compose sequential workflows with dry-run previews and stop-on-error guards.',
-        openBuilderBtn: 'Open Pipeline Builder',
-      },
       history: {
         subViewLabel: 'History view selector',
         commandHistoryTab: 'Command History',
@@ -954,7 +927,7 @@ export const translations: Record<Language, Translations> = {
       gitAhead: (count) => `${count} commit(s) ahead of remote`,
       gitBehind: (count) => `${count} commit(s) behind remote`,
       gitConflicted: (count) => `${count} merge conflict(s)`,
-      aiPromptTooltip: 'Open AI Command Generator',
+      aiPromptTooltip: 'Open AI Command Generator (Ctrl+K)',
       aiSettingsTooltip: 'Click to change AI settings',
       aiStatusOnline: 'Online',
       aiStatusOffline: 'Offline',
@@ -1179,8 +1152,6 @@ export const translations: Record<Language, Translations> = {
       filesTooltip: 'Toggle File Tree Sidebar (Ctrl+B)',
       layout: 'Layout',
       layoutTooltip: 'Choose Split Layout (Alt+L, Alt+1~4)',
-      aiPrompt: 'AI Prompt',
-      aiPromptTooltip: 'AI Command Generator',
       editor: 'Editor',
       editorTooltip: 'Toggle Embedded Editor (Ctrl+E)',
       copilot: 'Dock',
@@ -1193,10 +1164,6 @@ export const translations: Record<Language, Translations> = {
       refreshAllTooltip: 'Refresh workspace (tabs, panes, directory)',
       testPlan: 'Test Plan',
       testPlanTooltip: 'Open Comprehensive Test Verification Form',
-      pipeline: 'Pipeline',
-      pipelineTooltip: 'Visual Pipeline Builder',
-      history: 'History',
-      historyTooltip: 'Waddle Dock Execution History (Ctrl+Shift+H)',
       refreshModalTitle: 'Reset Entire Workspace?',
       refreshModalDesc: 'This will close all open tabs and split panes, terminate running processes, clear saved session state, and return to a fresh terminal in your home directory.',
       refreshModalBulletTabs: 'Close all tabs and split panes',
@@ -1325,13 +1292,11 @@ export const translations: Record<Language, Translations> = {
       noBackups: 'No backups available',
     },
     aiCommand: {
-      title: 'AI Command Assistant',
       promptPlaceholder: 'Describe what you want to do in natural language (e.g. undo last commit, terminate process on port 8080)',
       generate: 'Generate',
       dangerous: 'DANGEROUS',
       dangerousTooltip: 'Caution: Potentially destructive command',
       alternatives: 'Alternatives:',
-      footerTip: 'Press Enter to Insert, Ctrl+Enter to Run immediately, Esc to Cancel',
       insertBtn: 'Insert to Terminal',
       runBtn: 'Run',
     },
@@ -1435,12 +1400,6 @@ export const translations: Record<Language, Translations> = {
           cancelled: 'Cancelled',
         },
       },
-      pipelineTab: {
-        title: 'Multi-Step Pipelines',
-        description:
-          'Compose sequential workflows with dry-run previews and stop-on-error guards.',
-        openBuilderBtn: 'Open Pipeline Builder',
-      },
       history: {
         subViewLabel: 'History view selector',
         commandHistoryTab: 'Command History',
@@ -1542,7 +1501,7 @@ export const translations: Record<Language, Translations> = {
       gitAhead: (count) => `${count} commit(s) ahead of remote`,
       gitBehind: (count) => `${count} commit(s) behind remote`,
       gitConflicted: (count) => `${count} merge conflict(s)`,
-      aiPromptTooltip: 'Open AI Command Generator',
+      aiPromptTooltip: 'Open AI Command Generator (Ctrl+K)',
       aiSettingsTooltip: 'Click to change AI settings',
       aiStatusOnline: 'Online',
       aiStatusOffline: 'Offline',
@@ -1767,8 +1726,6 @@ export const translations: Record<Language, Translations> = {
       filesTooltip: 'ファイルツリーサイドバーの表示切替 (Ctrl+B)',
       layout: '分割',
       layoutTooltip: '画面分割レイアウトを選択 (Alt+L, Alt+1~4)',
-      aiPrompt: 'AI Prompt',
-      aiPromptTooltip: 'AI コマンド生成',
       editor: 'Editor',
       editorTooltip: '簡易内蔵エディタの表示切替 (Ctrl+E)',
       copilot: 'Dock',
@@ -1781,10 +1738,6 @@ export const translations: Record<Language, Translations> = {
       refreshAllTooltip: '全タブ・ペイン・作業ディレクトリを初期状態にリフレッシュ',
       testPlan: 'テスト検証',
       testPlanTooltip: '包括的検証テスト入力フォームを開く',
-      pipeline: 'パイプ',
-      pipelineTooltip: 'パイプライン ビルダー',
-      history: '履歴',
-      historyTooltip: 'Waddle Dock 実行履歴 (Ctrl+Shift+H)',
       refreshModalTitle: 'ワークスペース全体をリフレッシュしますか？',
       refreshModalDesc: '開いているすべてのタブと分割ペインを閉じ、実行中のプロセスを終了して、セッション保存状態をクリアし、ホームディレクトリの新規単一ターミナルに戻します。',
       refreshModalBulletTabs: 'すべてのタブと分割ペインを閉じる',
@@ -1913,13 +1866,11 @@ export const translations: Record<Language, Translations> = {
       noBackups: '利用可能なバックアップはありません',
     },
     aiCommand: {
-      title: 'AI Command Assistant',
       promptPlaceholder: 'やりたいことを自然言語で入力 (例: 直近のコミットを取り消したい, 8080番ポートを使っているプロセスを終了)',
       generate: '生成',
       dangerous: 'DANGEROUS',
       dangerousTooltip: '注意: 破壊的操作を含むコマンド',
       alternatives: '代替案:',
-      footerTip: 'Enterでターミナルに挿入, Ctrl+Enterで即時実行, Escで閉じる',
       insertBtn: 'ターミナルに挿入',
       runBtn: '実行',
     },
@@ -2023,12 +1974,6 @@ export const translations: Record<Language, Translations> = {
           cancelled: 'キャンセル',
         },
       },
-      pipelineTab: {
-        title: 'マルチステップ・パイプライン',
-        description:
-          'ドライラン事前検証とエラー時停止を備えた一連のワークフローを構築します。',
-        openBuilderBtn: 'パイプラインビルダーを開く',
-      },
       history: {
         subViewLabel: '履歴ビュー切り替え',
         commandHistoryTab: 'コマンド履歴',
@@ -2130,7 +2075,7 @@ export const translations: Record<Language, Translations> = {
       gitAhead: (count) => `リモートより${count}コミット先行`,
       gitBehind: (count) => `リモートより${count}コミット遅延`,
       gitConflicted: (count) => `${count}件の競合 (マージコンフリクト)`,
-      aiPromptTooltip: 'AI コマンド生成を開く',
+      aiPromptTooltip: 'AI コマンド生成を開く (Ctrl+K)',
       aiSettingsTooltip: 'クリックしてAI設定を変更',
       aiStatusOnline: 'Online',
       aiStatusOffline: 'Offline',

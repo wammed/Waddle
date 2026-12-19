@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { describe, it, expect, vi } from 'vitest';
 import {
   computeDockShortcutToggle,
@@ -194,5 +196,29 @@ describe('Phase 8 Step 8.6: Ctrl+K and Ctrl+Shift+P Dock shortcuts', () => {
     } as unknown as Document;
     expect(focusActiveTerminalPane(insideEditorDoc)).toBe(false);
     expect(activeTextareaFocus).toHaveBeenCalledTimes(1);
+  });
+
+  it('removes redundant Dock-tab buttons from TitleBar, keeps StatusBar AI entry, and has no retired modals in App.tsx', () => {
+    const appSrc = readFileSync(resolve(process.cwd(), 'src/App.tsx'), 'utf8');
+    const titleBarSrc = readFileSync(resolve(process.cwd(), 'src/components/TitleBar.tsx'), 'utf8');
+
+    expect(titleBarSrc).not.toContain('btn-ai-command');
+    expect(titleBarSrc).not.toContain('btn-pipeline-builder');
+    expect(titleBarSrc).not.toContain('btn-copilot-history');
+    expect(titleBarSrc).not.toContain('onOpenAiCommand');
+    expect(titleBarSrc).not.toContain('onOpenPipelineBuilder');
+    expect(titleBarSrc).not.toContain('onOpenHistory');
+
+    expect(appSrc).toContain('onOpenAiCommand={handleOpenCommandTab}');
+    expect(appSrc).toContain('onOpenCommandTab: handleOpenCommandTab');
+    expect(appSrc).toContain('onOpenPipelineTab: handleOpenPipelineTab');
+    expect(appSrc).toContain('onOpenHistoryTab: handleOpenHistoryTab');
+    expect(appSrc).toContain('isAiActive={isAiSidebarOpen}');
+    expect(appSrc).not.toContain('onOpenPipelineBuilder=');
+    expect(appSrc).not.toContain('onOpenHistory=');
+    expect(appSrc).not.toContain('AiCommandModal');
+    expect(appSrc).not.toContain('PipelineBuilderModal');
+    expect(appSrc).not.toContain('isAiCommandOpen');
+    expect(appSrc).not.toContain('isPipelineBuilderOpen');
   });
 });

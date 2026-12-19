@@ -207,7 +207,7 @@ describe('CommandSuggestionCard & helpers', () => {
     expect(exec3).toHaveBeenCalledWith('ls -la');
   });
 
-  it('formats project rules badges identically to AiCommandModal', () => {
+  it('formats Global/Private project rules badges across locales', () => {
     const globalJa: ProjectRulesInfo = {
       content: '# rules',
       filename: 'rules_ja.md',

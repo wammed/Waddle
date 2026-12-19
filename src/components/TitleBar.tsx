@@ -2,7 +2,6 @@ import React, { useState } from 'react';
 import {
   Plus,
   X,
-  Sparkles,
   Settings,
   Bot,
   FileCode,
@@ -13,8 +12,6 @@ import {
   LayoutGrid,
   Square,
   RotateCcw,
-  History,
-  SlidersHorizontal,
 } from 'lucide-react';
 import { PaneLayout, TerminalTab } from '../types';
 import { useI18n } from '../i18n';
@@ -30,7 +27,6 @@ interface TitleBarProps {
   onCloseTab: (tabId: string, e: React.MouseEvent) => void;
   onSelectLayout: (layout: PaneLayout) => void;
   onOpenSettings: () => void;
-  onOpenAiCommand: () => void;
   isAiSidebarOpen: boolean;
   onToggleAiSidebar: () => void;
   isEditorOpen: boolean;
@@ -38,8 +34,6 @@ interface TitleBarProps {
   isFileTreeOpen: boolean;
   onToggleFileTree: () => void;
   onRefreshAll: () => void;
-  onOpenHistory?: () => void;
-  onOpenPipelineBuilder?: () => void;
 }
 
 export const TitleBar: React.FC<TitleBarProps> = ({
@@ -51,7 +45,6 @@ export const TitleBar: React.FC<TitleBarProps> = ({
   onCloseTab,
   onSelectLayout,
   onOpenSettings,
-  onOpenAiCommand,
   isAiSidebarOpen,
   onToggleAiSidebar,
   isEditorOpen,
@@ -59,8 +52,6 @@ export const TitleBar: React.FC<TitleBarProps> = ({
   isFileTreeOpen,
   onToggleFileTree,
   onRefreshAll,
-  onOpenHistory,
-  onOpenPipelineBuilder,
 }) => {
   const { t } = useI18n();
   const [isLayoutPopoverOpen, setIsLayoutPopoverOpen] = useState(false);
@@ -153,17 +144,6 @@ export const TitleBar: React.FC<TitleBarProps> = ({
 
       <div className="titlebar-right">
         <button
-          id="btn-ai-command"
-          className="action-btn"
-          onClick={onOpenAiCommand}
-          title={t.titleBar.aiPromptTooltip}
-        >
-          <Sparkles size={14} color="#38bdf8" />
-          <span>{t.titleBar.aiPrompt}</span>
-          <span className="kbd-badge">Ctrl+K</span>
-        </button>
-
-        <button
           id="btn-editor-toggle"
           className={`action-btn ${isEditorOpen ? 'active' : ''}`}
           onClick={onToggleEditor}
@@ -202,30 +182,6 @@ export const TitleBar: React.FC<TitleBarProps> = ({
           <RotateCcw size={14} />
           <span>{t.titleBar.refreshAll}</span>
         </button>
-
-        {onOpenPipelineBuilder && (
-          <button
-            id="btn-pipeline-builder"
-            className="action-btn"
-            onClick={onOpenPipelineBuilder}
-            title={t.titleBar.pipelineTooltip}
-          >
-            <SlidersHorizontal size={14} color="#a6e3a1" />
-            <span>{t.titleBar.pipeline}</span>
-          </button>
-        )}
-
-        {onOpenHistory && (
-          <button
-            id="btn-copilot-history"
-            className="action-btn"
-            onClick={onOpenHistory}
-            title={t.titleBar.historyTooltip}
-          >
-            <History size={14} color="#89b4fa" />
-            <span>{t.titleBar.history}</span>
-          </button>
-        )}
 
         <button
           id="btn-settings"
