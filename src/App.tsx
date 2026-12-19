@@ -4,7 +4,8 @@ import { TerminalPane } from './components/TerminalPane';
 import { StatusBar } from './components/StatusBar';
 import { AiCommandModal } from './components/AiCommandModal';
 import { AiErrorBanner } from './components/AiErrorBanner';
-import { AiSidebar, CopilotTab } from './components/AiSidebar';
+import { AiSidebar, ChatModeRequest, CopilotTab } from './components/AiSidebar';
+import type { ChatMode } from './components/CommandSuggestionCard';
 import { EditorPane } from './components/EditorPane';
 import { FileTreeSidebar } from './components/FileTreeSidebar';
 import { GitQuickPopover } from './components/GitQuickPopover';
@@ -23,7 +24,7 @@ import { convertFileSrc } from '@tauri-apps/api/core';
 import waddleWallpaper from './assets/waddle-wallpaper.png';
 import { I18nProvider } from './i18n';
 import { useTerminalTabs } from './hooks/useTerminalTabs';
-import { useGlobalShortcuts } from './hooks/useGlobalShortcuts';
+import { useGlobalShortcuts, computeDockShortcutToggle } from './hooks/useGlobalShortcuts';
 
 const DEFAULT_CONFIG: AppConfig = {
   general: {
@@ -108,8 +109,10 @@ export function App() {
   const [isFileTreeOpen, setIsFileTreeOpen] = useState(true);
   const [targetEditorFile, setTargetEditorFile] = useState<string | null>(null);
 
-  // Copilot active tab & New Modals: Pipeline Builder, Rich Preview
+  // Waddle Dock active tab, chat mode & New Modals: Pipeline Builder, Rich Preview
   const [copilotTab, setCopilotTab] = useState<CopilotTab>('chat');
+  const [dockChatMode, setDockChatMode] = useState<ChatMode>('chat');
+  const [chatModeRequest, setChatModeRequest] = useState<ChatModeRequest | null>(null);
   const [isPipelineBuilderOpen, setIsPipelineBuilderOpen] = useState(false);
   const [richPreviewState, setRichPreviewState] = useState<{
     isOpen: boolean;
@@ -126,13 +129,34 @@ export function App() {
   const handleCloseAiCommand = useCallback(() => setIsAiCommandOpen(false), []);
   const handleCloseSettings = useCallback(() => setIsSettingsOpen(false), []);
   const handleOpenHistoryTab = useCallback(() => {
-    if (isAiSidebarOpen && copilotTab === 'history') {
+    const next = computeDockShortcutToggle(isAiSidebarOpen, copilotTab, dockChatMode, 'history');
+    if (next.action === 'close') {
       setIsAiSidebarOpen(false);
     } else {
-      setCopilotTab('history');
+      setCopilotTab(next.tab);
       setIsAiSidebarOpen(true);
     }
-  }, [isAiSidebarOpen, copilotTab]);
+  }, [isAiSidebarOpen, copilotTab, dockChatMode]);
+  const handleOpenCommandTab = useCallback(() => {
+    const next = computeDockShortcutToggle(isAiSidebarOpen, copilotTab, dockChatMode, 'command');
+    if (next.action === 'close') {
+      setIsAiSidebarOpen(false);
+    } else {
+      setCopilotTab(next.tab);
+      setDockChatMode('command');
+      setChatModeRequest((prev) => ({ mode: 'command', seq: (prev?.seq ?? 0) + 1 }));
+      setIsAiSidebarOpen(true);
+    }
+  }, [isAiSidebarOpen, copilotTab, dockChatMode]);
+  const handleOpenPipelineTab = useCallback(() => {
+    const next = computeDockShortcutToggle(isAiSidebarOpen, copilotTab, dockChatMode, 'pipeline');
+    if (next.action === 'close') {
+      setIsAiSidebarOpen(false);
+    } else {
+      setCopilotTab(next.tab);
+      setIsAiSidebarOpen(true);
+    }
+  }, [isAiSidebarOpen, copilotTab, dockChatMode]);
   const handleClosePipelineBuilder = useCallback(() => setIsPipelineBuilderOpen(false), []);
   const handleCloseRichPreview = useCallback(() => setRichPreviewState((prev) => ({ ...prev, isOpen: false })), []);
 
@@ -243,12 +267,12 @@ export function App() {
     handleToggleZoomPane,
     createNewTab,
     closeTab,
-    setIsAiCommandOpen,
+    onOpenCommandTab: handleOpenCommandTab,
+    onOpenPipelineTab: handleOpenPipelineTab,
     setIsEditorOpen,
     setIsFileTreeOpen,
     setIsSettingsOpen,
     onOpenHistoryTab: handleOpenHistoryTab,
-    setIsPipelineBuilderOpen,
   });
 
   // Apply Theme CSS variables
@@ -544,6 +568,8 @@ export function App() {
             onExecuteCommand={handleExecuteCommand}
             activeTab={copilotTab}
             onTabChange={setCopilotTab}
+            chatModeRequest={chatModeRequest}
+            onChatModeChange={setDockChatMode}
             activeSessionId={(activePane || activeTab?.panes[0])?.sessionId}
             onDiagnoseRecord={handleExplicitWatchdogDiagnose}
             aiConfig={config.ai}

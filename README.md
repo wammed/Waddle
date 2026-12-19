@@ -149,7 +149,7 @@ sudo pacman -U src-tauri/target/release/bundle/pacman/waddle-0.1.0-1-x86_64.pkg.
 
 | Shortcut | Description |
 | :--- | :--- |
-| `Ctrl + K` | Open **AI Command Generator** modal |
+| `Ctrl + K` | Toggle **Waddle Dock (Chat tab, Command mode)** |
 | `Ctrl + E` | Toggle **Lightweight Embedded Editor** |
 | `Ctrl + B` | Toggle **File Tree Sidebar** |
 | `Alt + 1 ~ 4` | Switch Layout (**Single, 2-Split, 3-Split, 2x2 Grid**) |

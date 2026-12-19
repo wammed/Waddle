@@ -37,7 +37,7 @@ Welcome to the comprehensive feature guide for **Waddle**, the AI-integrated, pr
 
 - **Overview**: Instant natural language to Linux command synthesis powered entirely by your local Ollama engine.
 - **Workflow**:
-  - Press `Ctrl + K` to open the modal overlay from anywhere in Waddle.
+  - Press `Ctrl + K` to toggle **Waddle Dock** directly on the **Chat** tab in **Command** mode from anywhere in Waddle.
   - Type prompt in English or Japanese (e.g., *"Find all .log files larger than 100MB modified in the last 7 days"* or *"ポート8080を使っているプロセスを特定して強制終了"*).
   - The model streams the recommended shell command, an explanation of its flags, and potential caveats.
 - **Safety Badges**:
@@ -635,7 +635,7 @@ Rather than building an all-encompassing heavyweight editor, Waddle intentionall
 ### 21. 🔗 Visual Pipeline Builder (`Ctrl + Shift + P`)
 
 - **Workflow Orchestration (`PipelineBuilderModal`)**:
-  - Open with `Ctrl + Shift + P`. Graphically configure sequential build, test, lint, and deploy workflows.
+  - Open **Waddle Dock** directly on the **Pipeline** tab with `Ctrl + Shift + P` (or use the legacy modal via the title bar button). Graphically configure sequential build, test, lint, and deploy workflows.
 - **Execution & Controls**:
   - Reorder steps, toggle steps on/off, and specify "Stop on Error" thresholds.
   - Clicking "Run Pipeline" streams outputs directly to the active terminal pane with live progress tracking.
@@ -833,7 +833,7 @@ flowchart TD
 
 | Shortcut | Context | Action |
 | :--- | :--- | :--- |
-| `Ctrl + K` | Global | Open **AI Command Generator** modal |
+| `Ctrl + K` | Global | Toggle **Waddle Dock (Chat tab, Command mode)** |
 | `Ctrl + B` | Global | Toggle **File Tree Sidebar** |
 | `Ctrl + E` | Global | Toggle **Embedded Code Editor** |
 | `Ctrl + S` | Editor | Save currently open file |
@@ -849,7 +849,7 @@ flowchart TD
 | `Ctrl + Shift + A` | Terminal | **Select all text in terminal** |
 | `Ctrl + Shift + F` / `Ctrl + F` | Terminal | Toggle **In-Terminal Log Search** |
 | `Ctrl + Shift + H` | Global | Open **Session Timeline & History Restoration** modal |
-| `Ctrl + Shift + P` | Global | Open **Visual Pipeline Builder** modal |
+| `Ctrl + Shift + P` | Global | Toggle **Waddle Dock (Pipeline tab)** |
 | `Enter` | Search Bar | Find next match in scrollback buffer |
 | `Shift + Enter` | Search Bar | Find previous match in scrollback buffer |
 | `Ctrl + T` | Global | Open a new terminal tab |

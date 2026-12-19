@@ -206,4 +206,27 @@ describe('AiSidebar (430px 4-tab Copilot panel)', () => {
     expect(src).toContain('TauriApi.getProjectRules(context.cwd, context.language)');
     expect(src).toContain('loadedRulesKeyRef.current === rulesKey');
   });
+
+  it('honors chatModeRequest prop to open Chat tab directly in Command mode and wire input focus ref', () => {
+    const html = renderToStaticMarkup(
+      <I18nProvider language="en-US">
+        <AiSidebar
+          isOpen={true}
+          onClose={vi.fn()}
+          context={baseContext}
+          onInsertCommand={vi.fn()}
+          onExecuteCommand={vi.fn()}
+          activeTab="chat"
+          chatModeRequest={{ mode: 'command', seq: 1 }}
+        />
+      </I18nProvider>
+    );
+    expect(html).toContain('data-mode="command"');
+    expect(html).toContain('aria-pressed="true" data-mode="command"');
+    expect(html).toContain('Describe what you want to do in natural language');
+
+    const src = readFileSync(resolve(process.cwd(), 'src/components/AiSidebar.tsx'), 'utf8');
+    expect(src).toContain('chatTextareaRef.current?.focus()');
+    expect(src).toContain('chatModeRequest.seq === lastAppliedModeSeqRef.current');
+  });
 });

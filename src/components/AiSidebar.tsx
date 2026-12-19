@@ -41,6 +41,11 @@ import {
 
 export type CopilotTab = 'chat' | 'agent' | 'history' | 'pipeline';
 
+export interface ChatModeRequest {
+  mode: ChatMode;
+  seq: number;
+}
+
 export interface AiSidebarProps {
   isOpen: boolean;
   onClose: () => void;
@@ -55,6 +60,8 @@ export interface AiSidebarProps {
   initialAgentSnapshot?: AgentApprovalSnapshot;
   initialAgentRunSnapshot?: AgentRunSnapshot | null;
   initialChatMode?: ChatMode;
+  chatModeRequest?: ChatModeRequest | null;
+  onChatModeChange?: (mode: ChatMode) => void;
   initialMessages?: ChatMessage[];
   initialProjectRules?: ProjectRulesInfo | null;
 }
@@ -73,6 +80,8 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({
   initialAgentSnapshot,
   initialAgentRunSnapshot,
   initialChatMode,
+  chatModeRequest,
+  onChatModeChange,
   initialMessages,
   initialProjectRules,
 }) => {
@@ -83,7 +92,13 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({
     setInternalTab(tab);
     onTabChange?.(tab);
   };
-  const [chatMode, setChatMode] = useState<ChatMode>(initialChatMode ?? 'chat');
+  const [chatMode, setChatMode] = useState<ChatMode>(
+    () => chatModeRequest?.mode ?? initialChatMode ?? 'chat'
+  );
+  const selectChatMode = (mode: ChatMode) => {
+    setChatMode(mode);
+    onChatModeChange?.(mode);
+  };
   const [messages, setMessages] = useState<ChatMessage[]>(
     initialMessages ?? [
       {
@@ -106,7 +121,26 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({
   const [confirmCmd, setConfirmCmd] = useState<string | null>(null);
   const [isExportMenuOpen, setIsExportMenuOpen] = useState(false);
   const chatBottomRef = useRef<HTMLDivElement>(null);
+  const chatTextareaRef = useRef<HTMLTextAreaElement>(null);
+  const lastAppliedModeSeqRef = useRef<number>(0);
   const exportMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!isOpen || currentTab !== 'chat' || !chatModeRequest) return;
+    if (chatModeRequest.seq === lastAppliedModeSeqRef.current) return;
+    lastAppliedModeSeqRef.current = chatModeRequest.seq;
+    setChatMode(chatModeRequest.mode);
+    onChatModeChange?.(chatModeRequest.mode);
+    const focusInput = () => {
+      chatTextareaRef.current?.focus();
+    };
+    if (typeof requestAnimationFrame === 'function') {
+      const rafId = requestAnimationFrame(focusInput);
+      return () => cancelAnimationFrame(rafId);
+    }
+    const timerId = window.setTimeout(focusInput, 0);
+    return () => window.clearTimeout(timerId);
+  }, [isOpen, currentTab, chatModeRequest, onChatModeChange]);
 
   const downloadFile = (filename: string, mimeType: string, content: string) => {
     const blob = new Blob([content], { type: mimeType });
@@ -630,7 +664,7 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({
               className={`chat-mode-chip ${chatMode === 'chat' ? 'active' : ''}`}
               aria-pressed={chatMode === 'chat'}
               data-mode="chat"
-              onClick={() => setChatMode('chat')}
+              onClick={() => selectChatMode('chat')}
             >
               <MessageSquare size={11} />
               <span>{t.copilot.commandMode.chatLabel}</span>
@@ -640,7 +674,7 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({
               className={`chat-mode-chip ${chatMode === 'command' ? 'active' : ''}`}
               aria-pressed={chatMode === 'command'}
               data-mode="command"
-              onClick={() => setChatMode('command')}
+              onClick={() => selectChatMode('command')}
             >
               <Sparkles size={11} />
               <span>{t.copilot.commandMode.commandLabel}</span>
@@ -660,6 +694,7 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({
 
         <div className="chat-input-box">
           <textarea
+            ref={chatTextareaRef}
             className="chat-textarea"
             placeholder={
               chatMode === 'command'

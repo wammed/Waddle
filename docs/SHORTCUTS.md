@@ -24,7 +24,7 @@ Powered by your local Ollama instance with zero external cloud dependencies.
 
 | Shortcut | Context | Action |
 | :--- | :--- | :--- |
-| `Ctrl + K` | Global | Open **AI Command Generator modal** |
+| `Ctrl + K` | Global | Toggle **Waddle Dock (Chat tab, Command mode)** |
 | `Enter` | AI Modal | Insert generated command into the terminal prompt (review/edit before running) |
 | `Ctrl + Enter` | AI Modal | **Execute generated command immediately** in the active terminal |
 | `Esc` | AI Modal | Close modal |
@@ -93,7 +93,7 @@ Fast and safe in-terminal editing for config files (dotfiles, YAML, TOML, JSON, 
 | `Ctrl + Shift + F` | Terminal | Toggle **Terminal Log Search** bar |
 | `Enter` / `Shift + Enter` | Search Bar | Find next / previous match |
 | `Ctrl + Shift + H` | Global | Open **Session Timeline & History Recovery** modal |
-| `Ctrl + Shift + P` | Global | Open **Visual Pipeline Builder** modal |
+| `Ctrl + Shift + P` | Global | Toggle **Waddle Dock (Pipeline tab)** |
 | `Ctrl + B` | Global | Toggle **File Tree Sidebar** |
 
 ---
@@ -113,7 +113,7 @@ Fast and safe in-terminal editing for config files (dotfiles, YAML, TOML, JSON, 
 
 | Key | Context | Description |
 | :--- | :--- | :--- |
-| `Ctrl + K` | Global | 🤖 AI Command Generator |
+| `Ctrl + K` | Global | 🤖 Waddle Dock (Chat / Command mode) |
 | `Ctrl + E` | Global | 📝 Embedded Code Editor |
 | `Ctrl + B` | Global | 📂 File Tree Sidebar |
 | `Ctrl + T` / `W` | Global | New Tab / Close Tab |
@@ -121,7 +121,7 @@ Fast and safe in-terminal editing for config files (dotfiles, YAML, TOML, JSON, 
 | `Alt + Z` | Split Pane | Maximize / Restore Active Pane |
 | `Ctrl + Shift + S` | Split Pane | Swap Pane Positions |
 | `Ctrl + Shift + H` | Global | ⏳ Session Timeline & History |
-| `Ctrl + Shift + P` | Global | 🔗 Visual Pipeline Builder |
+| `Ctrl + Shift + P` | Global | 🔗 Waddle Dock (Pipeline tab) |
 | `Ctrl + Shift + F` | Terminal | 🔍 Search Terminal Output |
 | `Ctrl + ,` | Global | ⚙️ Open Settings |
 | `Esc` | Global | Close Modals & Popups |
