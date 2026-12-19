@@ -545,7 +545,6 @@ export function App() {
             activeTab={copilotTab}
             onTabChange={setCopilotTab}
             activeSessionId={(activePane || activeTab?.panes[0])?.sessionId}
-            onOpenPipelineBuilder={() => setIsPipelineBuilderOpen(true)}
             onDiagnoseRecord={handleExplicitWatchdogDiagnose}
             aiConfig={config.ai}
           />

@@ -97,11 +97,12 @@ describe('AiSidebar (430px 4-tab Copilot panel)', () => {
           onInsertCommand={vi.fn()}
           onExecuteCommand={vi.fn()}
           activeTab="pipeline"
-          onOpenPipelineBuilder={vi.fn()}
         />
       </I18nProvider>
     );
-    expect(pipelineHtml).toContain('Open Pipeline Builder');
+    expect(pipelineHtml).toContain('data-testid="pipeline-builder-panel"');
+    expect(pipelineHtml).toContain('cat app.log | grep -i &quot;error&quot; | wc -l');
+    expect(pipelineHtml).not.toContain('Open Pipeline Builder');
   });
 
   it('switches .ai-sidebar to a right-aligned overlay below 1190px while keeping 430px fixed width', () => {

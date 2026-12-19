@@ -29,6 +29,7 @@ import { maskSecrets } from '../services/secretMasker';
 import { HistoryPanelTab } from './HistoryPanelTab';
 import { AgentApprovalPanel } from './AgentApprovalPanel';
 import { AgentRunPanel } from './AgentRunPanel';
+import { PipelineBuilderPanel } from './PipelineBuilderPanel';
 import type { AgentRunSnapshot } from '../services/tauriApi';
 import {
   ChatMode,
@@ -49,7 +50,6 @@ export interface AiSidebarProps {
   activeTab?: CopilotTab;
   onTabChange?: (tab: CopilotTab) => void;
   activeSessionId?: string;
-  onOpenPipelineBuilder?: () => void;
   onDiagnoseRecord?: (record: ExecutionRecord) => void;
   aiConfig?: AppConfig['ai'];
   initialAgentSnapshot?: AgentApprovalSnapshot;
@@ -68,7 +68,6 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({
   activeTab,
   onTabChange,
   activeSessionId,
-  onOpenPipelineBuilder,
   onDiagnoseRecord,
   aiConfig,
   initialAgentSnapshot,
@@ -724,21 +723,7 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({
       )}
 
       {currentTab === 'pipeline' && (
-        <div className="copilot-tab-placeholder">
-          <SlidersHorizontal size={28} color="#a6e3a1" />
-          <h3>{t.copilot.pipelineTab.title}</h3>
-          <p>{t.copilot.pipelineTab.description}</p>
-          {onOpenPipelineBuilder && (
-            <button
-              type="button"
-              className="history-action-btn primary"
-              onClick={onOpenPipelineBuilder}
-            >
-              <SlidersHorizontal size={13} />
-              <span>{t.copilot.pipelineTab.openBuilderBtn}</span>
-            </button>
-          )}
-        </div>
+        <PipelineBuilderPanel onExecute={onExecuteCommand} />
       )}
 
       {currentTab === 'chat' && confirmCmd && (
