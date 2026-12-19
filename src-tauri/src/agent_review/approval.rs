@@ -24,6 +24,7 @@ use crate::agent_review::normalization::{
 use crate::command_policy::{
     parse_strict_agent_argv, AgentPolicyAction, AgentPolicyEvaluation, CommandPolicy,
 };
+use crate::execution_types::{CommandState, MeasurementProvenance};
 use crate::history_store::{AgentAuditEntry, HistoryStore};
 use crate::secret_masker::mask_all;
 use serde::{Deserialize, Serialize};
@@ -1588,6 +1589,86 @@ impl ApprovalRegistry {
             }
             Err(err) => Err(err),
         }
+    }
+
+    /// Records the execution outcome of an already-consumed single-use approval ticket
+    /// (Phase 7 Step 7.10).
+    ///
+    /// Preserves Phase 6 two-phase consistency (`D-P6-04`):
+    /// - Verifies the request exists, `(run_id, step_index)` match, `state == Consumed`,
+    ///   and `!executed` (duplicate execution recording is rejected).
+    /// - Appends a new row to `agent_audit_log` carrying `exit_code` and execution
+    ///   status/provenance within the existing 8-value `AuditApprovalVocabulary::Approved`
+    ///   constraint (no schema change, no mutation of prior audit rows) BEFORE setting
+    ///   `executed = true` in memory.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_approved_execution_result_with_audit(
+        &mut self,
+        approval_id: &str,
+        expected_run_id: &str,
+        expected_step_index: u32,
+        status: CommandState,
+        exit_code: Option<i32>,
+        provenance: MeasurementProvenance,
+        now_ms: i64,
+        history_store: Option<&HistoryStore>,
+    ) -> Result<(), ApprovalModelError> {
+        let mut candidate = self
+            .requests
+            .get(approval_id)
+            .ok_or_else(|| ApprovalModelError::UnknownApprovalId {
+                approval_id: approval_id.to_string(),
+            })?
+            .clone();
+
+        if candidate.run_id != expected_run_id || candidate.step_index != expected_step_index {
+            return Err(ApprovalModelError::TicketScopeMismatch {
+                approval_id: approval_id.to_string(),
+                reason: format!(
+                    "Execution result scope mismatch: expected ({}, step={}), got ({}, step={})",
+                    candidate.run_id, candidate.step_index, expected_run_id, expected_step_index
+                ),
+            });
+        }
+        if candidate.state != ApprovalState::Consumed {
+            return Err(ApprovalModelError::InvalidStateTransition {
+                approval_id: approval_id.to_string(),
+                current_state: candidate.state,
+                attempted_action: "record_execution_result".to_string(),
+            });
+        }
+        if candidate.executed {
+            return Err(ApprovalModelError::InvalidStateTransition {
+                approval_id: approval_id.to_string(),
+                current_state: candidate.state,
+                attempted_action: "record_execution_result_already_executed".to_string(),
+            });
+        }
+
+        if let Some(store) = history_store {
+            let reason = format!(
+                "Approved step executed (status={:?}, exit_code={:?}, provenance={:?})",
+                status, exit_code, provenance
+            );
+            let mut entry = build_masked_audit_entry(
+                "aud_exec",
+                &candidate.run_id,
+                candidate.step_index,
+                &candidate.raw_command,
+                candidate.evaluation.action,
+                &reason,
+                AuditApprovalVocabulary::Approved,
+                now_ms,
+            );
+            entry.exit_code = exit_code;
+            store
+                .insert_audit_entry(&entry)
+                .map_err(|reason| ApprovalModelError::AuditLogWriteFailed { reason })?;
+        }
+
+        candidate.executed = true;
+        self.requests.insert(approval_id.to_string(), candidate);
+        Ok(())
     }
 }
 

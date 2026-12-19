@@ -241,6 +241,8 @@ pub enum SupervisorError {
     },
     /// Phase 6 single-use ticket consumption failed; command was NOT executed.
     ApprovalConsume(ApprovalModelError),
+    /// Post-execution ticket/audit outcome recording failed after the approved command ran.
+    ExecutionResultRecord(ApprovalModelError),
     /// Updating `AgentRun` step state failed.
     RunState(RunStateError),
 }
@@ -300,6 +302,9 @@ impl fmt::Display for SupervisorError {
                 run_id, plan_revision, step_index
             ),
             Self::ApprovalConsume(err) => write!(f, "approval ticket consume failed: {:?}", err),
+            Self::ExecutionResultRecord(err) => {
+                write!(f, "approved execution result record failed: {:?}", err)
+            }
             Self::RunState(err) => write!(f, "{}", err),
         }
     }
@@ -710,6 +715,18 @@ impl ProcessSupervisor {
                 now_ms,
             )?;
         }
+        registry
+            .record_approved_execution_result_with_audit(
+                &approval_id,
+                run.run_id(),
+                step_index,
+                result.status,
+                result.exit_code,
+                result.provenance,
+                now_ms,
+                Some(history_store),
+            )
+            .map_err(SupervisorError::ExecutionResultRecord)?;
         Ok(result)
     }
 }

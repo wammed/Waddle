@@ -16,6 +16,8 @@ pub mod task_planner;
 pub mod types;
 
 #[cfg(test)]
+mod runtime_tests;
+#[cfg(test)]
 mod tests;
 
 pub use analysis::{
