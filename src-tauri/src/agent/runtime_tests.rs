@@ -537,7 +537,15 @@ async fn runtime_2_approval_wait_resume_records_executed_and_audit_exit_code() {
     .unwrap();
     assert!(matches!(start, RunStartOutcome::AwaitingApproval { .. }));
     assert_eq!(run.state(), AgentRunState::AwaitingApproval);
-    assert!(!handles.registry.lock().await.get("apr-710-ok").unwrap().executed);
+    assert!(
+        !handles
+            .registry
+            .lock()
+            .await
+            .get("apr-710-ok")
+            .unwrap()
+            .executed
+    );
 
     let audit_before = store
         .query_audit_entries(Some("run-710-apr"), Some(50))
@@ -557,7 +565,15 @@ async fn runtime_2_approval_wait_resume_records_executed_and_audit_exit_code() {
         .await
         .approve_single_step_display_with_audit("apr-710-ok", 250, None, &norm_ctx, Some(&store))
         .unwrap();
-    assert!(!handles.registry.lock().await.get("apr-710-ok").unwrap().executed);
+    assert!(
+        !handles
+            .registry
+            .lock()
+            .await
+            .get("apr-710-ok")
+            .unwrap()
+            .executed
+    );
 
     let outcome = resume_wired_run_after_approvals(
         &mut run,

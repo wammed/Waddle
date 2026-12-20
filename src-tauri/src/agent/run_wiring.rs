@@ -1902,7 +1902,11 @@ mod tests {
         let store = HistoryStore::open_in_memory().unwrap();
         let norm_ctx = AgentNormalizationContext::from_workspace_path_opt(Some(ws.path()), true);
 
-        let plan = make_plan(vec![review_exec_step(1, "printf SHOULD_NOT_RUN", ws.path())]);
+        let plan = make_plan(vec![review_exec_step(
+            1,
+            "printf SHOULD_NOT_RUN",
+            ws.path(),
+        )]);
         let input = make_delegation_input(&run, &sid, &ws, plan);
         let driver = ScriptedDriver {
             step_delay: Duration::ZERO,
@@ -1944,7 +1948,13 @@ mod tests {
             .registry
             .lock()
             .await
-            .approve_single_step_display_with_audit("apr-90-exp", 250, None, &norm_ctx, Some(&store))
+            .approve_single_step_display_with_audit(
+                "apr-90-exp",
+                250,
+                None,
+                &norm_ctx,
+                Some(&store),
+            )
             .unwrap();
 
         // Resume after expiry (expires_at_ms = 1_200, now_ms = 2_000)
@@ -1963,7 +1973,13 @@ mod tests {
         assert!(outcome.executed_results.is_empty());
         assert!(outcome.lock_released);
         assert_eq!(
-            handles.registry.lock().await.get("apr-90-exp").unwrap().state,
+            handles
+                .registry
+                .lock()
+                .await
+                .get("apr-90-exp")
+                .unwrap()
+                .state,
             ApprovalState::TimedOut
         );
 

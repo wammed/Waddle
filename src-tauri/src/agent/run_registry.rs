@@ -2145,7 +2145,10 @@ mod tests {
             snap.items.len()
         );
         assert_eq!(snap.items.len(), 1);
-        assert!(elapsed_ms < 150.0, "expected non-blocking approval list lookup, waited {elapsed_ms:.2}ms");
+        assert!(
+            elapsed_ms < 150.0,
+            "expected non-blocking approval list lookup, waited {elapsed_ms:.2}ms"
+        );
 
         let _ = poll_until_terminal(&registry, "run-90-lock", Duration::from_secs(5)).await;
         let _ = pty.close(&sid).await;
