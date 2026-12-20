@@ -428,7 +428,7 @@ async fn runtime_1_normal_execution_agent_safe_completes_and_hands_off() {
     let mut run = AgentRun::new_default("run-710-normal", &sid).unwrap();
     let mut plan_manager = ManagedTaskPlan::new();
     let mut approval_gate = ApprovalGate::new();
-    let mut registry = ApprovalRegistry::new();
+    let registry = tokio::sync::Mutex::new(ApprovalRegistry::new());
     let store = HistoryStore::open_in_memory().unwrap();
     let norm_ctx = AgentNormalizationContext::from_workspace_path_opt(Some(ws.path()), true);
 
@@ -443,7 +443,7 @@ async fn runtime_1_normal_execution_agent_safe_completes_and_hands_off() {
         contexts: Arc::clone(&contexts),
         plan_manager: &mut plan_manager,
         approval_gate: &mut approval_gate,
-        registry: &mut registry,
+        registry: &registry,
         history_store: &store,
         norm_ctx: &norm_ctx,
     };
@@ -501,7 +501,7 @@ async fn runtime_2_approval_wait_resume_records_executed_and_audit_exit_code() {
     let mut run = AgentRun::new_default("run-710-apr", &sid).unwrap();
     let mut plan_manager = ManagedTaskPlan::new();
     let mut approval_gate = ApprovalGate::new();
-    let mut registry = ApprovalRegistry::new();
+    let registry = tokio::sync::Mutex::new(ApprovalRegistry::new());
     let store = HistoryStore::open_in_memory().unwrap();
     let norm_ctx = AgentNormalizationContext::from_workspace_path_opt(Some(ws.path()), true);
 
@@ -518,7 +518,7 @@ async fn runtime_2_approval_wait_resume_records_executed_and_audit_exit_code() {
         contexts: Arc::clone(&contexts),
         plan_manager: &mut plan_manager,
         approval_gate: &mut approval_gate,
-        registry: &mut registry,
+        registry: &registry,
         history_store: &store,
         norm_ctx: &norm_ctx,
     };
@@ -537,7 +537,7 @@ async fn runtime_2_approval_wait_resume_records_executed_and_audit_exit_code() {
     .unwrap();
     assert!(matches!(start, RunStartOutcome::AwaitingApproval { .. }));
     assert_eq!(run.state(), AgentRunState::AwaitingApproval);
-    assert!(!handles.registry.get("apr-710-ok").unwrap().executed);
+    assert!(!handles.registry.lock().await.get("apr-710-ok").unwrap().executed);
 
     let audit_before = store
         .query_audit_entries(Some("run-710-apr"), Some(50))
@@ -553,9 +553,11 @@ async fn runtime_2_approval_wait_resume_records_executed_and_audit_exit_code() {
     // Approve -> still unexecuted until resume runs the step.
     handles
         .registry
+        .lock()
+        .await
         .approve_single_step_display_with_audit("apr-710-ok", 250, None, &norm_ctx, Some(&store))
         .unwrap();
-    assert!(!handles.registry.get("apr-710-ok").unwrap().executed);
+    assert!(!handles.registry.lock().await.get("apr-710-ok").unwrap().executed);
 
     let outcome = resume_wired_run_after_approvals(
         &mut run,
@@ -576,7 +578,8 @@ async fn runtime_2_approval_wait_resume_records_executed_and_audit_exit_code() {
         .output_masked
         .contains("APPROVED_710_OK"));
 
-    let req = registry.get("apr-710-ok").unwrap();
+    let req_guard = registry.lock().await;
+    let req = req_guard.get("apr-710-ok").unwrap();
     assert_eq!(req.state, ApprovalState::Consumed);
     assert!(req.executed);
     assert!(req.to_display_info().was_executed);
@@ -620,7 +623,7 @@ async fn runtime_2b_approved_nonzero_exit_records_failed_audit_and_executed() {
     let mut run = AgentRun::new_default("run-710-apr-nz", &sid).unwrap();
     let mut plan_manager = ManagedTaskPlan::new();
     let mut approval_gate = ApprovalGate::new();
-    let mut registry = ApprovalRegistry::new();
+    let registry = tokio::sync::Mutex::new(ApprovalRegistry::new());
     let store = HistoryStore::open_in_memory().unwrap();
     let norm_ctx = AgentNormalizationContext::from_workspace_path_opt(Some(ws.path()), true);
 
@@ -634,7 +637,7 @@ async fn runtime_2b_approved_nonzero_exit_records_failed_audit_and_executed() {
         contexts: Arc::clone(&contexts),
         plan_manager: &mut plan_manager,
         approval_gate: &mut approval_gate,
-        registry: &mut registry,
+        registry: &registry,
         history_store: &store,
         norm_ctx: &norm_ctx,
     };
@@ -653,6 +656,8 @@ async fn runtime_2b_approved_nonzero_exit_records_failed_audit_and_executed() {
     .unwrap();
     handles
         .registry
+        .lock()
+        .await
         .approve_single_step_display_with_audit("apr-710-nz", 250, None, &norm_ctx, Some(&store))
         .unwrap();
 
@@ -673,9 +678,12 @@ async fn runtime_2b_approved_nonzero_exit_records_failed_audit_and_executed() {
     let exit_code = outcome.executed_results[0].1.exit_code.unwrap();
     assert_ne!(exit_code, 0);
 
-    let req = registry.get("apr-710-nz").unwrap();
-    assert_eq!(req.state, ApprovalState::Consumed);
-    assert!(req.executed);
+    {
+        let req_guard = registry.lock().await;
+        let req = req_guard.get("apr-710-nz").unwrap();
+        assert_eq!(req.state, ApprovalState::Consumed);
+        assert!(req.executed);
+    }
 
     let entries = store
         .query_audit_entries(Some("run-710-apr-nz"), Some(50))
@@ -690,6 +698,8 @@ async fn runtime_2b_approved_nonzero_exit_records_failed_audit_and_executed() {
 
     // Duplicate recording must be rejected.
     let dup_err = registry
+        .lock()
+        .await
         .record_approved_execution_result_with_audit(
             "apr-710-nz",
             "run-710-apr-nz",
@@ -819,7 +829,7 @@ async fn runtime_3_denial_cancels_without_executing_and_keeps_executed_false() {
     let mut run = AgentRun::new_default("run-710-deny", &sid).unwrap();
     let mut plan_manager = ManagedTaskPlan::new();
     let mut approval_gate = ApprovalGate::new();
-    let mut registry = ApprovalRegistry::new();
+    let registry = tokio::sync::Mutex::new(ApprovalRegistry::new());
     let store = HistoryStore::open_in_memory().unwrap();
     let norm_ctx = AgentNormalizationContext::from_workspace_path_opt(Some(ws.path()), true);
 
@@ -836,7 +846,7 @@ async fn runtime_3_denial_cancels_without_executing_and_keeps_executed_false() {
         contexts: Arc::clone(&contexts),
         plan_manager: &mut plan_manager,
         approval_gate: &mut approval_gate,
-        registry: &mut registry,
+        registry: &registry,
         history_store: &store,
         norm_ctx: &norm_ctx,
     };
@@ -855,6 +865,8 @@ async fn runtime_3_denial_cancels_without_executing_and_keeps_executed_false() {
     .unwrap();
     handles
         .registry
+        .lock()
+        .await
         .deny_single_step("apr-710-deny", 250, Some("rejected by user".to_string()))
         .unwrap();
 
@@ -879,7 +891,7 @@ async fn runtime_3_denial_cancels_without_executing_and_keeps_executed_false() {
     );
     assert!(outcome.executed_results.is_empty());
     assert!(outcome.lock_released);
-    assert!(!registry.get("apr-710-deny").unwrap().executed);
+    assert!(!registry.lock().await.get("apr-710-deny").unwrap().executed);
 
     let entries = store
         .query_audit_entries(Some("run-710-deny"), Some(50))
@@ -905,7 +917,7 @@ async fn runtime_4_abnormal_shell_exit_stops_wired_run_and_handoff_reports_shell
     let mut run = AgentRun::new_default("run-710-exit", &sid).unwrap();
     let mut plan_manager = ManagedTaskPlan::new();
     let mut approval_gate = ApprovalGate::new();
-    let mut registry = ApprovalRegistry::new();
+    let registry = tokio::sync::Mutex::new(ApprovalRegistry::new());
     let store = HistoryStore::open_in_memory().unwrap();
     let norm_ctx = AgentNormalizationContext::from_workspace_path_opt(Some(ws.path()), true);
 
@@ -922,7 +934,7 @@ async fn runtime_4_abnormal_shell_exit_stops_wired_run_and_handoff_reports_shell
         contexts: Arc::clone(&contexts),
         plan_manager: &mut plan_manager,
         approval_gate: &mut approval_gate,
-        registry: &mut registry,
+        registry: &registry,
         history_store: &store,
         norm_ctx: &norm_ctx,
     };
@@ -941,6 +953,8 @@ async fn runtime_4_abnormal_shell_exit_stops_wired_run_and_handoff_reports_shell
     .unwrap();
     handles
         .registry
+        .lock()
+        .await
         .approve_single_step_display_with_audit("apr-710-exit", 250, None, &norm_ctx, Some(&store))
         .unwrap();
 
@@ -1112,7 +1126,7 @@ async fn runtime_6_timeout_interrupts_wired_step_and_shell_survives() {
     let mut run = AgentRun::new_default("run-710-to", &sid).unwrap();
     let mut plan_manager = ManagedTaskPlan::new();
     let mut approval_gate = ApprovalGate::new();
-    let mut registry = ApprovalRegistry::new();
+    let registry = tokio::sync::Mutex::new(ApprovalRegistry::new());
     let store = HistoryStore::open_in_memory().unwrap();
     let norm_ctx = AgentNormalizationContext::from_workspace_path_opt(Some(ws.path()), true);
 
@@ -1129,7 +1143,7 @@ async fn runtime_6_timeout_interrupts_wired_step_and_shell_survives() {
         contexts: Arc::clone(&contexts),
         plan_manager: &mut plan_manager,
         approval_gate: &mut approval_gate,
-        registry: &mut registry,
+        registry: &registry,
         history_store: &store,
         norm_ctx: &norm_ctx,
     };
@@ -1148,6 +1162,8 @@ async fn runtime_6_timeout_interrupts_wired_step_and_shell_survives() {
     .unwrap();
     handles
         .registry
+        .lock()
+        .await
         .approve_single_step_display_with_audit("apr-710-to", 250, None, &norm_ctx, Some(&store))
         .unwrap();
 
@@ -1174,7 +1190,8 @@ async fn runtime_6_timeout_interrupts_wired_step_and_shell_survives() {
     assert_eq!(run.step_states().get(&1), Some(&CommandState::Interrupted));
     assert_eq!(run.step_states().get(&2), None);
 
-    let req = registry.get("apr-710-to").unwrap();
+    let req_guard = registry.lock().await;
+    let req = req_guard.get("apr-710-to").unwrap();
     assert!(req.executed);
     let entries = store
         .query_audit_entries(Some("run-710-to"), Some(50))
@@ -1218,7 +1235,7 @@ async fn runtime_7_manual_input_rejected_except_etx_and_restored_after_handoff()
     let mut run = AgentRun::new_default("run-710-lock", &sid).unwrap();
     let mut plan_manager = ManagedTaskPlan::new();
     let mut approval_gate = ApprovalGate::new();
-    let mut registry = ApprovalRegistry::new();
+    let registry = tokio::sync::Mutex::new(ApprovalRegistry::new());
     let store = HistoryStore::open_in_memory().unwrap();
     let norm_ctx = AgentNormalizationContext::from_workspace_path_opt(Some(ws.path()), true);
 
@@ -1235,7 +1252,7 @@ async fn runtime_7_manual_input_rejected_except_etx_and_restored_after_handoff()
         contexts: Arc::clone(&contexts),
         plan_manager: &mut plan_manager,
         approval_gate: &mut approval_gate,
-        registry: &mut registry,
+        registry: &registry,
         history_store: &store,
         norm_ctx: &norm_ctx,
     };
@@ -1267,6 +1284,8 @@ async fn runtime_7_manual_input_rejected_except_etx_and_restored_after_handoff()
 
     handles
         .registry
+        .lock()
+        .await
         .approve_single_step_display_with_audit("apr-710-lock", 250, None, &norm_ctx, Some(&store))
         .unwrap();
 

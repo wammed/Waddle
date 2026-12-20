@@ -259,6 +259,8 @@ describe('AiSidebar (430px 4-tab Copilot panel)', () => {
 
     const src = readFileSync(resolve(process.cwd(), 'src/components/AiSidebar.tsx'), 'utf8');
     expect(src).toContain('onSnapshotChange={setAgentRunSnapshot}');
+    expect(src).toContain('refreshTrigger={approvalRefreshTrigger}');
+    expect(src).toContain("if (nextState === 'awaiting_approval' && prevAgentRunStateRef.current !== 'awaiting_approval')");
     expect(src).toContain('onRequestTextChange={setAgentRunRequestText}');
     expect(src).toContain('stages={pipelineStages}');
     expect(src).toContain('onStagesChange={setPipelineStages}');
@@ -342,7 +344,10 @@ describe('AiSidebar (430px 4-tab Copilot panel)', () => {
     expect(html).toContain(longToken);
     expect(html).toContain(longUrl);
     expect(html).toContain(`<code>${longInlineCode}</code>`);
-    expect(html).toContain('<pre><code>echo ');
+    expect(html).toContain('<pre><code class="language-bash">echo ');
+    // Step 9.0-6: fenced code block actions must sit outside <pre>, never <div/> or <pre/> nested inside <pre>.
+    expect(html).not.toMatch(/<pre[^>]*>\s*<div/);
+    expect(html).not.toMatch(/<pre[^>]*>\s*<pre/);
     expect(html).toContain('<div class="chat-table-scroll"><table>');
 
     const css = readFileSync(resolve(process.cwd(), 'src/index.css'), 'utf8');

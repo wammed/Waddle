@@ -154,7 +154,7 @@ pub struct RunRuntimeHandles<'a> {
     pub contexts: Arc<Mutex<ExecutionContextRegistry>>,
     pub plan_manager: &'a mut ManagedTaskPlan,
     pub approval_gate: &'a mut ApprovalGate,
-    pub registry: &'a mut ApprovalRegistry,
+    pub registry: &'a tokio::sync::Mutex<ApprovalRegistry>,
     pub history_store: &'a HistoryStore,
     pub norm_ctx: &'a AgentNormalizationContext<'a>,
 }
@@ -401,15 +401,18 @@ pub async fn start_wired_run_with_cancel(
 
     // 4. Branch on derived state.
     if run.state() == AgentRunState::AwaitingApproval {
-        let submit_res = handles.approval_gate.submit_required_approvals(
-            run,
-            handles.plan_manager,
-            handles.registry,
-            handles.history_store,
-            handles.norm_ctx,
-            approval_specs,
-            now_ms,
-        );
+        let submit_res = {
+            let mut reg_guard = handles.registry.lock().await;
+            handles.approval_gate.submit_required_approvals(
+                run,
+                handles.plan_manager,
+                &mut reg_guard,
+                handles.history_store,
+                handles.norm_ctx,
+                approval_specs,
+                now_ms,
+            )
+        };
         match submit_res {
             Ok(bindings) => {
                 return Ok(RunStartOutcome::AwaitingApproval {
@@ -549,13 +552,20 @@ pub async fn resume_wired_run_after_approvals_with_cancel(
         .lock()
         .verify_execution_target(run.run_id(), session_id)?;
 
-    // Evaluate Step 7.3 outcome first (never drives delegation on Denied / TimedOut / NotReady).
-    let outcome_transition = handles.approval_gate.apply_approval_outcome(
-        run,
-        handles.plan_manager,
-        handles.registry,
-        now_ms,
-    )?;
+    // Sweep expired requests with timeout audit rows before evaluating Step 7.3 outcome
+    // (never holds the registry lock across async execution or drives delegation on Denied/TimedOut/NotReady).
+    let outcome_transition = {
+        let mut reg_guard = handles.registry.lock().await;
+        reg_guard
+            .sweep_timeouts_with_audit(now_ms, Some(handles.history_store))
+            .map_err(ApprovalGateError::from)?;
+        handles.approval_gate.apply_approval_outcome(
+            run,
+            handles.plan_manager,
+            &reg_guard,
+            now_ms,
+        )?
+    };
 
     if run.state().is_terminal() {
         let lock_released = unlock_if_held(&handles.pty, session_id, run.run_id()).await?;
@@ -1378,7 +1388,7 @@ mod tests {
         let mut run = AgentRun::new_default("run-78-safe", &sid).unwrap();
         let mut plan_manager = ManagedTaskPlan::new();
         let mut approval_gate = ApprovalGate::new();
-        let mut registry = ApprovalRegistry::new();
+        let registry = tokio::sync::Mutex::new(ApprovalRegistry::new());
         let store = HistoryStore::open_in_memory().unwrap();
         let norm_ctx = AgentNormalizationContext::from_workspace_path_opt(Some(ws.path()), true);
 
@@ -1394,7 +1404,7 @@ mod tests {
             contexts: Arc::clone(&contexts),
             plan_manager: &mut plan_manager,
             approval_gate: &mut approval_gate,
-            registry: &mut registry,
+            registry: &registry,
             history_store: &store,
             norm_ctx: &norm_ctx,
         };
@@ -1441,7 +1451,7 @@ mod tests {
         let mut run = AgentRun::new_default("run-78-mix", &sid).unwrap();
         let mut plan_manager = ManagedTaskPlan::new();
         let mut approval_gate = ApprovalGate::new();
-        let mut registry = ApprovalRegistry::new();
+        let registry = tokio::sync::Mutex::new(ApprovalRegistry::new());
         let store = HistoryStore::open_in_memory().unwrap();
         let norm_ctx = AgentNormalizationContext::from_workspace_path_opt(Some(ws.path()), true);
 
@@ -1469,7 +1479,7 @@ mod tests {
             contexts: Arc::clone(&contexts),
             plan_manager: &mut plan_manager,
             approval_gate: &mut approval_gate,
-            registry: &mut registry,
+            registry: &registry,
             history_store: &store,
             norm_ctx: &norm_ctx,
         };
@@ -1489,13 +1499,15 @@ mod tests {
         assert!(matches!(start, RunStartOutcome::AwaitingApproval { .. }));
         assert_eq!(run.state(), AgentRunState::AwaitingApproval);
         assert_eq!(
-            handles.registry.get("apr-78-2").unwrap().state,
+            handles.registry.lock().await.get("apr-78-2").unwrap().state,
             ApprovalState::Pending
         );
 
         // Approve and resume -> step 1 (AgentSafe) then step 2 (approved, consumed once) run in order.
         handles
             .registry
+            .lock()
+            .await
             .approve_single_step_display_with_audit("apr-78-2", 250, None, &norm_ctx, Some(&store))
             .unwrap();
         let outcome = resume_wired_run_after_approvals(
@@ -1519,7 +1531,7 @@ mod tests {
             .output_masked
             .contains("STEP2_OK"));
         assert_eq!(
-            registry.get("apr-78-2").unwrap().state,
+            registry.lock().await.get("apr-78-2").unwrap().state,
             ApprovalState::Consumed
         );
 
@@ -1534,7 +1546,7 @@ mod tests {
         let mut run = AgentRun::new_default("run-78-deny", &sid).unwrap();
         let mut plan_manager = ManagedTaskPlan::new();
         let mut approval_gate = ApprovalGate::new();
-        let mut registry = ApprovalRegistry::new();
+        let registry = tokio::sync::Mutex::new(ApprovalRegistry::new());
         let store = HistoryStore::open_in_memory().unwrap();
         let norm_ctx = AgentNormalizationContext::from_workspace_path_opt(Some(ws.path()), true);
 
@@ -1562,7 +1574,7 @@ mod tests {
             contexts: Arc::clone(&contexts),
             plan_manager: &mut plan_manager,
             approval_gate: &mut approval_gate,
-            registry: &mut registry,
+            registry: &registry,
             history_store: &store,
             norm_ctx: &norm_ctx,
         };
@@ -1581,6 +1593,8 @@ mod tests {
         .unwrap();
         handles
             .registry
+            .lock()
+            .await
             .deny_single_step("apr-78-deny", 250, Some("no".to_string()))
             .unwrap();
 
@@ -1617,7 +1631,7 @@ mod tests {
         let mut run = AgentRun::new_default("run-78-fail", &sid).unwrap();
         let mut plan_manager = ManagedTaskPlan::new();
         let mut approval_gate = ApprovalGate::new();
-        let mut registry = ApprovalRegistry::new();
+        let registry = tokio::sync::Mutex::new(ApprovalRegistry::new());
         let store = HistoryStore::open_in_memory().unwrap();
         let norm_ctx = AgentNormalizationContext::from_workspace_path_opt(Some(ws.path()), true);
 
@@ -1637,7 +1651,7 @@ mod tests {
             contexts: Arc::clone(&contexts),
             plan_manager: &mut plan_manager,
             approval_gate: &mut approval_gate,
-            registry: &mut registry,
+            registry: &registry,
             history_store: &store,
             norm_ctx: &norm_ctx,
         };
@@ -1874,5 +1888,96 @@ mod tests {
             }
             other => panic!("expected ExecutionError on adoption failure, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn wired_expired_approved_request_logs_timeout_audit_row() {
+        let ws = TempWorkspace::new("expired_approved");
+        let init_run = AgentRun::new_default("run-90-exp", "init").unwrap();
+        let (pty, supervisor, contexts, sid) = setup_bash(&ws, &init_run).await;
+        let mut run = AgentRun::new_default("run-90-exp", &sid).unwrap();
+        let mut plan_manager = ManagedTaskPlan::new();
+        let mut approval_gate = ApprovalGate::new();
+        let registry = tokio::sync::Mutex::new(ApprovalRegistry::new());
+        let store = HistoryStore::open_in_memory().unwrap();
+        let norm_ctx = AgentNormalizationContext::from_workspace_path_opt(Some(ws.path()), true);
+
+        let plan = make_plan(vec![review_exec_step(1, "printf SHOULD_NOT_RUN", ws.path())]);
+        let input = make_delegation_input(&run, &sid, &ws, plan);
+        let driver = ScriptedDriver {
+            step_delay: Duration::ZERO,
+        };
+        let config = DelegationConfig::default();
+        let specs = vec![ApprovalSubmissionSpec {
+            step_index: 1,
+            approval_id: "apr-90-exp".to_string(),
+            pane_id: None,
+            workspace_root: Some(ws.path_str()),
+            cwd: ws.path_str(),
+            raw_command: "printf SHOULD_NOT_RUN".to_string(),
+            timeout_ms: Some(1_000),
+        }];
+        let mut handles = RunRuntimeHandles {
+            pty: Arc::clone(&pty),
+            supervisor,
+            contexts: Arc::clone(&contexts),
+            plan_manager: &mut plan_manager,
+            approval_gate: &mut approval_gate,
+            registry: &registry,
+            history_store: &store,
+            norm_ctx: &norm_ctx,
+        };
+
+        start_wired_run(
+            &mut run,
+            &sid,
+            &driver,
+            &config,
+            input.clone(),
+            specs,
+            &mut handles,
+            200,
+        )
+        .await
+        .unwrap();
+        handles
+            .registry
+            .lock()
+            .await
+            .approve_single_step_display_with_audit("apr-90-exp", 250, None, &norm_ctx, Some(&store))
+            .unwrap();
+
+        // Resume after expiry (expires_at_ms = 1_200, now_ms = 2_000)
+        let outcome = resume_wired_run_after_approvals(
+            &mut run,
+            &sid,
+            &driver,
+            &config,
+            input,
+            &mut handles,
+            2_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.final_state, AgentRunState::Failed);
+        assert!(outcome.executed_results.is_empty());
+        assert!(outcome.lock_released);
+        assert_eq!(
+            handles.registry.lock().await.get("apr-90-exp").unwrap().state,
+            ApprovalState::TimedOut
+        );
+
+        let entries = store
+            .query_audit_entries(Some("run-90-exp"), Some(20))
+            .unwrap();
+        let timeout_row = entries
+            .iter()
+            .find(|e| e.approval_status == "timeout")
+            .expect("expected timeout audit row for expired approved request");
+        assert!(timeout_row.policy_reason.contains("expires_at_ms=1200"));
+        assert!(timeout_row.policy_reason.contains("observed_at_ms=2000"));
+        assert_eq!(timeout_row.created_at, 2_000);
+
+        let _ = pty.close(&sid).await;
     }
 }

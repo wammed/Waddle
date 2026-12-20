@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Bot,
   CheckCircle2,
@@ -27,6 +27,23 @@ export interface AgentApprovalPanelProps {
   activeSessionId?: string;
   initialSnapshot?: AgentApprovalSnapshot;
   onSnapshotChange?: (snapshot: AgentApprovalSnapshot) => void;
+  /** Monotonic signal incremented when the active run transitions into `awaiting_approval`. */
+  refreshTrigger?: number;
+}
+
+export function formatRemainingTtl(expiresAtMs: number, nowMs: number): string {
+  const remainingSec = Math.max(0, Math.ceil((expiresAtMs - nowMs) / 1000));
+  const mins = Math.floor(remainingSec / 60);
+  const secs = remainingSec % 60;
+  return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
+export function shouldShowApprovalTtl(item: ApprovalDisplayInfo): boolean {
+  return (
+    (item.state === 'pending' || item.state === 'approved_not_executed') &&
+    typeof item.expires_at_ms === 'number' &&
+    Number.isFinite(item.expires_at_ms)
+  );
 }
 
 const EMPTY_SNAPSHOT: AgentApprovalSnapshot = {
@@ -53,6 +70,7 @@ export const AgentApprovalPanel: React.FC<AgentApprovalPanelProps> = ({
   activeSessionId,
   initialSnapshot,
   onSnapshotChange,
+  refreshTrigger,
 }) => {
   const { t } = useI18n();
   const a = t.copilot.agentTab;
@@ -63,6 +81,8 @@ export const AgentApprovalPanel: React.FC<AgentApprovalPanelProps> = ({
   const [inFlightApprovalId, setInFlightApprovalId] = useState<string | null>(null);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [ipcError, setIpcError] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const lastRefreshTriggerRef = useRef<number>(refreshTrigger ?? 0);
 
   const updateSnapshot = useCallback(
     (next: AgentApprovalSnapshot) => {
@@ -89,6 +109,28 @@ export const AgentApprovalPanel: React.FC<AgentApprovalPanelProps> = ({
     if (initialSnapshot) return;
     void refreshSnapshot();
   }, [initialSnapshot, refreshSnapshot]);
+
+  // Event-driven one-shot refresh when the Agent run transitions into awaiting_approval (no polling).
+  useEffect(() => {
+    if (refreshTrigger === undefined || refreshTrigger === lastRefreshTriggerRef.current) {
+      return;
+    }
+    lastRefreshTriggerRef.current = refreshTrigger;
+    void refreshSnapshot();
+  }, [refreshTrigger, refreshSnapshot]);
+
+  // Local 1s countdown tick while any pending / approved-unexecuted item has expires_at_ms.
+  const hasActiveTtl = snapshot.items.some(shouldShowApprovalTtl);
+  useEffect(() => {
+    if (!hasActiveTtl) return;
+    setNowMs(Date.now());
+    const timerId = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => {
+      window.clearInterval(timerId);
+    };
+  }, [hasActiveTtl]);
 
   const handleApproveStep = async (approvalId: string) => {
     if (inFlightApprovalId) return;
@@ -199,6 +241,22 @@ export const AgentApprovalPanel: React.FC<AgentApprovalPanelProps> = ({
         <div className="agent-approval-detail-line">
           <strong>{a.cwdLabel}:</strong> <code>{item.cwd}</code> ·{' '}
           <span>{a.phase6UnexecutedBadge}</span>
+          {shouldShowApprovalTtl(item) && item.expires_at_ms !== undefined && (
+            <>
+              {' '}
+              ·{' '}
+              <span
+                className="agent-approval-ttl"
+                data-testid="agent-approval-ttl"
+                style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}
+              >
+                <Clock size={11} />
+                {item.expires_at_ms <= nowMs
+                  ? a.expiredLabel
+                  : `${a.expiresInLabel} ${formatRemainingTtl(item.expires_at_ms, nowMs)}`}
+              </span>
+            </>
+          )}
         </div>
 
         <div>

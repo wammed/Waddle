@@ -726,7 +726,7 @@ impl ExecutionContextRegistry {
         pty: &PtyManager,
         run: &mut AgentRun,
         approval_gate: &ApprovalGate,
-        registry: &mut ApprovalRegistry,
+        registry: &tokio::sync::Mutex<ApprovalRegistry>,
         history_store: &HistoryStore,
         ctx: &AgentNormalizationContext<'_>,
         step_index: u32,

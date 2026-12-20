@@ -889,7 +889,6 @@ async fn drive_start_once(
     let cfg = rec.config.clone();
     let ws_path = rec.workspace_root.clone();
     let norm_ctx = AgentNormalizationContext::from_workspace_path_opt(ws_path.as_deref(), true);
-    let mut reg_guard = approval_registry.lock().await;
 
     let AgentRunRecord {
         run,
@@ -904,7 +903,7 @@ async fn drive_start_once(
         contexts: Arc::clone(contexts),
         plan_manager,
         approval_gate,
-        registry: &mut reg_guard,
+        registry: approval_registry.as_ref(),
         history_store: history_store.as_ref(),
         norm_ctx: &norm_ctx,
     };
@@ -950,7 +949,6 @@ async fn drive_start_once(
             .await
         }
     };
-    drop(reg_guard);
 
     apply_start_outcome_to_record(handle, &mut rec, &outcome, pty, now_ms).await;
     outcome
@@ -972,7 +970,6 @@ async fn drive_resume_once(
     let cfg = rec.config.clone();
     let ws_path = rec.workspace_root.clone();
     let norm_ctx = AgentNormalizationContext::from_workspace_path_opt(ws_path.as_deref(), true);
-    let mut reg_guard = approval_registry.lock().await;
 
     let AgentRunRecord {
         run,
@@ -987,7 +984,7 @@ async fn drive_resume_once(
         contexts: Arc::clone(contexts),
         plan_manager,
         approval_gate,
-        registry: &mut reg_guard,
+        registry: approval_registry.as_ref(),
         history_store: history_store.as_ref(),
         norm_ctx: &norm_ctx,
     };
@@ -1031,7 +1028,6 @@ async fn drive_resume_once(
             .await
         }
     };
-    drop(reg_guard);
 
     apply_exec_outcome_to_record(handle, &mut rec, &outcome, pty, now_ms).await;
     outcome
@@ -2061,6 +2057,97 @@ mod tests {
             )]
         );
 
+        let _ = pty.close(&sid).await;
+    }
+
+    #[tokio::test]
+    async fn approval_list_lock_wait_during_approved_step_execution() {
+        let ws = TempWorkspace::new("lock_wait");
+        let pty = Arc::new(PtyManager::new());
+        let approvals = Arc::new(tokio::sync::Mutex::new(ApprovalRegistry::new()));
+        let store = Arc::new(HistoryStore::open_in_memory().unwrap());
+        let registry = make_registry();
+
+        let sid = provision_bash(&registry, &pty, &ws, "run-90-lock").await;
+        let cmd = "sleep 0.4";
+        let plan = make_plan(vec![review_step(1, cmd, ws.path())]);
+        let specs = AgentRunRegistry::build_approval_specs(
+            "run-90-lock",
+            &plan,
+            Some(&ws.path_str()),
+            &ws.path_str(),
+        );
+        let approval_id = specs[0].approval_id.clone();
+
+        registry
+            .start_registered_run(
+                "run-90-lock".to_string(),
+                sid.clone(),
+                sample_analysis(),
+                plan,
+                "sleep briefly".to_string(),
+                Some(ws.path_str()),
+                Some(ws.path_str()),
+                Some("/bin/bash".to_string()),
+                specs,
+                DelegationConfig::default(),
+                RunDriverSource::MockDriver(Arc::new(ScriptedDriver { fail_message: None })),
+                Arc::clone(&pty),
+                Arc::clone(&approvals),
+                Arc::clone(&store),
+                None,
+                200,
+            )
+            .await
+            .unwrap();
+        {
+            let norm_ctx =
+                AgentNormalizationContext::from_workspace_path_opt(Some(ws.path()), true);
+            approvals
+                .lock()
+                .await
+                .approve_single_step_display_with_audit(
+                    &approval_id,
+                    210,
+                    None,
+                    &norm_ctx,
+                    Some(&store),
+                )
+                .unwrap();
+        }
+
+        let rx_c = pty.subscribe_output(&sid).await.unwrap();
+        registry
+            .resume_run(
+                "run-90-lock",
+                RunDriverSource::MockDriver(Arc::new(ScriptedDriver { fail_message: None })),
+                Arc::clone(&pty),
+                Arc::clone(&approvals),
+                Arc::clone(&store),
+                None,
+                220,
+            )
+            .await
+            .unwrap();
+
+        // Wait until the approved `sleep 0.4` has actually started executing in bash.
+        wait_for_osc133_c(rx_c, Duration::from_secs(5)).await;
+        let t0 = std::time::Instant::now();
+        let snap = approvals
+            .lock()
+            .await
+            .list_snapshot_with_audit(230, None, Some(&store))
+            .unwrap();
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "MEASURE approval_list_lock_wait_ms={:.2} items={}",
+            elapsed_ms,
+            snap.items.len()
+        );
+        assert_eq!(snap.items.len(), 1);
+        assert!(elapsed_ms < 150.0, "expected non-blocking approval list lookup, waited {elapsed_ms:.2}ms");
+
+        let _ = poll_until_terminal(&registry, "run-90-lock", Duration::from_secs(5)).await;
         let _ = pty.close(&sid).await;
     }
 }

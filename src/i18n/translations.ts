@@ -213,6 +213,8 @@ export interface Translations {
       sideEffectsLabel: string;
       artifactsLabel: string;
       cwdLabel: string;
+      expiresInLabel: string;
+      expiredLabel: string;
       ticketNoReuseHint: string;
       blockedNoApproveHint: string;
       permanentBlockBadge: string;
@@ -759,13 +761,13 @@ export const translations: Record<Language, Translations> = {
       agentTab: {
         title: 'Autonomous Agent Mode',
         description:
-          'Strict per-step AgentReview approval flow (D-A3). Approved commands stay unexecuted until Phase 7.',
-        statusBadge: 'Phase 6 Step 6.6 Approval UI',
+          'Strict per-step AgentReview approval flow (D-A3). Approving a step does not execute it — approved steps run when you resume the run.',
+        statusBadge: 'Per-step Approval',
         refresh: 'Show Approvals',
         emptyState: 'No approval requests or blocked commands for this session yet.',
         strictPolicyHint:
-          'Strict single-step, single-use approval only (no batch approval or pre-approval list). Approving does NOT execute in Phase 6.',
-        phase6UnexecutedBadge: 'Unexecuted (Phase 6)',
+          'Strict single-step, single-use approval only (no batch approval or pre-approval list). Approving a step does not execute it immediately.',
+        phase6UnexecutedBadge: 'Approved — Not Executed',
         approveStepBtn: 'Approve This Step',
         denyStepBtn: 'Deny',
         approvingBtn: 'Approving...',
@@ -775,6 +777,8 @@ export const translations: Record<Language, Translations> = {
         sideEffectsLabel: 'Side Effects',
         artifactsLabel: 'Expected Artifact / Cache Destinations',
         cwdLabel: 'CWD',
+        expiresInLabel: 'Expires in',
+        expiredLabel: 'Expired',
         ticketNoReuseHint: 'Single-use ticket issued in Rust; cannot be reused or re-approved.',
         blockedNoApproveHint: 'AgentBlock (D-B4): Approval forbidden — no approve action available.',
         permanentBlockBadge: 'Permanent Block',
@@ -1336,13 +1340,13 @@ export const translations: Record<Language, Translations> = {
       agentTab: {
         title: 'Autonomous Agent Mode',
         description:
-          'Strict per-step AgentReview approval flow (D-A3). Approved commands stay unexecuted until Phase 7.',
-        statusBadge: 'Phase 6 Step 6.6 Approval UI',
+          'Strict per-step AgentReview approval flow (D-A3). Approving a step does not execute it — approved steps run when you resume the run.',
+        statusBadge: 'Per-step Approval',
         refresh: 'Show Approvals',
         emptyState: 'No approval requests or blocked commands for this session yet.',
         strictPolicyHint:
-          'Strict single-step, single-use approval only (no batch approval or pre-approval list). Approving does NOT execute in Phase 6.',
-        phase6UnexecutedBadge: 'Unexecuted (Phase 6)',
+          'Strict single-step, single-use approval only (no batch approval or pre-approval list). Approving a step does not execute it immediately.',
+        phase6UnexecutedBadge: 'Approved — Not Executed',
         approveStepBtn: 'Approve This Step',
         denyStepBtn: 'Deny',
         approvingBtn: 'Approving...',
@@ -1352,6 +1356,8 @@ export const translations: Record<Language, Translations> = {
         sideEffectsLabel: 'Side Effects',
         artifactsLabel: 'Expected Artifact / Cache Destinations',
         cwdLabel: 'CWD',
+        expiresInLabel: 'Expires in',
+        expiredLabel: 'Expired',
         ticketNoReuseHint: 'Single-use ticket issued in Rust; cannot be reused or re-approved.',
         blockedNoApproveHint: 'AgentBlock (D-B4): Approval forbidden — no approve action available.',
         permanentBlockBadge: 'Permanent Block',
@@ -1913,13 +1919,13 @@ export const translations: Record<Language, Translations> = {
       agentTab: {
         title: '自律 Agent モード',
         description:
-          'ステップ単位の厳格な AgentReview 承認フロー（D-A3）。Phase 6 では承認しても「承認済み・未実行」となり実実行されません。',
-        statusBadge: 'Phase 6 Step 6.6 承認 UI',
+          'ステップ単位の厳格な AgentReview 承認フロー（D-A3）。承認だけでは実行されず、承認済みステップは Run の再開時に実行されます。',
+        statusBadge: 'ステップ毎の承認',
         refresh: '承認リストを表示',
         emptyState: '承認待ちまたは AgentBlock のステップはまだありません。',
         strictPolicyHint:
           'ステップ毎の単回承認のみ有効（一括承認・事前許可なし）。承認のみでは実行されません。',
-        phase6UnexecutedBadge: '未実行 (Phase 6)',
+        phase6UnexecutedBadge: '承認済み・未実行',
         approveStepBtn: 'このステップを承認',
         denyStepBtn: '拒否',
         approvingBtn: '承認中...',
@@ -1929,6 +1935,8 @@ export const translations: Record<Language, Translations> = {
         sideEffectsLabel: '想定副作用',
         artifactsLabel: '想定成果物・キャッシュ保存先',
         cwdLabel: '作業ディレクトリ (CWD)',
+        expiresInLabel: '有効期限まで',
+        expiredLabel: '期限切れ',
         ticketNoReuseHint: '単回チケット発行済み（Rust 側保持・再利用や再承認は不可）',
         blockedNoApproveHint: 'AgentBlock (D-B4): 承認対象外のため承認ボタンは表示されません。',
         permanentBlockBadge: '恒久禁止',

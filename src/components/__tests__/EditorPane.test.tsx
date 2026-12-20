@@ -146,6 +146,8 @@ describe('EditorPane', () => {
     const openFileStart = src.indexOf('const handleOpenFile = async (name: string, requestedLine?: number) => {');
     expect(openFileStart).toBeGreaterThan(-1);
     const openFileBody = src.slice(openFileStart);
+    // Step 9.0-6: tilde paths (`~` / `~/...`) are not prefixed with cwd.
+    expect(openFileBody).toContain("name === '~' || name.startsWith('~/')");
     // Existing-tab reuse happens before MAX_TABS check and jumps without duplicating tab
     const existingIdx = openFileBody.indexOf('if (existing) {');
     const maxTabsIdx = openFileBody.indexOf('if (tabs.length >= MAX_TABS) {');

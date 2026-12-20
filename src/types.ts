@@ -770,6 +770,7 @@ export interface ApprovalDisplayInfo {
   state_notice: string;
   can_execute_phase7_handoff: boolean;
   was_executed: boolean;
+  expires_at_ms?: number;
 }
 
 export interface AgentBlockedDisplayNotice {

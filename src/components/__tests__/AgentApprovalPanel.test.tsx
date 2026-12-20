@@ -12,7 +12,7 @@ import {
   createStepApprovalViaIpc,
   denySingleStepViaIpc,
 } from '../../services/agentApprovalState';
-import { AgentApprovalPanel } from '../AgentApprovalPanel';
+import { AgentApprovalPanel, formatRemainingTtl } from '../AgentApprovalPanel';
 import { AiSidebar } from '../AiSidebar';
 import type {
   AgentApprovalSnapshot,
@@ -157,7 +157,7 @@ describe('Phase 6 Step 6.6: AgentApprovalPanel & strict per-step approval UI', (
     // Explicitly distinguishes Approved vs Executed ("承認済み・未実行", was_executed = false)
     expect(htmlJa).toContain('承認済み・未実行');
     expect(htmlJa).toContain('data-was-executed="false"');
-    expect(htmlJa).toContain('未実行 (Phase 6)');
+    expect(htmlJa).not.toContain('Phase 6');
     expect(htmlJa).toContain('拒否済み（未実行）');
     expect(htmlJa).toContain('タイムアウト（未実行）');
     expect(htmlJa).toContain('単回チケット発行済み');
@@ -305,5 +305,50 @@ describe('Phase 6 Step 6.6: AgentApprovalPanel & strict per-step approval UI', (
     expect(afterCreateBlock.items).toHaveLength(0);
     expect(afterCreateBlock.blocked_notices).toHaveLength(1);
     expect(afterCreateBlock.blocked_notices[0].command_masked).toBe('vim src/main.rs');
+  });
+
+  it('formats and renders approval TTL countdown without polling backend (Step 9.0-2)', () => {
+    expect(formatRemainingTtl(10_000, 10_000)).toBe('0:00');
+    expect(formatRemainingTtl(9_000, 10_000)).toBe('0:00');
+    expect(formatRemainingTtl(282_000, 10_000)).toBe('4:32');
+    expect(formatRemainingTtl(70_500, 10_000)).toBe('1:01');
+
+    const now = Date.now();
+    const snapshot: AgentApprovalSnapshot = {
+      items: [
+        makeDisplayInfo({
+          approval_id: 'apr_ttl_1',
+          state: 'pending',
+          expires_at_ms: now + 272_000,
+        }),
+        makeDisplayInfo({
+          approval_id: 'apr_ttl_2',
+          step_index: 2,
+          state: 'approved_not_executed',
+          expires_at_ms: now - 1_000,
+        }),
+      ],
+      blocked_notices: [],
+      allows_batch_approval: false,
+      allows_preapproval_list: false,
+    };
+
+    const htmlEn = renderToStaticMarkup(
+      <I18nProvider language="en-US">
+        <AgentApprovalPanel cwd={baseContext.cwd} initialSnapshot={snapshot} />
+      </I18nProvider>
+    );
+    expect(htmlEn).toContain('Expires in ');
+    expect(htmlEn).toContain('Expired');
+    expect(htmlEn).not.toContain('Phase 6');
+
+    const htmlJa = renderToStaticMarkup(
+      <I18nProvider language="ja">
+        <AgentApprovalPanel cwd={baseContext.cwd} initialSnapshot={snapshot} />
+      </I18nProvider>
+    );
+    expect(htmlJa).toContain('有効期限まで ');
+    expect(htmlJa).toContain('期限切れ');
+    expect(htmlJa).not.toContain('Phase 6');
   });
 });

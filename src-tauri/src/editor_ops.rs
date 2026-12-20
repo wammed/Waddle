@@ -380,18 +380,32 @@ pub fn validate_editor_security(canonical_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Expand a leading `~` or `~/` to the current user's home directory for editor file opening.
+fn expand_tilde_path(raw: &str) -> PathBuf {
+    if raw == "~" {
+        if let Some(home) = dirs::home_dir() {
+            return home;
+        }
+    } else if let Some(rest) = raw.strip_prefix("~/") {
+        if let Some(home) = dirs::home_dir() {
+            return home.join(rest);
+        }
+    }
+    PathBuf::from(raw)
+}
+
 /// Open a file for editing with comprehensive security, symlink, and autosave checks.
 #[tauri::command]
 pub fn editor_open_file(path: String) -> Result<EditorOpenResult, String> {
     validate_not_root()?;
 
-    let orig_p = Path::new(&path);
+    let orig_p = expand_tilde_path(&path);
     if !orig_p.exists() {
         return Err(format!("ファイルが見つかりません: {}", path));
     }
 
     // Check symlink status of the original path
-    let is_symlink = match fs::symlink_metadata(orig_p) {
+    let is_symlink = match fs::symlink_metadata(&orig_p) {
         Ok(m) => m.file_type().is_symlink(),
         Err(e) => return Err(format!("メタデータの取得に失敗しました: {}", e)),
     };
@@ -1016,5 +1030,27 @@ mod tests {
 
             let _ = fs::remove_file(&test_shell_file);
         }
+    }
+
+    #[test]
+    fn test_expand_tilde_path_for_editor_open() {
+        let home = dirs::home_dir().expect("home dir required");
+        assert_eq!(expand_tilde_path("~"), home);
+        assert_eq!(
+            expand_tilde_path("~/notes/todo.md"),
+            home.join("notes/todo.md")
+        );
+        assert_eq!(
+            expand_tilde_path("~otheruser/file.txt"),
+            PathBuf::from("~otheruser/file.txt")
+        );
+        assert_eq!(
+            expand_tilde_path("/abs/path.txt"),
+            PathBuf::from("/abs/path.txt")
+        );
+        assert_eq!(
+            expand_tilde_path("rel/path.txt"),
+            PathBuf::from("rel/path.txt")
+        );
     }
 }

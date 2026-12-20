@@ -403,7 +403,9 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
 
   // Open file with comprehensive backend verification
   const handleOpenFile = async (name: string, requestedLine?: number) => {
-    const fullPath = name.startsWith('/') ? name : `${cwd.replace(/\/$/, '')}/${name}`;
+    const isAbsoluteOrTilde =
+      name.startsWith('/') || name === '~' || name.startsWith('~/');
+    const fullPath = isAbsoluteOrTilde ? name : `${cwd.replace(/\/$/, '')}/${name}`;
 
     // Check if file is already open in an existing tab
     const existing = tabs.find(

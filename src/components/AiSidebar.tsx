@@ -146,12 +146,24 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({
   const [agentRunSnapshot, setAgentRunSnapshot] = useState<AgentRunSnapshot | null>(
     initialAgentRunSnapshot ?? null
   );
+  const [approvalRefreshTrigger, setApprovalRefreshTrigger] = useState(0);
+  const prevAgentRunStateRef = useRef<AgentRunSnapshot['state'] | null>(
+    initialAgentRunSnapshot?.state ?? null
+  );
   const [agentRunRequestText, setAgentRunRequestText] = useState('');
   const [pipelineStages, setPipelineStages] = useState<PipelineStage[]>(DEFAULT_PIPELINE_STAGES);
   const chatBottomRef = useRef<HTMLDivElement>(null);
   const chatTextareaRef = useRef<HTMLTextAreaElement>(null);
   const lastAppliedModeSeqRef = useRef<number>(0);
   const exportMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const nextState = agentRunSnapshot?.state ?? null;
+    if (nextState === 'awaiting_approval' && prevAgentRunStateRef.current !== 'awaiting_approval') {
+      setApprovalRefreshTrigger((n) => n + 1);
+    }
+    prevAgentRunStateRef.current = nextState;
+  }, [agentRunSnapshot?.state]);
 
   useEffect(() => {
     if (!isOpen || currentTab !== 'chat' || !chatModeRequest) return;
@@ -607,20 +619,19 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({
                         </div>
                       );
                     },
-                    code({ node, className, children, ...props }) {
-                      const match = /language-(\w+)/.exec(className || '');
-                      const codeContent = String(children).replace(/\n$/, '');
-                      const isInline = !match && !codeContent.includes('\n');
-
-                      if (isInline) {
-                        return <code {...props}>{children}</code>;
-                      }
+                    pre({ node: _node, children, ...props }) {
+                      const codeChild = React.Children.toArray(children).find(
+                        (child): child is React.ReactElement<{ children?: React.ReactNode }> =>
+                          React.isValidElement(child) && child.type === 'code'
+                      );
+                      const rawCode = codeChild
+                        ? String(codeChild.props.children ?? '')
+                        : String(children ?? '');
+                      const codeContent = rawCode.replace(/\n$/, '');
 
                       return (
                         <div style={{ position: 'relative', margin: '8px 0', minWidth: 0, maxWidth: '100%' }}>
-                          <pre>
-                            <code>{children}</code>
-                          </pre>
+                          <pre {...props}>{children}</pre>
                           <div className="chat-code-block-actions">
                             <button
                               className="action-btn"
@@ -832,6 +843,7 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({
             cwd={context.cwd}
             activeSessionId={activeSessionId}
             initialSnapshot={initialAgentSnapshot}
+            refreshTrigger={approvalRefreshTrigger}
           />
         </div>
       )}

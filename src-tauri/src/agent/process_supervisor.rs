@@ -639,7 +639,7 @@ impl ProcessSupervisor {
         pty: &PtyManager,
         run: &mut AgentRun,
         approval_gate: &ApprovalGate,
-        registry: &mut ApprovalRegistry,
+        registry: &tokio::sync::Mutex<ApprovalRegistry>,
         history_store: &HistoryStore,
         ctx: &AgentNormalizationContext<'_>,
         step_index: u32,
@@ -666,17 +666,17 @@ impl ProcessSupervisor {
             })?;
         let approval_id = binding.approval_id.clone();
 
-        let expected_raw_command = registry
-            .get(&approval_id)
-            .ok_or_else(|| ApprovalModelError::UnknownApprovalId {
-                approval_id: approval_id.clone(),
-            })?
-            .raw_command
-            .clone();
-
-        // Single-use ticket consumption happens once, immediately prior to execution.
-        let permit: Phase7ApprovedExecutionPermit = registry
-            .consume_issued_ticket_for_phase7_with_audit(
+        // Single-use ticket consumption happens once under a short lock, released before awaiting PTY execution.
+        let permit: Phase7ApprovedExecutionPermit = {
+            let mut reg_guard = registry.lock().await;
+            let expected_raw_command = reg_guard
+                .get(&approval_id)
+                .ok_or_else(|| ApprovalModelError::UnknownApprovalId {
+                    approval_id: approval_id.clone(),
+                })?
+                .raw_command
+                .clone();
+            reg_guard.consume_issued_ticket_for_phase7_with_audit(
                 &approval_id,
                 run.run_id(),
                 step_index,
@@ -684,7 +684,8 @@ impl ProcessSupervisor {
                 now_ms,
                 ctx,
                 Some(history_store),
-            )?;
+            )?
+        };
 
         let request_id = format!("{}:{}:approved:{}", run.run_id(), step_index, approval_id);
         let result = self
@@ -715,18 +716,21 @@ impl ProcessSupervisor {
                 now_ms,
             )?;
         }
-        registry
-            .record_approved_execution_result_with_audit(
-                &approval_id,
-                run.run_id(),
-                step_index,
-                result.status,
-                result.exit_code,
-                result.provenance,
-                now_ms,
-                Some(history_store),
-            )
-            .map_err(SupervisorError::ExecutionResultRecord)?;
+        {
+            let mut reg_guard = registry.lock().await;
+            reg_guard
+                .record_approved_execution_result_with_audit(
+                    &approval_id,
+                    run.run_id(),
+                    step_index,
+                    result.status,
+                    result.exit_code,
+                    result.provenance,
+                    now_ms,
+                    Some(history_store),
+                )
+                .map_err(SupervisorError::ExecutionResultRecord)?;
+        }
         Ok(result)
     }
 }
@@ -1204,9 +1208,11 @@ mod tests {
             .await
             .unwrap();
 
+        let registry = tokio::sync::Mutex::new(registry);
+
         // Consume once -> execute -> Consumed state recorded in Phase 6 + Completed in AgentRun
         let res = supervisor
-            .execute_approved_step(&pty, &mut run, &gate, &mut registry, &store, &ctx, 1, 1_300)
+            .execute_approved_step(&pty, &mut run, &gate, &registry, &store, &ctx, 1, 1_300)
             .await
             .unwrap();
         assert_eq!(res.status, CommandState::Completed);
@@ -1214,13 +1220,13 @@ mod tests {
         assert!(res.output_masked.contains("APPROVED_OK"));
         assert_eq!(run.step_states().get(&1), Some(&CommandState::Completed));
         assert_eq!(
-            registry.get("apr-74-1").unwrap().state,
+            registry.lock().await.get("apr-74-1").unwrap().state,
             ApprovalState::Consumed
         );
 
         // Second attempt must fail without executing (Phase 6 prevents double consumption)
         let err = supervisor
-            .execute_approved_step(&pty, &mut run, &gate, &mut registry, &store, &ctx, 1, 1_400)
+            .execute_approved_step(&pty, &mut run, &gate, &registry, &store, &ctx, 1, 1_400)
             .await
             .unwrap_err();
         assert!(matches!(err, SupervisorError::ApprovalConsume(_)));

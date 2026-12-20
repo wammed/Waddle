@@ -1006,7 +1006,7 @@ export const TauriApi = {
             may_access_network: false,
             may_spawn_external_process: false,
             summary_text: 'AgentReview 対象（低リスク／要確認）: 承認待ち',
-            warnings: ['実行前に内容を確認してください（Phase 6 では未実行）'],
+            warnings: ['実行前に内容を確認してください（承認だけでは実行されません）'],
             artifact_destinations: [],
           },
           state: 'pending',
@@ -1014,6 +1014,7 @@ export const TauriApi = {
             '承認待ち（未実行）: 内容確認後にこのステップのみ承認または拒否できます',
           can_execute_phase7_handoff: false,
           was_executed: false,
+          expires_at_ms: Date.now() + (params.timeoutMs ?? 300_000),
         },
       };
     }

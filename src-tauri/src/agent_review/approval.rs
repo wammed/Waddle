@@ -225,6 +225,8 @@ pub struct ApprovalDisplayInfo {
     pub state_notice: String,
     pub can_execute_phase7_handoff: bool,
     pub was_executed: bool,
+    #[serde(default)]
+    pub expires_at_ms: i64,
 }
 
 /// Deterministic error type for invalid `ApprovalRequest` construction or state transitions.
@@ -778,6 +780,7 @@ impl ApprovalRequest {
             state_notice,
             can_execute_phase7_handoff: self.state.can_consume_once(),
             was_executed: self.executed,
+            expires_at_ms: self.expires_at_ms,
         }
     }
 }
@@ -1204,7 +1207,10 @@ impl ApprovalRegistry {
                     candidate.step_index,
                     &candidate.raw_command,
                     candidate.evaluation.action,
-                    &format!("Approval request timed out at {}ms", now_ms),
+                    &format!(
+                        "Approval request expired (expires_at_ms={}, observed_at_ms={})",
+                        candidate.expires_at_ms, now_ms
+                    ),
                     AuditApprovalVocabulary::Timeout,
                     now_ms,
                 );
@@ -1493,7 +1499,10 @@ impl ApprovalRegistry {
                     candidate.step_index,
                     &candidate.raw_command,
                     candidate.evaluation.action,
-                    &format!("Approved ticket expired at {}ms before consumption", now_ms),
+                    &format!(
+                        "Approved ticket expired before consumption (expires_at_ms={}, observed_at_ms={})",
+                        candidate.expires_at_ms, now_ms
+                    ),
                     AuditApprovalVocabulary::Timeout,
                     now_ms,
                 );
@@ -1575,7 +1584,10 @@ impl ApprovalRegistry {
                         candidate.step_index,
                         &candidate.raw_command,
                         candidate.evaluation.action,
-                        &format!("Approved ticket expired at {}ms", now_ms),
+                        &format!(
+                            "Approved ticket expired (expires_at_ms={}, observed_at_ms={})",
+                            candidate.expires_at_ms, now_ms
+                        ),
                         AuditApprovalVocabulary::Timeout,
                         now_ms,
                     );
