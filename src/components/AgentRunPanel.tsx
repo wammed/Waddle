@@ -31,6 +31,17 @@ import { extractFileLineReferences } from '../services/editorLineJump';
 
 export const AGENT_RUN_POLL_INTERVAL_MS = 1500;
 
+export type AgentRunDisplayState = 'generating' | 'snapshot' | 'empty';
+
+export function getAgentRunDisplayState(
+  isStarting: boolean,
+  snapshot: AgentRunSnapshot | null
+): AgentRunDisplayState {
+  if (isStarting) return 'generating';
+  if (snapshot) return 'snapshot';
+  return 'empty';
+}
+
 export function isAgentRunTerminalState(state: AgentRunStateName): boolean {
   return state === 'completed' || state === 'failed' || state === 'cancelled';
 }
@@ -449,6 +460,8 @@ export const AgentRunPanel: React.FC<AgentRunPanelProps> = ({
     const trimmed = requestInput.trim();
     if (!trimmed || isStartingRef.current) return;
     isStartingRef.current = true;
+    const previousSnapshot = snapshot;
+    const previousRunId = activeRunIdRef.current;
     setIsStarting(true);
     setActionError(null);
     setSnapshotError(null);
@@ -457,6 +470,9 @@ export const AgentRunPanel: React.FC<AgentRunPanelProps> = ({
     setSummaryText('');
     setSummaryError(null);
     setIsSummarizing(false);
+    activeRunIdRef.current = null;
+    setExpandedSteps({});
+    updateSnapshot(null);
 
     try {
       const res = await startAgentRunFlow(trimmed, cwd);
@@ -468,6 +484,10 @@ export const AgentRunPanel: React.FC<AgentRunPanelProps> = ({
       updateSnapshot(res.snapshot);
     } catch (err: unknown) {
       if (!mountedRef.current) return;
+      if (previousSnapshot) {
+        activeRunIdRef.current = previousRunId;
+        updateSnapshot(previousSnapshot);
+      }
       setActionError(err instanceof Error ? err.message : String(err));
     } finally {
       isStartingRef.current = false;
@@ -554,6 +574,7 @@ export const AgentRunPanel: React.FC<AgentRunPanelProps> = ({
     }));
   };
 
+  const displayState = getAgentRunDisplayState(isStarting, snapshot);
   const goalText = snapshot ? snapshot.goal_summary || submittedRequest || snapshot.run_id : '';
   const terminalReasonText = snapshot ? formatTerminalReason(snapshot.terminal_reason) : null;
 
@@ -624,7 +645,23 @@ export const AgentRunPanel: React.FC<AgentRunPanelProps> = ({
         </div>
       )}
 
-      {snapshot && (
+      {displayState === 'generating' && (
+        <div
+          className="agent-run-card agent-run-generating"
+          data-testid="agent-run-generating"
+          role="status"
+          aria-live="polite"
+          aria-atomic="true"
+        >
+          <div className="agent-run-generating-title">
+            <Loader2 size={14} className="animate-spin" />
+            <span>{r.generatingTitle}</span>
+          </div>
+          <p className="agent-approval-desc">{r.generatingCancelHint}</p>
+        </div>
+      )}
+
+      {displayState === 'snapshot' && snapshot && (
         <div
           className="agent-run-card"
           data-testid="agent-run-snapshot"

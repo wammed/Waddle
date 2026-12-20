@@ -1898,6 +1898,23 @@ body, html {
   background: var(--bg-tertiary);
 }
 
+.agent-run-generating {
+  gap: 6px;
+}
+
+.agent-run-generating-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fg-main);
+}
+
+.agent-run-generating .agent-approval-desc {
+  margin: 0;
+}
+
 .agent-run-card-top {
   display: flex;
   align-items: center;

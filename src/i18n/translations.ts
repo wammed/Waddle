@@ -231,6 +231,8 @@ export interface Translations {
       requestPlaceholder: string;
       startBtn: string;
       startingBtn: string;
+      generatingTitle: string;
+      generatingCancelHint: string;
       refreshBtn: string;
       resumeBtn: string;
       resumingBtn: string;
@@ -792,6 +794,8 @@ export const translations: Record<Language, Translations> = {
         requestPlaceholder: 'Describe the task for Waddle Dock Agent to plan and run...',
         startBtn: 'Start Run',
         startingBtn: 'Starting...',
+        generatingTitle: 'Generating plan…',
+        generatingCancelHint: 'Cancel becomes available once the run snapshot appears.',
         refreshBtn: 'Refresh Run',
         resumeBtn: 'Resume Run',
         resumingBtn: 'Resuming...',
@@ -1367,6 +1371,8 @@ export const translations: Record<Language, Translations> = {
         requestPlaceholder: 'Describe the task for Waddle Dock Agent to plan and run...',
         startBtn: 'Start Run',
         startingBtn: 'Starting...',
+        generatingTitle: 'Generating plan…',
+        generatingCancelHint: 'Cancel becomes available once the run snapshot appears.',
         refreshBtn: 'Refresh Run',
         resumeBtn: 'Resume Run',
         resumingBtn: 'Resuming...',
@@ -1942,6 +1948,8 @@ export const translations: Record<Language, Translations> = {
         requestPlaceholder: 'Agent に依頼するタスクを入力...',
         startBtn: 'Run を開始',
         startingBtn: '開始中...',
+        generatingTitle: '計画を生成中…',
+        generatingCancelHint: 'キャンセルは run のスナップショットが表示されてから使えます。',
         refreshBtn: '状態更新',
         resumeBtn: '再開',
         resumingBtn: '再開中...',

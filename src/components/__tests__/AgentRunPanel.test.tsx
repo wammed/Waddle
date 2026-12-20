@@ -19,6 +19,7 @@ import {
   cancelAgentRunFlow,
   formatStepGate,
   formatTerminalReason,
+  getAgentRunDisplayState,
   refreshAgentRunSnapshotFlow,
   resumeAgentRunFlow,
   shouldListenAgentRunEvents,
@@ -465,5 +466,21 @@ describe('Phase 8 Step 8.3: AgentRunPanel & lifecycle helpers', () => {
     );
     expect(src).toContain('extractFileLineReferences(step.output_masked, cwd)');
     expect(src).toContain('onOpenFile(ref.resolvedPath, ref.line)');
+  });
+
+  it('resolves display state cleanly across idle, generating, and snapshot phases', () => {
+    const previousSnap = makeSnapshot({ run_id: 'run_prev', state: 'awaiting_approval', driving: false });
+    const nextSnap = makeSnapshot({ run_id: 'run_next', state: 'running', driving: true });
+
+    // Before start
+    expect(getAgentRunDisplayState(false, null)).toBe('empty');
+    expect(getAgentRunDisplayState(false, previousSnap)).toBe('snapshot');
+
+    // While generating (regardless of snapshot presence)
+    expect(getAgentRunDisplayState(true, null)).toBe('generating');
+    expect(getAgentRunDisplayState(true, previousSnap)).toBe('generating');
+
+    // After completion
+    expect(getAgentRunDisplayState(false, nextSnap)).toBe('snapshot');
   });
 });
