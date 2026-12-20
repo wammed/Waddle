@@ -416,9 +416,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
           style={{ gap: '4px' }}
         >
           <Sparkles size={12} color="#38bdf8" />
-          <span className="kbd-badge" style={{ fontSize: '9px', padding: '0 4px' }}>
-            Ctrl+K
-          </span>
+          <span style={{ fontSize: '11px' }}>AI Command</span>
         </div>
 
         {systemInfo && (
