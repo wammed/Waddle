@@ -761,7 +761,7 @@ export const translations: Record<Language, Translations> = {
         description:
           'Strict per-step AgentReview approval flow (D-A3). Approved commands stay unexecuted until Phase 7.',
         statusBadge: 'Phase 6 Step 6.6 Approval UI',
-        refresh: 'Refresh',
+        refresh: 'Show Approvals',
         emptyState: 'No approval requests or blocked commands for this session yet.',
         strictPolicyHint:
           'Strict single-step, single-use approval only (no batch approval or pre-approval list). Approving does NOT execute in Phase 6.',
@@ -1338,7 +1338,7 @@ export const translations: Record<Language, Translations> = {
         description:
           'Strict per-step AgentReview approval flow (D-A3). Approved commands stay unexecuted until Phase 7.',
         statusBadge: 'Phase 6 Step 6.6 Approval UI',
-        refresh: 'Refresh',
+        refresh: 'Show Approvals',
         emptyState: 'No approval requests or blocked commands for this session yet.',
         strictPolicyHint:
           'Strict single-step, single-use approval only (no batch approval or pre-approval list). Approving does NOT execute in Phase 6.',
@@ -1915,7 +1915,7 @@ export const translations: Record<Language, Translations> = {
         description:
           'ステップ単位の厳格な AgentReview 承認フロー（D-A3）。Phase 6 では承認しても「承認済み・未実行」となり実実行されません。',
         statusBadge: 'Phase 6 Step 6.6 承認 UI',
-        refresh: '再読み込み',
+        refresh: '承認リストを表示',
         emptyState: '承認待ちまたは AgentBlock のステップはまだありません。',
         strictPolicyHint:
           'ステップ毎の単回承認のみ有効（一括承認・事前許可なし）。承認のみでは実行されません。',
