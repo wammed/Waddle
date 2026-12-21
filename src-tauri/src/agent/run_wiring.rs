@@ -1996,4 +1996,204 @@ mod tests {
 
         let _ = pty.close(&sid).await;
     }
+
+    #[tokio::test]
+    async fn wired_multi_command_approval_step_splits_approves_and_runs_in_order() {
+        let ws = TempWorkspace::new("multi_review_split");
+        let init_run = AgentRun::new_default("run-multi-rev", "init").unwrap();
+        let (pty, supervisor, contexts, sid) = setup_bash(&ws, &init_run).await;
+        let mut run = AgentRun::new_default("run-multi-rev", &sid).unwrap();
+        let mut plan_manager = ManagedTaskPlan::new();
+        let mut approval_gate = ApprovalGate::new();
+        let registry = tokio::sync::Mutex::new(ApprovalRegistry::new());
+        let store = HistoryStore::open_in_memory().unwrap();
+        let norm_ctx = AgentNormalizationContext::from_workspace_path_opt(Some(ws.path()), true);
+
+        let mut step = review_exec_step(1, "printf FIRST_CMD", ws.path());
+        step.evaluated_commands.push(evaluate_phase4_command_gate(
+            "printf SECOND_CMD",
+            Some(ws.path()),
+        ));
+        let plan = make_plan(vec![step]);
+        let specs = crate::agent::run_registry::AgentRunRegistry::build_approval_specs(
+            "run-multi-rev",
+            &plan,
+            Some(&ws.path_str()),
+            &ws.path_str(),
+        );
+        assert_eq!(specs.len(), 2);
+        assert_eq!(specs[0].step_index, 1);
+        assert_eq!(specs[1].step_index, 2);
+
+        let input = make_delegation_input(&run, &sid, &ws, plan);
+        let driver = ScriptedDriver {
+            step_delay: Duration::ZERO,
+        };
+        let config = DelegationConfig::default();
+        let mut handles = RunRuntimeHandles {
+            pty: Arc::clone(&pty),
+            supervisor,
+            contexts: Arc::clone(&contexts),
+            plan_manager: &mut plan_manager,
+            approval_gate: &mut approval_gate,
+            registry: &registry,
+            history_store: &store,
+            norm_ctx: &norm_ctx,
+        };
+
+        let start = start_wired_run(
+            &mut run,
+            &sid,
+            &driver,
+            &config,
+            input.clone(),
+            specs.clone(),
+            &mut handles,
+            200,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(start, RunStartOutcome::AwaitingApproval { .. }));
+        assert_eq!(handles.plan_manager.active_plan().unwrap().steps.len(), 2);
+
+        {
+            let mut reg = handles.registry.lock().await;
+            for sp in &specs {
+                reg.approve_single_step_display_with_audit(
+                    &sp.approval_id,
+                    250,
+                    None,
+                    &norm_ctx,
+                    Some(&store),
+                )
+                .unwrap();
+            }
+        }
+
+        let outcome = resume_wired_run_after_approvals(
+            &mut run,
+            &sid,
+            &driver,
+            &config,
+            input,
+            &mut handles,
+            300,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.final_state, AgentRunState::Completed);
+        assert_eq!(outcome.executed_results.len(), 2);
+        assert_eq!(outcome.executed_results[0].0, 1);
+        assert!(outcome.executed_results[0]
+            .1
+            .output_masked
+            .contains("FIRST_CMD"));
+        assert_eq!(outcome.executed_results[1].0, 2);
+        assert!(outcome.executed_results[1]
+            .1
+            .output_masked
+            .contains("SECOND_CMD"));
+
+        let _ = pty.close(&sid).await;
+    }
+
+    #[tokio::test]
+    async fn wired_mixed_safe_and_review_step_splits_and_only_approves_review() {
+        let ws = TempWorkspace::new("mixed_safe_review");
+        let init_run = AgentRun::new_default("run-mixed-sr", "init").unwrap();
+        let (pty, supervisor, contexts, sid) = setup_bash(&ws, &init_run).await;
+        let mut run = AgentRun::new_default("run-mixed-sr", &sid).unwrap();
+        let mut plan_manager = ManagedTaskPlan::new();
+        let mut approval_gate = ApprovalGate::new();
+        let registry = tokio::sync::Mutex::new(ApprovalRegistry::new());
+        let store = HistoryStore::open_in_memory().unwrap();
+        let norm_ctx = AgentNormalizationContext::from_workspace_path_opt(Some(ws.path()), true);
+
+        let safe_cmd = evaluate_phase4_command_gate("pwd", Some(ws.path()));
+        let review_cmd = evaluate_phase4_command_gate("printf REVIEW_PART", Some(ws.path()));
+        let mut step = review_exec_step(1, "printf REVIEW_PART", ws.path());
+        step.evaluated_commands = vec![safe_cmd, review_cmd];
+        let plan = make_plan(vec![step]);
+        let specs = crate::agent::run_registry::AgentRunRegistry::build_approval_specs(
+            "run-mixed-sr",
+            &plan,
+            Some(&ws.path_str()),
+            &ws.path_str(),
+        );
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].step_index, 2);
+        assert_eq!(specs[0].raw_command, "printf REVIEW_PART");
+
+        let input = make_delegation_input(&run, &sid, &ws, plan);
+        let driver = ScriptedDriver {
+            step_delay: Duration::ZERO,
+        };
+        let config = DelegationConfig::default();
+        let mut handles = RunRuntimeHandles {
+            pty: Arc::clone(&pty),
+            supervisor,
+            contexts: Arc::clone(&contexts),
+            plan_manager: &mut plan_manager,
+            approval_gate: &mut approval_gate,
+            registry: &registry,
+            history_store: &store,
+            norm_ctx: &norm_ctx,
+        };
+
+        let start = start_wired_run(
+            &mut run,
+            &sid,
+            &driver,
+            &config,
+            input.clone(),
+            specs.clone(),
+            &mut handles,
+            200,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(start, RunStartOutcome::AwaitingApproval { .. }));
+        let active = handles.plan_manager.active_plan().unwrap();
+        assert_eq!(active.steps.len(), 2);
+        assert_eq!(active.steps[0].gate, PlannedStepGate::AllowedAgentSafe);
+        assert_eq!(
+            active.steps[1].gate,
+            PlannedStepGate::RequiresApprovalNotExecuted
+        );
+
+        handles
+            .registry
+            .lock()
+            .await
+            .approve_single_step_display_with_audit(
+                &specs[0].approval_id,
+                250,
+                None,
+                &norm_ctx,
+                Some(&store),
+            )
+            .unwrap();
+
+        let outcome = resume_wired_run_after_approvals(
+            &mut run,
+            &sid,
+            &driver,
+            &config,
+            input,
+            &mut handles,
+            300,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.final_state, AgentRunState::Completed);
+        assert_eq!(outcome.executed_results.len(), 2);
+        assert_eq!(outcome.executed_results[0].0, 1);
+        assert_eq!(outcome.executed_results[1].0, 2);
+        assert!(outcome.executed_results[1]
+            .1
+            .output_masked
+            .contains("REVIEW_PART"));
+
+        let _ = pty.close(&sid).await;
+    }
 }

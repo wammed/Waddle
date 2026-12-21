@@ -33,7 +33,9 @@ use crate::agent::delegation::{
     AiBackendDelegationDriver, DelegationConfig, DelegationDriver, DelegationInput,
 };
 use crate::agent::execution_context::ExecutionContextRegistry;
-use crate::agent::plan_manager::{approval_required_step_indices, ManagedTaskPlan};
+use crate::agent::plan_manager::{
+    approval_required_step_indices, expand_multi_command_approval_steps, ManagedTaskPlan,
+};
 use crate::agent::process_supervisor::ProcessSupervisor;
 use crate::agent::request_analysis::RequestAnalysisResult;
 use crate::agent::run_state::{AgentRun, AgentRunState, RunTransitionReason};
@@ -394,20 +396,17 @@ impl AgentRunRegistry {
         workspace_root: Option<&str>,
         cwd: &str,
     ) -> Vec<ApprovalSubmissionSpec> {
+        // Idempotent pre-expansion keeps pre-adoption spec `step_index` values aligned with `adopt_plan`.
+        let expanded = expand_multi_command_approval_steps(plan.clone());
         let mut specs = Vec::new();
-        for step in &plan.steps {
+        for step in &expanded.steps {
             if step.gate != PlannedStepGate::RequiresApprovalNotExecuted {
                 continue;
             }
-            for (cmd_idx, eval_cmd) in step.evaluated_commands.iter().enumerate() {
-                let suffix = if step.evaluated_commands.len() > 1 {
-                    format!("_{}", cmd_idx)
-                } else {
-                    String::new()
-                };
+            for eval_cmd in &step.evaluated_commands {
                 specs.push(ApprovalSubmissionSpec {
                     step_index: step.step_index,
-                    approval_id: format!("apr_{}_{}{}", run_id, step.step_index, suffix),
+                    approval_id: format!("apr_{}_{}", run_id, step.step_index),
                     pane_id: None,
                     workspace_root: workspace_root.map(ToString::to_string),
                     cwd: cwd.to_string(),

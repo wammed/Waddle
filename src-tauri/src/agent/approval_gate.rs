@@ -106,6 +106,12 @@ pub enum ApprovalGateError {
         step_index: u32,
         existing_approval_id: String,
     },
+    /// Multiple approval specs targeted the same `step_index` (bypassed multi-command
+    /// step expansion; fail-closed instead of reporting `DuplicateSubmission`).
+    MultipleCommandsPerApprovalStep {
+        step_index: u32,
+        command_count: usize,
+    },
     /// One or more approval-required steps have not yet been submitted.
     MissingSubmissions { step_indices: Vec<u32> },
     /// Phase 6 live re-evaluation blocked the command; NOT recorded as an approval request.
@@ -180,6 +186,14 @@ impl fmt::Display for ApprovalGateError {
                 f,
                 "approval already submitted for ({}, rev={}, step={}) as '{}'",
                 run_id, plan_revision, step_index, existing_approval_id
+            ),
+            Self::MultipleCommandsPerApprovalStep {
+                step_index,
+                command_count,
+            } => write!(
+                f,
+                "invalid plan shape: approval-required step {} contains {} commands (expected 1 command per step)",
+                step_index, command_count
             ),
             Self::MissingSubmissions { step_indices } => write!(
                 f,
@@ -363,6 +377,20 @@ impl ApprovalGate {
             return Err(ApprovalGateError::RevisionMismatch {
                 run_revision: run.plan_revision(),
                 plan_revision: plan.revision,
+            });
+        }
+
+        let mut counts_by_step: std::collections::BTreeMap<u32, usize> =
+            std::collections::BTreeMap::new();
+        for spec in &specs {
+            *counts_by_step.entry(spec.step_index).or_insert(0) += 1;
+        }
+        if let Some((step_index, command_count)) =
+            counts_by_step.into_iter().find(|(_, count)| *count > 1)
+        {
+            return Err(ApprovalGateError::MultipleCommandsPerApprovalStep {
+                step_index,
+                command_count,
             });
         }
 
@@ -1023,5 +1051,76 @@ mod tests {
         let entries = store.query_audit_entries(Some("run-73-blk"), None).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].approval_status, "blocked");
+    }
+
+    #[test]
+    fn multi_spec_same_step_index_fails_closed_with_dedicated_error_not_duplicate() {
+        let ws = TempWorkspace::new("multi_spec_guard");
+        let ctx = AgentNormalizationContext::from_workspace_path_opt(Some(ws.path()), true);
+        let mut registry = ApprovalRegistry::new();
+        let store = HistoryStore::open_in_memory().unwrap();
+        let mut gate = ApprovalGate::new();
+
+        let (run, mgr) = setup_awaiting_approval(
+            "run-multi-guard",
+            vec![make_step(1, PlannedStepGate::RequiresApprovalNotExecuted)],
+        );
+
+        let err = gate
+            .submit_required_approvals(
+                &run,
+                &mgr,
+                &mut registry,
+                &store,
+                &ctx,
+                vec![
+                    spec(&ws, 1, "apr-m-0", "cargo test"),
+                    spec(&ws, 1, "apr-m-1", "cargo check"),
+                ],
+                1_000,
+            )
+            .unwrap_err();
+        match &err {
+            ApprovalGateError::MultipleCommandsPerApprovalStep {
+                step_index,
+                command_count,
+            } => {
+                assert_eq!(*step_index, 1);
+                assert_eq!(*command_count, 2);
+            }
+            other => panic!("expected MultipleCommandsPerApprovalStep, got {other:?}"),
+        }
+        assert!(err.to_string().contains("step 1"));
+        assert!(err.to_string().contains("2 commands"));
+        assert!(gate.bindings().is_empty());
+        assert!(registry.get("apr-m-0").is_none());
+        assert!(registry.get("apr-m-1").is_none());
+
+        // Genuine re-submission of an already-bound step still returns DuplicateSubmission
+        gate.submit_step_approval(
+            &run,
+            &mgr,
+            &mut registry,
+            &store,
+            &ctx,
+            spec(&ws, 1, "apr-dup-1", "cargo test"),
+            1_010,
+        )
+        .unwrap();
+        let dup_err = gate
+            .submit_step_approval(
+                &run,
+                &mgr,
+                &mut registry,
+                &store,
+                &ctx,
+                spec(&ws, 1, "apr-dup-2", "cargo test"),
+                1_020,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            dup_err,
+            ApprovalGateError::DuplicateSubmission { .. }
+        ));
     }
 }

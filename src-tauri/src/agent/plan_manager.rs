@@ -23,7 +23,7 @@ use crate::agent::run_state::{
     RunTransitionRecord,
 };
 use crate::agent::task_planner::{
-    PlanStatus, PlanStepStatus, PlannedStep, PlannedStepGate, TaskPlan,
+    classify_step_gate, PlanStatus, PlanStepStatus, PlannedStep, PlannedStepGate, TaskPlan,
     MAX_CONFIGURABLE_STEPS_PER_RUN,
 };
 use crate::execution_types::CommandState;
@@ -423,6 +423,61 @@ pub fn validate_plan_for_run(run: &AgentRun, plan: &TaskPlan) -> Result<(), Plan
     Ok(())
 }
 
+/// Expands `RequiresApprovalNotExecuted` steps containing multiple commands into sequential
+/// single-command steps (preserving order and inheriting step metadata).
+///
+/// - Idempotent: plans with no multi-command approval-required step are returned unchanged.
+/// - Non-target steps (`AllowedAgentSafe`, `NoCommandExecution`, `BlockedByPolicy`) are never split.
+/// - Each expanded step derives its `gate` / `gate_note` from its single command via
+///   `classify_step_gate` (so mixed Safe + Review steps emit an `AllowedAgentSafe` step
+///   followed by a `RequiresApprovalNotExecuted` step).
+/// - `step_index` is renumbered sequentially starting from the original first step's index
+///   (keeping replan tails strictly after executed terminal steps).
+/// - `step_limit.actual_steps` is updated to the expanded length while preserving
+///   `step_limit.exceeded` / `step_limit.max_steps` (limit checks run on the pre-split plan).
+pub fn expand_multi_command_approval_steps(mut plan: TaskPlan) -> TaskPlan {
+    let needs_expansion = plan.steps.iter().any(|s| {
+        s.gate == PlannedStepGate::RequiresApprovalNotExecuted && s.evaluated_commands.len() > 1
+    });
+    if !needs_expansion {
+        return plan;
+    }
+
+    let start_index = plan.steps.first().map(|s| s.step_index).unwrap_or(1);
+    let mut expanded = Vec::with_capacity(plan.steps.len());
+
+    for step in plan.steps {
+        if step.gate == PlannedStepGate::RequiresApprovalNotExecuted
+            && step.evaluated_commands.len() > 1
+        {
+            for eval_cmd in step.evaluated_commands {
+                let single_cmds = vec![eval_cmd];
+                let (gate, gate_note) = classify_step_gate(&single_cmds);
+                expanded.push(PlannedStep {
+                    step_index: 0,
+                    role: step.role,
+                    objective: step.objective.clone(),
+                    inputs: step.inputs.clone(),
+                    expected_output: step.expected_output.clone(),
+                    evaluated_commands: single_cmds,
+                    gate,
+                    status: step.status,
+                    gate_note,
+                });
+            }
+        } else {
+            expanded.push(step);
+        }
+    }
+
+    for (offset, step) in expanded.iter_mut().enumerate() {
+        step.step_index = start_index.saturating_add(offset as u32);
+    }
+    plan.step_limit.actual_steps = expanded.len();
+    plan.steps = expanded;
+    plan
+}
+
 /// Manages immutable per-revision `TaskPlan`s bound to an `AgentRun`.
 ///
 /// Intentionally derives `Serialize` without `Deserialize` (mirrors Step 7.1).
@@ -478,6 +533,7 @@ impl ManagedTaskPlan {
     ///   archives the previous revision immutably, and never overwrites terminal step records.
     pub fn adopt_plan(&mut self, run: &AgentRun, plan: TaskPlan) -> Result<(), PlanBindingError> {
         validate_plan_for_run(run, &plan)?;
+        let plan = expand_multi_command_approval_steps(plan);
 
         if let Some(current) = &self.active_plan {
             if plan.revision <= current.revision {
@@ -1180,6 +1236,147 @@ mod tests {
         assert_eq!(
             map_command_state_to_plan_step_status(CommandState::Unknown),
             None
+        );
+    }
+
+    #[test]
+    fn expand_multi_command_approval_steps_is_idempotent_and_preserves_non_targets_and_pre_split_limit(
+    ) {
+        use crate::agent::types::evaluate_phase4_command_gate;
+
+        let safe_a = evaluate_phase4_command_gate("pwd", None);
+        let safe_b = evaluate_phase4_command_gate("ls", None);
+        let review_a = evaluate_phase4_command_gate("printf FIRST", None);
+        let review_b = evaluate_phase4_command_gate("printf SECOND", None);
+
+        // 1. Non-target multi-command step (AllowedAgentSafe) is NOT split
+        let mut safe_multi = make_step(1, PlannedStepGate::AllowedAgentSafe, None);
+        safe_multi.evaluated_commands = vec![safe_a.clone(), safe_b.clone()];
+        let no_cmd = make_step(2, PlannedStepGate::NoCommandExecution, None);
+        let mut blocked = make_step(3, PlannedStepGate::BlockedByPolicy, Some("blocked"));
+        blocked.evaluated_commands = vec![
+            evaluate_phase4_command_gate("rm -rf /", None),
+            safe_a.clone(),
+        ];
+
+        // 2. Target multi-command approval step (mixed Safe + Review) IS split
+        let mut mixed = make_step(
+            4,
+            PlannedStepGate::RequiresApprovalNotExecuted,
+            Some("orig"),
+        );
+        mixed.evaluated_commands = vec![safe_a.clone(), review_a.clone(), review_b.clone()];
+        let trailing = make_step(5, PlannedStepGate::NoCommandExecution, None);
+
+        let plan = make_plan(1, vec![safe_multi, no_cmd, blocked, mixed, trailing], 20);
+        let once = expand_multi_command_approval_steps(plan);
+        assert_eq!(once.steps.len(), 7);
+        assert_eq!(once.step_limit.actual_steps, 7);
+        assert!(!once.step_limit.exceeded);
+        let indices: Vec<u32> = once.steps.iter().map(|s| s.step_index).collect();
+        assert_eq!(indices, vec![1, 2, 3, 4, 5, 6, 7]);
+        // Non-targets untouched
+        assert_eq!(once.steps[0].evaluated_commands.len(), 2);
+        assert_eq!(once.steps[0].gate, PlannedStepGate::AllowedAgentSafe);
+        assert_eq!(once.steps[2].evaluated_commands.len(), 2);
+        assert_eq!(once.steps[2].gate, PlannedStepGate::BlockedByPolicy);
+        // Mixed split in order with per-command gate derivation
+        assert_eq!(once.steps[3].gate, PlannedStepGate::AllowedAgentSafe);
+        assert_eq!(once.steps[3].evaluated_commands[0].raw_command, "pwd");
+        assert_eq!(
+            once.steps[4].gate,
+            PlannedStepGate::RequiresApprovalNotExecuted
+        );
+        assert_eq!(
+            once.steps[4].evaluated_commands[0].raw_command,
+            "printf FIRST"
+        );
+        assert_eq!(
+            once.steps[5].gate,
+            PlannedStepGate::RequiresApprovalNotExecuted
+        );
+        assert_eq!(
+            once.steps[5].evaluated_commands[0].raw_command,
+            "printf SECOND"
+        );
+        // Idempotent
+        let twice = expand_multi_command_approval_steps(once.clone());
+        assert_eq!(twice, once);
+
+        // 3. Pre-split step_limit = 20 with 1 expanded step (21 after split) adopts cleanly
+        let mut steps_20: Vec<PlannedStep> = (1..=19)
+            .map(|i| make_step(i, PlannedStepGate::NoCommandExecution, None))
+            .collect();
+        let mut step_20 = make_step(20, PlannedStepGate::RequiresApprovalNotExecuted, None);
+        step_20.evaluated_commands = vec![review_a, review_b];
+        steps_20.push(step_20);
+        let plan_20 = make_plan(1, steps_20, 20);
+
+        let mut run = AgentRun::new_default("run-expand-limit", "sess-1").unwrap();
+        run.transition(
+            AgentRunState::Planning,
+            RunTransitionReason::PlanningStarted,
+            1,
+        )
+        .unwrap();
+        let mut mgr = ManagedTaskPlan::new();
+        mgr.adopt_plan(&run, plan_20).unwrap();
+        let active = mgr.active_plan().unwrap();
+        assert_eq!(active.steps.len(), 21);
+        assert_eq!(active.step_limit.actual_steps, 21);
+        assert!(!active.step_limit.exceeded);
+        assert_eq!(active.step_limit.max_steps, 20);
+    }
+
+    #[test]
+    fn replan_adoption_expands_multi_command_approval_step_after_terminal_prefix() {
+        use crate::agent::types::evaluate_phase4_command_gate;
+
+        let mut run = AgentRun::new_default("run-expand-replan", "sess-1").unwrap();
+        run.transition(
+            AgentRunState::Planning,
+            RunTransitionReason::PlanningStarted,
+            1,
+        )
+        .unwrap();
+        let mut mgr = ManagedTaskPlan::new();
+        let rev1 = make_plan(
+            1,
+            vec![make_step(1, PlannedStepGate::AllowedAgentSafe, None)],
+            20,
+        );
+        mgr.adopt_plan(&run, rev1).unwrap();
+        mgr.apply_planning_transition(&mut run, 2).unwrap();
+        run.record_step_state(1, CommandState::Completed).unwrap();
+        run.record_step_executed().unwrap();
+        run.transition(
+            AgentRunState::Planning,
+            RunTransitionReason::ReplanRequested {
+                new_revision: 2,
+                detail: "replan".to_string(),
+            },
+            3,
+        )
+        .unwrap();
+
+        let mut tail_step = make_step(2, PlannedStepGate::RequiresApprovalNotExecuted, None);
+        tail_step.evaluated_commands = vec![
+            evaluate_phase4_command_gate("printf R1", None),
+            evaluate_phase4_command_gate("printf R2", None),
+        ];
+        let rev2 = make_plan(2, vec![tail_step], 19);
+        mgr.adopt_plan(&run, rev2).unwrap();
+
+        let active = mgr.active_plan().unwrap();
+        let indices: Vec<u32> = active.steps.iter().map(|s| s.step_index).collect();
+        assert_eq!(indices, vec![2, 3]);
+        assert_eq!(
+            active.steps[0].evaluated_commands[0].raw_command,
+            "printf R1"
+        );
+        assert_eq!(
+            active.steps[1].evaluated_commands[0].raw_command,
+            "printf R2"
         );
     }
 }

@@ -571,7 +571,9 @@ pub async fn create_task_plan(
     })
 }
 
-fn classify_step_gate(evaluated: &[EvaluatedAgentCommand]) -> (PlannedStepGate, Option<String>) {
+pub(crate) fn classify_step_gate(
+    evaluated: &[EvaluatedAgentCommand],
+) -> (PlannedStepGate, Option<String>) {
     if evaluated.is_empty() {
         return (PlannedStepGate::NoCommandExecution, None);
     }
