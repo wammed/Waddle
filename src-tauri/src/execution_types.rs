@@ -60,6 +60,13 @@
 //!
 //! 監査語彙の残り 2 値（`awaiting_approval` / `deferred`）は終端結果ではなく進行中／委譲前の状態を表すため、
 //! `TerminationReason` には対応 variant を設けない。
+//!
+//! ## 4. 実行ポリシー 2 層の役割分担（Step 9.2 / D-P9-01）
+//!
+//! | 層 | 入口 | 戻り値 | 対象経路 | 備考 |
+//! | --- | --- | --- | --- | --- |
+//! | 厳格評価（共通実行ポリシー） | `CommandPolicy::evaluate_execution_policy(cmd, ctx)` | `AgentPolicyEvaluation`（`to_policy_decision()` で `PolicyDecision` へ射影） | Agent（Step 9.5）・Pipeline（Step 9.4） | `evaluate_for_agent*` は本入口への後方互換委譲。正規化・TOCTOU ピン留め込み |
+//! | 軽量評価 | `CommandPolicy::evaluate(cmd)` | `CommandPolicyEvaluation`（`PolicyAction`） | PTY 書き込みガード・History パネル再実行確認 | 対話入力向け。厳格評価の最低防御線としても内部利用 |
 
 use crate::command_policy::AgentPolicyAction;
 use serde::{Deserialize, Serialize};

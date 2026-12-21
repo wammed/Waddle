@@ -10,6 +10,7 @@ use crate::agent_review::normalization::{
     verify_path_records_unchanged, AgentNormalizationContext, BoundaryDecision, CwdAnchor,
     NormalizedExecutable, PathNormalizationError, VerifiedPathRecord, WorkspaceAnchor,
 };
+use crate::execution_types::PolicyDecision;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -57,6 +58,16 @@ pub struct AgentPolicyEvaluation {
     pub verified_paths: Vec<VerifiedPathRecord>,
     #[serde(default)]
     pub block_classification: Option<AgentBlockClassification>,
+}
+
+impl AgentPolicyEvaluation {
+    /// Projects the strict evaluation outcome into the Step 9.1 `PolicyDecision` contract type.
+    pub fn to_policy_decision(&self) -> PolicyDecision {
+        PolicyDecision {
+            action: self.action,
+            reason: self.reason.clone(),
+        }
+    }
 }
 
 pub struct CommandPolicy;
@@ -585,12 +596,13 @@ impl CommandPolicy {
     }
 
     /// Evaluates a command for autonomous Agent execution (Phase 1 Step 1.8 core / §8.2 / D-P0-06).
-    /// Before AgentReview (Phase 6) is complete, callers must only execute `AgentSafe` commands.
+    /// Delegates to the Step 9.2 unified strict policy entry point `evaluate_execution_policy`.
     pub fn evaluate_for_agent(cmd: &str, workspace_root: Option<&Path>) -> AgentPolicyEvaluation {
         Self::evaluate_for_agent_with_options(cmd, workspace_root, false)
     }
 
     /// Evaluates a command for autonomous Agent execution with explicit system absolute-path enforcement.
+    /// Delegates to the Step 9.2 unified strict policy entry point `evaluate_execution_policy`.
     pub fn evaluate_for_agent_with_options(
         cmd: &str,
         workspace_root: Option<&Path>,
@@ -600,13 +612,23 @@ impl CommandPolicy {
             workspace_root,
             require_abs_exec_path,
         );
-        Self::evaluate_for_agent_with_context(cmd, &ctx)
+        Self::evaluate_execution_policy(cmd, &ctx)
     }
 
-    /// Evaluates a command using an explicit Step 6.2 `AgentNormalizationContext` (anchored
-    /// workspace `(st_dev, st_ino)`, injectable `PATH` / trusted dirs, and `openat` + `O_NOFOLLOW`
-    /// path normalization).
+    /// Evaluates a command using an explicit Step 6.2 `AgentNormalizationContext`.
+    /// Delegates to the Step 9.2 unified strict policy entry point `evaluate_execution_policy`.
     pub fn evaluate_for_agent_with_context(
+        cmd: &str,
+        ctx: &AgentNormalizationContext<'_>,
+    ) -> AgentPolicyEvaluation {
+        Self::evaluate_execution_policy(cmd, ctx)
+    }
+
+    /// Canonical strict execution policy entry point shared by Agent and Pipeline paths (Step 9.2 / D-P9-01).
+    ///
+    /// Keeps `AgentPolicyEvaluation` as the authoritative return value; callers storing a
+    /// `CommandRequest` may project `(action, reason)` via `AgentPolicyEvaluation::to_policy_decision`.
+    pub fn evaluate_execution_policy(
         cmd: &str,
         ctx: &AgentNormalizationContext<'_>,
     ) -> AgentPolicyEvaluation {
@@ -824,7 +846,7 @@ impl CommandPolicy {
         prior_eval: &AgentPolicyEvaluation,
         ctx: &AgentNormalizationContext<'_>,
     ) -> AgentPolicyEvaluation {
-        let fresh = Self::evaluate_for_agent_with_context(cmd, ctx);
+        let fresh = Self::evaluate_execution_policy(cmd, ctx);
         if fresh.action != AgentPolicyAction::AgentSafe {
             return fresh;
         }
@@ -3025,6 +3047,49 @@ mod tests {
                 "Blocked pipeline '{}' must include block_classification",
                 blocked_pipe
             );
+        }
+    }
+
+    #[test]
+    fn test_step9_2_unified_entry_point_and_policy_decision_projection() {
+        let cases = [
+            "ls -la",
+            "pwd",
+            "cargo test --lib",
+            "rm -rf /",
+            "cat ~/.ssh/id_rsa",
+            "which ls",
+            "",
+        ];
+        for cmd in cases {
+            let ctx = AgentNormalizationContext::from_workspace_path_opt(None, false);
+            let unified = CommandPolicy::evaluate_execution_policy(cmd, &ctx);
+            let legacy_ctx = CommandPolicy::evaluate_for_agent_with_context(cmd, &ctx);
+            let legacy = CommandPolicy::evaluate_for_agent(cmd, None);
+            let gate = crate::agent::types::evaluate_phase4_command_gate(cmd, None);
+
+            assert_eq!(unified.action, legacy_ctx.action, "action mismatch: {cmd}");
+            assert_eq!(unified.reason, legacy_ctx.reason, "reason mismatch: {cmd}");
+            assert_eq!(
+                unified.matched_pattern, legacy_ctx.matched_pattern,
+                "pattern mismatch: {cmd}"
+            );
+            assert_eq!(unified.action, legacy.action, "legacy action: {cmd}");
+            assert_eq!(unified.reason, legacy.reason, "legacy reason: {cmd}");
+            assert_eq!(
+                unified.matched_pattern, legacy.matched_pattern,
+                "legacy pattern: {cmd}"
+            );
+            assert_eq!(unified.action, gate.evaluation.action, "gate action: {cmd}");
+            assert_eq!(unified.reason, gate.evaluation.reason, "gate reason: {cmd}");
+            assert_eq!(
+                unified.matched_pattern, gate.evaluation.matched_pattern,
+                "gate pattern: {cmd}"
+            );
+
+            let decision = unified.to_policy_decision();
+            assert_eq!(decision.action, unified.action);
+            assert_eq!(decision.reason, unified.reason);
         }
     }
 }

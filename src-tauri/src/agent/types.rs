@@ -197,7 +197,7 @@ impl AgentSafeCommand {
         cmd: &str,
         ctx: &AgentNormalizationContext<'_>,
     ) -> Result<Self, Box<EvaluatedAgentCommand>> {
-        let evaluation = CommandPolicy::evaluate_for_agent_with_context(cmd, ctx);
+        let evaluation = CommandPolicy::evaluate_execution_policy(cmd, ctx);
         let gate = match evaluation.action {
             AgentPolicyAction::AgentSafe => Phase4ExecutionGate::AllowedAgentSafe,
             AgentPolicyAction::AgentReview => Phase4ExecutionGate::RequiresApprovalNotExecuted,
@@ -272,7 +272,7 @@ impl EvaluatedAgentCommand {
         {
             return None;
         }
-        let re_evaluated = CommandPolicy::evaluate_for_agent_with_context(&self.raw_command, ctx);
+        let re_evaluated = CommandPolicy::evaluate_execution_policy(&self.raw_command, ctx);
         if re_evaluated.action != AgentPolicyAction::AgentSafe {
             return None;
         }
@@ -311,7 +311,8 @@ pub fn evaluate_phase4_command_gate(
     cmd: &str,
     workspace_root: Option<&Path>,
 ) -> EvaluatedAgentCommand {
-    let evaluation = CommandPolicy::evaluate_for_agent(cmd, workspace_root);
+    let ctx = AgentNormalizationContext::from_workspace_path_opt(workspace_root, false);
+    let evaluation = CommandPolicy::evaluate_execution_policy(cmd, &ctx);
     let gate = match evaluation.action {
         AgentPolicyAction::AgentSafe => Phase4ExecutionGate::AllowedAgentSafe,
         AgentPolicyAction::AgentReview => Phase4ExecutionGate::RequiresApprovalNotExecuted,

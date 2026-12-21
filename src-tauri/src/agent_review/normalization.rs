@@ -1046,95 +1046,233 @@ fn resolve_canonical_trusted_dir(
 }
 
 #[cfg(unix)]
+const MAX_EXEC_SYMLINK_HOPS: usize = 8;
+
+#[cfg(unix)]
+fn normalize_lexical_join(base_dir: &Path, target: &Path) -> PathBuf {
+    use std::path::Component;
+    let joined = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        base_dir.join(target)
+    };
+    let mut out = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(seg) => out.push(seg),
+            Component::Prefix(p) => out.push(p.as_os_str()),
+        }
+    }
+    out
+}
+
+#[cfg(unix)]
+fn is_safe_intermediate_hop_dir(dir_id: &EntityIdentity, euid: u32) -> bool {
+    (dir_id.mode & 0o002) == 0 && (euid == 0 || dir_id.uid != euid)
+}
+
+#[cfg(unix)]
+fn open_safe_intermediate_hop_dir(dir: &Path) -> Result<(PathBuf, OwnedFd), String> {
+    for ancestor in dir.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        if let Ok(ameta) = std::fs::symlink_metadata(ancestor) {
+            if !ameta.file_type().is_symlink() && is_world_writable_unsticky_mode(ameta.mode()) {
+                return Err(format!(
+                    "Symlink hop ancestor '{}' is world-writable without sticky bit",
+                    ancestor.display()
+                ));
+            }
+        }
+    }
+    let dir_fd = open_dir_nofollow(dir).map_err(|e| {
+        format!(
+            "Failed to open symlink hop dir '{}' with O_NOFOLLOW: {}",
+            dir.display(),
+            e
+        )
+    })?;
+    let dir_id = fstat_identity(&dir_fd)
+        .map_err(|e| format!("Failed to fstat symlink hop dir '{}': {}", dir.display(), e))?;
+    let euid = unsafe { libc::geteuid() } as u32;
+    if !is_safe_intermediate_hop_dir(&dir_id, euid) {
+        return Err(format!(
+            "Symlink hop dir '{}' is writable or owned by current non-root user",
+            dir.display()
+        ));
+    }
+    Ok((dir.to_path_buf(), dir_fd))
+}
+
+#[cfg(unix)]
 fn inspect_trusted_binary_in_dir(
     dir: &Path,
     bin_name: &str,
     trusted_dirs: &[PathBuf],
 ) -> Result<(PathBuf, EntityIdentity), ExecutableNormalizationError> {
-    let (resolved_dir, dir_fd) =
-        resolve_canonical_trusted_dir(dir, trusted_dirs).map_err(|reason| {
-            ExecutableNormalizationError::UntrustedExecutablePath {
-                raw_token: dir.join(bin_name).to_string_lossy().to_string(),
-                resolved_path: Some(dir.join(bin_name)),
-                reason,
-            }
-        })?;
+    let initial_candidate = dir.join(bin_name);
+    let mut current_dir = dir.to_path_buf();
+    let mut current_name = std::ffi::OsString::from(bin_name);
+    let mut hops = 0usize;
 
-    let exec_fd = openat_entry_nofollow(&dir_fd, OsStr::new(bin_name)).map_err(|e| {
-        let candidate = resolved_dir.join(bin_name);
-        if e.raw_os_error() == Some(libc::ELOOP) {
-            ExecutableNormalizationError::SymlinkExecutable {
-                path: candidate.clone(),
-                reason: format!(
-                    "Executable '{}' is a symbolic link and cannot be trusted for AgentSafe",
-                    candidate.display()
-                ),
-            }
+    loop {
+        let in_trusted_dir = is_trusted_dir_match(&current_dir, trusted_dirs);
+        let (resolved_dir, dir_fd) = if in_trusted_dir {
+            resolve_canonical_trusted_dir(&current_dir, trusted_dirs).map_err(|reason| {
+                ExecutableNormalizationError::UntrustedExecutablePath {
+                    raw_token: initial_candidate.to_string_lossy().to_string(),
+                    resolved_path: Some(current_dir.join(&current_name)),
+                    reason,
+                }
+            })?
         } else {
+            // An intermediate hop outside trusted_dirs (e.g. Debian/Ubuntu /etc/alternatives/which)
+            // may only be traversed if its directory is non-world-writable and not owned by non-root euid.
+            // Final regular files outside trusted_dirs are always rejected below.
+            open_safe_intermediate_hop_dir(&current_dir).map_err(|reason| {
+                ExecutableNormalizationError::SymlinkExecutable {
+                    path: initial_candidate.clone(),
+                    reason: format!(
+                        "Executable symlink '{}' traverses unsafe directory: {}",
+                        initial_candidate.display(),
+                        reason
+                    ),
+                }
+            })?
+        };
+
+        let candidate = resolved_dir.join(&current_name);
+        let follow_symlink = |hops: &mut usize,
+                              current_dir: &mut PathBuf,
+                              current_name: &mut std::ffi::OsString| {
+            if *hops >= MAX_EXEC_SYMLINK_HOPS {
+                return Err(ExecutableNormalizationError::SymlinkExecutable {
+                    path: initial_candidate.clone(),
+                    reason: format!(
+                        "Executable symlink '{}' exceeded max hop limit ({})",
+                        initial_candidate.display(),
+                        MAX_EXEC_SYMLINK_HOPS
+                    ),
+                });
+            }
+            let raw_target = std::fs::read_link(&candidate).map_err(|re| {
+                ExecutableNormalizationError::SymlinkExecutable {
+                    path: initial_candidate.clone(),
+                    reason: format!(
+                        "Failed to read executable symlink '{}': {}",
+                        candidate.display(),
+                        re
+                    ),
+                }
+            })?;
+            let next_path = normalize_lexical_join(&resolved_dir, &raw_target);
+            let (Some(next_parent), Some(next_name)) = (next_path.parent(), next_path.file_name())
+            else {
+                return Err(ExecutableNormalizationError::SymlinkExecutable {
+                    path: initial_candidate.clone(),
+                    reason: format!(
+                        "Executable symlink '{}' resolves to invalid path '{}'",
+                        initial_candidate.display(),
+                        next_path.display()
+                    ),
+                });
+            };
+            *current_dir = next_parent.to_path_buf();
+            *current_name = next_name.to_os_string();
+            *hops += 1;
+            Ok(())
+        };
+
+        let exec_fd = match openat_entry_nofollow(&dir_fd, &current_name) {
+            Ok(fd) => fd,
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                follow_symlink(&mut hops, &mut current_dir, &mut current_name)?;
+                continue;
+            }
+            Err(e) => {
+                let err = if hops > 0 {
+                    ExecutableNormalizationError::SymlinkExecutable {
+                        path: initial_candidate.clone(),
+                        reason: format!(
+                            "Executable symlink '{}' target '{}' cannot be opened safely with O_NOFOLLOW: {}",
+                            initial_candidate.display(),
+                            candidate.display(),
+                            e
+                        ),
+                    }
+                } else {
+                    ExecutableNormalizationError::UntrustedExecutablePath {
+                        raw_token: candidate.to_string_lossy().to_string(),
+                        resolved_path: Some(candidate.clone()),
+                        reason: format!(
+                            "Executable '{}' cannot be opened safely with O_NOFOLLOW: {}",
+                            candidate.display(),
+                            e
+                        ),
+                    }
+                };
+                return Err(err);
+            }
+        };
+
+        let id = fstat_identity(&exec_fd).map_err(|e| {
             ExecutableNormalizationError::UntrustedExecutablePath {
                 raw_token: candidate.to_string_lossy().to_string(),
                 resolved_path: Some(candidate.clone()),
-                reason: format!(
-                    "Executable '{}' cannot be opened safely with O_NOFOLLOW: {}",
-                    candidate.display(),
-                    e
-                ),
+                reason: format!("Failed to fstat executable: {}", e),
             }
+        })?;
+
+        let fmt = id.mode & libc::S_IFMT;
+        if fmt == libc::S_IFLNK {
+            // On Linux, `openat(O_PATH | O_NOFOLLOW)` returns an fd for the symlink itself instead of `ELOOP`.
+            follow_symlink(&mut hops, &mut current_dir, &mut current_name)?;
+            continue;
         }
-    })?;
-
-    let id = fstat_identity(&exec_fd).map_err(|e| {
-        ExecutableNormalizationError::UntrustedExecutablePath {
-            raw_token: resolved_dir.join(bin_name).to_string_lossy().to_string(),
-            resolved_path: Some(resolved_dir.join(bin_name)),
-            reason: format!("Failed to fstat executable: {}", e),
+        if !in_trusted_dir {
+            return Err(ExecutableNormalizationError::SymlinkExecutable {
+                path: initial_candidate.clone(),
+                reason: format!(
+                    "Executable symlink '{}' resolves outside trusted system directories to '{}'",
+                    initial_candidate.display(),
+                    candidate.display()
+                ),
+            });
         }
-    })?;
+        let is_reg = fmt == libc::S_IFREG;
+        if !is_reg {
+            return Err(ExecutableNormalizationError::UntrustedExecutablePath {
+                raw_token: candidate.to_string_lossy().to_string(),
+                resolved_path: Some(candidate.clone()),
+                reason: format!("Executable '{}' is not a regular file", candidate.display()),
+            });
+        }
+        if (id.mode & 0o111) == 0 {
+            return Err(ExecutableNormalizationError::UntrustedExecutablePath {
+                raw_token: candidate.to_string_lossy().to_string(),
+                resolved_path: Some(candidate.clone()),
+                reason: format!(
+                    "Executable '{}' does not have execute permissions",
+                    candidate.display()
+                ),
+            });
+        }
+        if (id.mode & 0o002) != 0 {
+            return Err(ExecutableNormalizationError::UntrustedExecutablePath {
+                raw_token: candidate.to_string_lossy().to_string(),
+                resolved_path: Some(candidate.clone()),
+                reason: format!("Executable '{}' is world-writable", candidate.display()),
+            });
+        }
 
-    let fmt = id.mode & libc::S_IFMT;
-    if fmt == libc::S_IFLNK {
-        let candidate = resolved_dir.join(bin_name);
-        return Err(ExecutableNormalizationError::SymlinkExecutable {
-            path: candidate.clone(),
-            reason: format!(
-                "Executable '{}' is a symbolic link and cannot be trusted for AgentSafe",
-                candidate.display()
-            ),
-        });
+        return Ok((candidate, id));
     }
-    let is_reg = fmt == libc::S_IFREG;
-    if !is_reg {
-        return Err(ExecutableNormalizationError::UntrustedExecutablePath {
-            raw_token: resolved_dir.join(bin_name).to_string_lossy().to_string(),
-            resolved_path: Some(resolved_dir.join(bin_name)),
-            reason: format!(
-                "Executable '{}' is not a regular file",
-                resolved_dir.join(bin_name).display()
-            ),
-        });
-    }
-    if (id.mode & 0o111) == 0 {
-        return Err(ExecutableNormalizationError::UntrustedExecutablePath {
-            raw_token: resolved_dir.join(bin_name).to_string_lossy().to_string(),
-            resolved_path: Some(resolved_dir.join(bin_name)),
-            reason: format!(
-                "Executable '{}' does not have execute permissions",
-                resolved_dir.join(bin_name).display()
-            ),
-        });
-    }
-    if (id.mode & 0o002) != 0 {
-        return Err(ExecutableNormalizationError::UntrustedExecutablePath {
-            raw_token: resolved_dir.join(bin_name).to_string_lossy().to_string(),
-            resolved_path: Some(resolved_dir.join(bin_name)),
-            reason: format!(
-                "Executable '{}' is world-writable",
-                resolved_dir.join(bin_name).display()
-            ),
-        });
-    }
-
-    Ok((resolved_dir.join(bin_name), id))
 }
 
 #[cfg(unix)]
@@ -3575,6 +3713,122 @@ mod tests {
         )
         .unwrap_err();
         assert!(err_escape.contains("EACCES"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_step9_2_trusted_symlink_chain_and_hop_safety() {
+        let base =
+            std::env::temp_dir().join(format!("waddle_s92_sym_{}", uuid::Uuid::new_v4().simple()));
+        let sys_bin = base.join("sys_bin");
+        let outside = base.join("outside");
+        let hop_dir = base.join("alt_hop");
+        make_dir_0755(&base);
+        make_dir_0755(&sys_bin);
+        make_dir_0755(&outside);
+        make_dir_0755(&hop_dir);
+
+        let which_real = sys_bin.join("which.debianutils");
+        let ls_real = sys_bin.join("ls");
+        let evil_real = outside.join("which.evil");
+        make_exec_file(&which_real, "#!/bin/sh\necho which_ok\n");
+        make_exec_file(&ls_real, "#!/bin/sh\necho ls_ok\n");
+        make_exec_file(&evil_real, "#!/bin/sh\necho evil\n");
+
+        let cfg = ExecutableResolutionConfig::with_overrides(
+            vec![sys_bin.clone()],
+            Some(sys_bin.to_string_lossy().to_string()),
+            false,
+        );
+        let ctx = AgentNormalizationContext {
+            workspace_anchor: None,
+            workspace_root: None,
+            cwd_anchor: None,
+            cwd: None,
+            exec_config: cfg.clone(),
+        };
+
+        // 1. Direct check of intermediate hop dir safety helper (simulates root-owned /etc/alternatives)
+        let root_0755 = EntityIdentity {
+            dev: 1,
+            ino: 1,
+            size: 0,
+            mtime_sec: 0,
+            mtime_nsec: 0,
+            mode: 0o040755,
+            uid: 0,
+        };
+        let root_0777 = EntityIdentity {
+            mode: 0o040777,
+            ..root_0755
+        };
+        let user_0755 = EntityIdentity {
+            uid: 1000,
+            ..root_0755
+        };
+        assert!(is_safe_intermediate_hop_dir(&root_0755, 1000));
+        assert!(!is_safe_intermediate_hop_dir(&root_0777, 1000));
+        assert!(!is_safe_intermediate_hop_dir(&user_0755, 1000));
+        assert!(is_safe_intermediate_hop_dir(&user_0755, 0));
+
+        // 2. Trusted-dir symlink -> trusted regular file: AgentSafe, pinned to final regular file path
+        let which_link = sys_bin.join("which");
+        std::os::unix::fs::symlink("which.debianutils", &which_link).unwrap();
+        let ok_eval = CommandPolicy::evaluate_execution_policy("which ls", &ctx);
+        assert_eq!(ok_eval.action, AgentPolicyAction::AgentSafe, "{ok_eval:?}");
+        let pinned_exec = ok_eval.normalized_executable.as_ref().unwrap();
+        assert_eq!(pinned_exec.resolved_path, which_real);
+        assert_eq!(
+            ok_eval.normalized_command.as_deref(),
+            Some(format!("{} ls", which_real.display()).as_str())
+        );
+
+        // 3. Repointing symlink to another trusted regular file triggers TOCTOU mismatch
+        std::fs::remove_file(&which_link).unwrap();
+        std::os::unix::fs::symlink(&ls_real, &which_link).unwrap();
+        assert!(matches!(
+            verify_executable_unchanged(pinned_exec, AGENT_SAFE_INITIAL_ALLOWLIST, &cfg),
+            Err(ExecutableNormalizationError::ExecutableToctouMismatch {
+                pattern: "exec_toctou_mismatch",
+                ..
+            })
+        ));
+
+        // 4. Symlink pointing outside trusted_dirs remains AgentReview (symlink_executable)
+        std::fs::remove_file(&which_link).unwrap();
+        std::os::unix::fs::symlink(&evil_real, &which_link).unwrap();
+        let ext_eval = CommandPolicy::evaluate_execution_policy("which ls", &ctx);
+        assert_eq!(ext_eval.action, AgentPolicyAction::AgentReview);
+        assert_eq!(
+            ext_eval.matched_pattern.as_deref(),
+            Some("symlink_executable")
+        );
+
+        // 5. Symlink traversing an untrusted writable/user-owned intermediate dir remains AgentReview
+        let hop_link = hop_dir.join("which");
+        std::os::unix::fs::symlink(&which_real, &hop_link).unwrap();
+        std::fs::remove_file(&which_link).unwrap();
+        std::os::unix::fs::symlink(&hop_link, &which_link).unwrap();
+        let hop_eval = CommandPolicy::evaluate_execution_policy("which ls", &ctx);
+        assert_eq!(hop_eval.action, AgentPolicyAction::AgentReview);
+        assert_eq!(
+            hop_eval.matched_pattern.as_deref(),
+            Some("symlink_executable")
+        );
+
+        // 6. Symlink loop exceeds hop limit and remains AgentReview
+        let loop_b = sys_bin.join("which_b");
+        std::fs::remove_file(&which_link).unwrap();
+        std::os::unix::fs::symlink(&loop_b, &which_link).unwrap();
+        std::os::unix::fs::symlink(&which_link, &loop_b).unwrap();
+        let loop_eval = CommandPolicy::evaluate_execution_policy("which ls", &ctx);
+        assert_eq!(loop_eval.action, AgentPolicyAction::AgentReview);
+        assert_eq!(
+            loop_eval.matched_pattern.as_deref(),
+            Some("symlink_executable")
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }
