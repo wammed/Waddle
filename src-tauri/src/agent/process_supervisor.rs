@@ -798,6 +798,9 @@ fn build_command_result(
         output_masked: sanitized.text,
         output_truncated: sanitized.truncated || capture_truncated,
         duration_ms,
+        started_at_ms: None,
+        finished_at_ms: None,
+        termination_reason: None,
     }
 }
 

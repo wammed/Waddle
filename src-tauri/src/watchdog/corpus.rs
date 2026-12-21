@@ -153,6 +153,9 @@ fn engine_event(
         raw_command: command.to_string(),
         cwd: "/workspace/waddle".to_string(),
         approval_ticket_id: None,
+        policy_decision: None,
+        approval_request_id: None,
+        pipeline_segments: None,
     };
     let res = CommandResult {
         request_id: format!("req_{id}"),
@@ -163,6 +166,9 @@ fn engine_event(
         output_masked: output.to_string(),
         output_truncated: false,
         duration_ms: Some(25),
+        started_at_ms: None,
+        finished_at_ms: None,
+        termination_reason: None,
     };
     WatchdogCommandEvent::from_execution_engine(&req, &res, 1_765_900_000_100)
 }

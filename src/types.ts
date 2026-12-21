@@ -375,6 +375,23 @@ export type TerminalEventKind =
   | 'shell_fallback'
   | 'process_exit';
 
+export interface PolicyDecision {
+  action: AgentPolicyAction;
+  reason: string;
+}
+
+export type TerminationReason =
+  | 'approval_denied'
+  | 'approval_expired'
+  | 'blocked_by_policy'
+  | 'cancelled_by_user'
+  | 'step_timeout'
+  | 'limit_reached'
+  | 'shell_exited_unexpectedly'
+  | 'non_zero_exit'
+  | 'execution_error'
+  | 'measurement_unknown';
+
 export interface CommandRequest {
   request_id: string;
   source: ExecutionSource;
@@ -385,6 +402,9 @@ export interface CommandRequest {
   raw_command: string;
   cwd: string;
   approval_ticket_id?: string | null;
+  policy_decision?: PolicyDecision | null;
+  approval_request_id?: string | null;
+  pipeline_segments?: string[] | null;
 }
 
 export interface CommandResult {
@@ -396,6 +416,9 @@ export interface CommandResult {
   output_masked: string;
   output_truncated: boolean;
   duration_ms?: number | null;
+  started_at_ms?: number | null;
+  finished_at_ms?: number | null;
+  termination_reason?: TerminationReason | null;
 }
 
 export interface ExecutionRecord {

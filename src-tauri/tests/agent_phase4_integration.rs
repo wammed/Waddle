@@ -201,6 +201,9 @@ impl AgentSafeCommandExecutor for MockE2eSafeExecutor {
                 ),
                 output_truncated: false,
                 duration_ms: Some(5),
+                started_at_ms: None,
+                finished_at_ms: None,
+                termination_reason: None,
             })
         })
     }

@@ -580,6 +580,9 @@ mod tests {
             raw_command: format!("OPENAI_API_KEY={} cargo test", fake_api_key),
             cwd: "/home/user/repo".to_string(),
             approval_ticket_id: Some("ticket-1".to_string()),
+            policy_decision: None,
+            approval_request_id: None,
+            pipeline_segments: None,
         };
         let res = CommandResult {
             request_id: "req-99".to_string(),
@@ -590,6 +593,9 @@ mod tests {
             output_masked: "Segmentation fault (core dumped)".to_string(),
             output_truncated: false,
             duration_ms: Some(45),
+            started_at_ms: None,
+            finished_at_ms: None,
+            termination_reason: None,
         };
 
         let event = WatchdogCommandEvent::from_execution_engine(&req, &res, 5000);

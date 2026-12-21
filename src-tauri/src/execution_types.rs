@@ -1,3 +1,67 @@
+//! 共通実行要求・結果・履歴契約（Step 2.1 / Step 9.1 確定）。
+//!
+//! 本 Step（9.1）では `CommandRequest` / `CommandResult` の最終形式のみを確定し、
+//! 実行経路への配線変更は Step 9.3 / 9.5 で行う。既存名・`CommandState`・監査語彙 8 値・
+//! DB スキーマはいずれも変更しない。
+//!
+//! ## 1. `CommandRequest` フィールド充足規則（経路 × フィールド）
+//!
+//! | フィールド | `User` | `Pipeline` | `Agent` | 備考 |
+//! | --- | --- | --- | --- | --- |
+//! | `request_id` | 必須 | 必須 | 必須 | 要求単位の一意 ID |
+//! | `source` | `user` | `pipeline` | `agent` | `ExecutionSource` |
+//! | `session_id` | 必須 | 必須 | 必須 | PTY セッション ID |
+//! | `pane_id` | 必須 | 必須 | 必須 | 実行対象ペイン ID |
+//! | `run_id` | `None` | `None` | 必須 | Agent Run に属する場合のみ設定 |
+//! | `step_index` | `None` | `None` | 必須 | Agent Run のステップ番号 |
+//! | `raw_command` | 必須 | 必須（合成後） | 必須 | 実行対象の生コマンド文字列 |
+//! | `cwd` | 必須 | 必須 | 必須 | 実行ディレクトリ |
+//! | `policy_decision` | 任意（`None` 可） | 必須（Step 9.4 全体評価後） | 必須（Step 9.2 評価後） | `AgentPolicyAction`（3値）＋理由 |
+//! | `approval_request_id` | `None` | `AgentReview` 時必須 | `AgentReview` 時必須 | 承認リクエスト自体の ID（`ApprovalRequest::approval_id`） |
+//! | `approval_ticket_id` | `None` | 承認済み実行時必須 | 承認済み実行時必須 | 承認後に Rust が発行する単回実行チケット ID |
+//! | `pipeline_segments` | `None` | 必須 | `None` | 合成前の segment 文字列列 |
+//!
+//! **`approval_request_id` と `approval_ticket_id` の役割差**:
+//! - `approval_request_id`: 承認待ち・拒否・期限切れを含む承認ライフサイクル全体の識別子。
+//! - `approval_ticket_id`: 承認完了後に単回ハンドオフを許可する消費チケットの識別子。
+//!   未承認・拒否・期限切れ・`AgentSafe` 実行では `None`。
+//!
+//! ## 2. `CommandResult` フィールド充足規則（経路 × フィールド）
+//!
+//! | フィールド | `User` | `Pipeline` | `Agent` | 備考 |
+//! | --- | --- | --- | --- | --- |
+//! | `request_id` | 必須 | 必須 | 必須 | 対応する `CommandRequest::request_id` |
+//! | `status` | 必須 | 必須 | 必須 | `CommandState`（不整合・未取得時は `unknown`） |
+//! | `exit_code` | 実値 / `None` | 実値 / `None` | 実値 / `None` | 捏造しない（`None` 許容） |
+//! | `trust` | 必須 | 必須 | 必須 | `TrustLevel` |
+//! | `provenance` | 必須 | 必須 | 必須 | `MeasurementProvenance` |
+//! | `output_masked` | 必須 | 必須 | 必須 | マスク済み出力（未実行時は空文字） |
+//! | `output_truncated` | 必須 | 必須 | 必須 | 出力切り詰めフラグ |
+//! | `duration_ms` | 実値 / `None` | 実値 / `None` | 実値 / `None` | 未実行時は `None` |
+//! | `started_at_ms` | 実値 / `None` | 実値 / `None` | 実値 / `None` | 実行開始 epoch ms（未実行時は `None`） |
+//! | `finished_at_ms` | 実値 / `None` | 実値 / `None` | 実値 / `None` | 実行終了 epoch ms（未実行時は `None`） |
+//! | `termination_reason` | 通常完了は `None` | 通常完了は `None` | 通常完了は `None` | 異常終了・キャンセル・未実行理由 |
+//!
+//! ## 3. `TerminationReason` と既存語彙の対応表
+//!
+//! | `TerminationReason` (wire) | 監査語彙 8 値 (`AuditApprovalVocabulary`) | `RunTransitionReason` / 既存状態 | 備考 |
+//! | --- | --- | --- | --- |
+//! | `None`（`status = completed`） | `auto` / `approved` | `NormalCompletion` | 通常完了時は省略 |
+//! | `approval_denied` | `denied` | `ApprovalDenied` | 承認拒否（未実行） |
+//! | `approval_expired` | `timeout` | `Timeout(ApprovalExpired)` | 承認期限切れ（未実行） |
+//! | `blocked_by_policy` | `blocked` | `BlockedByPolicy` | `AgentBlock` 遮断（未実行） |
+//! | `cancelled_by_user` | `denied`（※） | `UserCancelled` / `StoppedUserCancelled` | ※ `from_aggregated_outcome` と整合 |
+//! | `step_timeout` | `timeout` | `Timeout(StepExecution)` / `StoppedStepTimeout` | 実行タイムアウト |
+//! | `limit_reached` | `limit_stopped` | `LimitReached` | ステップ上限・リプラン上限到達 |
+//! | `shell_exited_unexpectedly` | `approved` / `auto`（実行結果） | `ShellExitedUnexpectedly` | 実行中の予期せぬシェル終了 |
+//! | `non_zero_exit` | `approved` / `auto`（実行結果） | `StepFailed`（`CommandState::Failed`） | 非ゼロ終了コード |
+//! | `execution_error` | —（監査行は別記録） | `ExecutionError` / `InternalInconsistency` | 基盤・IPC・内部不整合エラー |
+//! | `measurement_unknown` | `approved` / `auto`（実行結果） | `CommandState::Unknown` | 計測不整合または終了コード未取得 |
+//!
+//! 監査語彙の残り 2 値（`awaiting_approval` / `deferred`）は終端結果ではなく進行中／委譲前の状態を表すため、
+//! `TerminationReason` には対応 variant を設けない。
+
+use crate::command_policy::AgentPolicyAction;
 use serde::{Deserialize, Serialize};
 
 /// 実行要求・実行履歴の投入元（`D-C4` により Watchdog は自律実行を行わないため除外）
@@ -86,7 +150,33 @@ pub enum TerminalEventKind {
     ProcessExit,
 }
 
-/// Execution Engine / Agent / Pipeline 間で共有する実行要求型（Step 0.8 §2.1）
+/// 共通実行要求に保持するポリシー判定結果（Step 9.1 / D-P9-01）。
+/// 判定区分は既存の `AgentPolicyAction`（`AgentSafe` / `AgentReview` / `AgentBlock`）をそのまま利用する。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyDecision {
+    pub action: AgentPolicyAction,
+    pub reason: String,
+}
+
+/// コマンド単位の終了・未実行理由（Step 9.1）。
+/// `CommandState`（実行状態）は変更せず、未実行の結末・キャンセル・失敗・中断理由をここで表現する。
+/// 通常完了（`CommandState::Completed`）の場合は `None` とする。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminationReason {
+    ApprovalDenied,
+    ApprovalExpired,
+    BlockedByPolicy,
+    CancelledByUser,
+    StepTimeout,
+    LimitReached,
+    ShellExitedUnexpectedly,
+    NonZeroExit,
+    ExecutionError,
+    MeasurementUnknown,
+}
+
+/// Execution Engine / Agent / Pipeline 間で共有する実行要求型（Step 0.8 §2.1 / Step 9.1）
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandRequest {
     pub request_id: String,
@@ -98,9 +188,18 @@ pub struct CommandRequest {
     pub raw_command: String,
     pub cwd: String,
     pub approval_ticket_id: Option<String>,
+    /// ポリシー評価結果（区分＋理由）。後方互換のため既定 `None`。
+    #[serde(default)]
+    pub policy_decision: Option<PolicyDecision>,
+    /// 承認リクエスト自体の ID（`ApprovalRequest::approval_id`）。`approval_ticket_id` とは別概念。
+    #[serde(default)]
+    pub approval_request_id: Option<String>,
+    /// Pipeline 経路における合成前の segment 文字列列。Pipeline 経路以外では `None`。
+    #[serde(default)]
+    pub pipeline_segments: Option<Vec<String>>,
 }
 
-/// Execution Engine / Agent / Pipeline / Watchdog 間で共有する実行結果型（Step 0.8 §2.1）
+/// Execution Engine / Agent / Pipeline / Watchdog 間で共有する実行結果型（Step 0.8 §2.1 / Step 9.1）
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandResult {
     pub request_id: String,
@@ -111,6 +210,15 @@ pub struct CommandResult {
     pub output_masked: String,
     pub output_truncated: bool,
     pub duration_ms: Option<u64>,
+    /// 実行開始時刻（epoch ms）。未実行・未計測時は `None`。
+    #[serde(default)]
+    pub started_at_ms: Option<i64>,
+    /// 実行終了時刻（epoch ms）。未実行・未計測時は `None`。
+    #[serde(default)]
+    pub finished_at_ms: Option<i64>,
+    /// 終了・未実行理由。通常完了（`CommandState::Completed`）時は `None`。
+    #[serde(default)]
+    pub termination_reason: Option<TerminationReason>,
 }
 
 /// `ExecutionRecord::finalize` へ渡す確定情報
@@ -354,6 +462,9 @@ mod tests {
             raw_command: "/usr/bin/ls -la".to_string(),
             cwd: "/tmp".to_string(),
             approval_ticket_id: None,
+            policy_decision: None,
+            approval_request_id: None,
+            pipeline_segments: None,
         };
         let req_json = serde_json::to_string(&req).unwrap();
         let req_back: CommandRequest = serde_json::from_str(&req_json).unwrap();
@@ -368,6 +479,9 @@ mod tests {
             output_masked: "ok".to_string(),
             output_truncated: false,
             duration_ms: Some(12),
+            started_at_ms: None,
+            finished_at_ms: None,
+            termination_reason: None,
         };
         let res_json = serde_json::to_string(&res).unwrap();
         let res_back: CommandResult = serde_json::from_str(&res_json).unwrap();
@@ -389,5 +503,110 @@ mod tests {
         let ev_json = serde_json::to_string(&ev).unwrap();
         let ev_back: TerminalEvent = serde_json::from_str(&ev_json).unwrap();
         assert_eq!(ev_back, ev);
+    }
+
+    #[test]
+    fn test_step9_1_request_result_roundtrip_and_legacy_json_compat() {
+        // 1. Populated Step 9.1 fields roundtrip faithfully
+        let req_full = CommandRequest {
+            request_id: "req-p9-1".to_string(),
+            source: ExecutionSource::Pipeline,
+            session_id: "sess-p9".to_string(),
+            pane_id: "pane-p9".to_string(),
+            run_id: None,
+            step_index: None,
+            raw_command: "cat a.txt | grep foo".to_string(),
+            cwd: "/workspace".to_string(),
+            approval_ticket_id: Some("tkt-1".to_string()),
+            policy_decision: Some(PolicyDecision {
+                action: AgentPolicyAction::AgentReview,
+                reason: "pipeline requires review".to_string(),
+            }),
+            approval_request_id: Some("apr-1".to_string()),
+            pipeline_segments: Some(vec!["cat a.txt".to_string(), "grep foo".to_string()]),
+        };
+        let req_full_json = serde_json::to_string(&req_full).unwrap();
+        assert!(req_full_json.contains("\"action\":\"AgentReview\""));
+        assert!(req_full_json.contains("\"approval_request_id\":\"apr-1\""));
+        assert!(req_full_json.contains("\"pipeline_segments\":[\"cat a.txt\",\"grep foo\"]"));
+        let req_full_back: CommandRequest = serde_json::from_str(&req_full_json).unwrap();
+        assert_eq!(req_full_back, req_full);
+
+        let res_full = CommandResult {
+            request_id: "req-p9-1".to_string(),
+            status: CommandState::Failed,
+            exit_code: None,
+            trust: TrustLevel::Confirmed,
+            provenance: MeasurementProvenance::Manual,
+            output_masked: String::new(),
+            output_truncated: false,
+            duration_ms: None,
+            started_at_ms: Some(1_766_000_000_000),
+            finished_at_ms: Some(1_766_000_000_500),
+            termination_reason: Some(TerminationReason::ApprovalExpired),
+        };
+        let res_full_json = serde_json::to_string(&res_full).unwrap();
+        assert!(res_full_json.contains("\"started_at_ms\":1766000000000"));
+        assert!(res_full_json.contains("\"finished_at_ms\":1766000000500"));
+        assert!(res_full_json.contains("\"termination_reason\":\"approval_expired\""));
+        let res_full_back: CommandResult = serde_json::from_str(&res_full_json).unwrap();
+        assert_eq!(res_full_back, res_full);
+
+        // 2. Legacy JSON without Step 9.1 fields deserializes cleanly with None defaults
+        let legacy_req_json = r#"{
+            "request_id": "req-legacy",
+            "source": "agent",
+            "session_id": "sess-1",
+            "pane_id": "pane-1",
+            "run_id": "run-1",
+            "step_index": 0,
+            "raw_command": "/usr/bin/pwd",
+            "cwd": "/tmp",
+            "approval_ticket_id": null
+        }"#;
+        let legacy_req: CommandRequest = serde_json::from_str(legacy_req_json).unwrap();
+        assert_eq!(legacy_req.policy_decision, None);
+        assert_eq!(legacy_req.approval_request_id, None);
+        assert_eq!(legacy_req.pipeline_segments, None);
+
+        let legacy_res_json = r#"{
+            "request_id": "req-legacy",
+            "status": "completed",
+            "exit_code": 0,
+            "trust": "confirmed",
+            "provenance": "osc",
+            "output_masked": "/tmp",
+            "output_truncated": false,
+            "duration_ms": 5
+        }"#;
+        let legacy_res: CommandResult = serde_json::from_str(legacy_res_json).unwrap();
+        assert_eq!(legacy_res.started_at_ms, None);
+        assert_eq!(legacy_res.finished_at_ms, None);
+        assert_eq!(legacy_res.termination_reason, None);
+
+        // 3. Wire format matches TS union strings for every TerminationReason variant
+        let cases = [
+            (TerminationReason::ApprovalDenied, "\"approval_denied\""),
+            (TerminationReason::ApprovalExpired, "\"approval_expired\""),
+            (TerminationReason::BlockedByPolicy, "\"blocked_by_policy\""),
+            (TerminationReason::CancelledByUser, "\"cancelled_by_user\""),
+            (TerminationReason::StepTimeout, "\"step_timeout\""),
+            (TerminationReason::LimitReached, "\"limit_reached\""),
+            (
+                TerminationReason::ShellExitedUnexpectedly,
+                "\"shell_exited_unexpectedly\"",
+            ),
+            (TerminationReason::NonZeroExit, "\"non_zero_exit\""),
+            (TerminationReason::ExecutionError, "\"execution_error\""),
+            (
+                TerminationReason::MeasurementUnknown,
+                "\"measurement_unknown\"",
+            ),
+        ];
+        for (variant, expected_json) in cases {
+            assert_eq!(serde_json::to_string(&variant).unwrap(), expected_json);
+            let parsed: TerminationReason = serde_json::from_str(expected_json).unwrap();
+            assert_eq!(parsed, variant);
+        }
     }
 }
