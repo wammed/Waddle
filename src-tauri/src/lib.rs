@@ -1893,15 +1893,71 @@ mod step9_4_pipeline_tests {
             let alive = pty.is_session_alive(&info.id).await;
             let lock_holder = pty.session_lock_holder(&info.id).await.ok().flatten();
             let script_exists = bash_script.exists();
-            // Collect /proc diagnostics BEFORE closing the PTY session.
+            // Collect /proc diagnostics BEFORE writing probe or closing the PTY session.
             let proc_diag = collect_proc_diagnostics(info.pid);
+
+            // Diagnostic run #4: write probe via PtyManager::write and observe output for 3s,
+            // then re-read /proc/<pid>/io to compare bash's additional wchar/syscw.
+            let probe_marker = "__WADDLE_DIAG_PROBE__";
+            let probe_cmd = format!("echo {probe_marker}\n");
+            let probe_write_res = pty.write(&info.id, &probe_cmd).await;
+            let probe_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            let mut probe_all = String::new();
+            let mut probe_chunks = 0usize;
+            let mut probe_bytes = 0usize;
+            while let Ok(Some(chunk)) =
+                tokio::time::timeout_at(probe_deadline, diag_rx.recv()).await
+            {
+                probe_chunks += 1;
+                probe_bytes += chunk.len();
+                if probe_all.len() < 4096 {
+                    let rem = 4096 - probe_all.len();
+                    let take = chunk
+                        .char_indices()
+                        .take_while(|(i, c)| i + c.len_utf8() <= rem)
+                        .last()
+                        .map(|(i, c)| i + c.len_utf8())
+                        .unwrap_or(0);
+                    probe_all.push_str(&chunk[..take]);
+                }
+            }
+            let probe_has_marker = probe_all.contains(probe_marker);
+            let probe_has_133a = probe_all.contains("133;A");
+            let probe_has_133b = probe_all.contains("133;B");
+            let probe_preview_end = probe_all
+                .char_indices()
+                .take_while(|(i, c)| i + c.len_utf8() <= 1024)
+                .last()
+                .map(|(i, c)| i + c.len_utf8())
+                .unwrap_or(0);
+            let probe_preview = &probe_all[..probe_preview_end];
+            #[cfg(target_os = "linux")]
+            let io_after = match std::fs::read_to_string(format!("/proc/{}/io", info.pid)) {
+                Ok(io) => io
+                    .lines()
+                    .filter(|line| {
+                        matches!(
+                            line.split(':').next(),
+                            Some("rchar" | "wchar" | "syscr" | "syscw")
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" | "),
+                Err(e) => format!("unavailable({e})"),
+            };
+            #[cfg(not(target_os = "linux"))]
+            let io_after = "unsupported_non_linux".to_string();
+
             let _ = pty.close(&info.id).await;
             panic!(
                 "[diag:{label}] wait_for_shell_prompt failed: err={err:?}, \
                  si_state={:?}, pid={pid}, alive={alive}, lock_holder={lock_holder:?}, \
                  rx_closed={rx_closed}, rx_empty={rx_empty}, script_exists={script_exists}, \
                  spawn_ms={spawn_ms}, wait_ms={wait_ms}, total_ms={total_ms}, \
-                 chunks={chunk_count}, total_bytes={total_bytes}, preview={captured:?}, {proc_diag}",
+                 chunks={chunk_count}, total_bytes={total_bytes}, preview={captured:?}, {proc_diag}, \
+                 probe_write={probe_write_res:?}, probe_chunks={probe_chunks}, probe_bytes={probe_bytes}, \
+                 probe_has_marker={probe_has_marker}, probe_has_133a={probe_has_133a}, probe_has_133b={probe_has_133b}, \
+                 probe_preview={probe_preview:?}, io_after=[{io_after}]",
                 info.shell_integration.state,
                 pid = info.pid,
                 spawn_ms = spawn_elapsed.as_millis(),
