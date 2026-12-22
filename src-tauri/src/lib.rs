@@ -1665,8 +1665,10 @@ mod step9_4_pipeline_tests {
         let supervisor =
             ProcessSupervisor::with_timeouts(Duration::from_secs(10), Duration::from_secs(3));
         let wait_started = std::time::Instant::now();
+        // Diagnostic run #2 (Step 9.4 CI PromptTimeout investigation): extend wait to 60s
+        // to distinguish CI burst delay (>5s) from a permanently stalled shell.
         let wait_res = supervisor
-            .wait_for_shell_prompt(&pty, &info.id, Duration::from_secs(5))
+            .wait_for_shell_prompt(&pty, &info.id, Duration::from_secs(60))
             .await;
         let wait_elapsed = wait_started.elapsed();
         let total_elapsed = spawn_started.elapsed();
