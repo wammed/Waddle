@@ -1824,6 +1824,66 @@ mod step9_4_pipeline_tests {
         "proc_diagnostics=unsupported_non_linux".to_string()
     }
 
+    async fn probe_shell_vars(
+        pty: &PtyManager,
+        session_id: &str,
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
+    ) -> String {
+        let mut init_buf = String::new();
+        while let Ok(chunk) = rx.try_recv() {
+            if init_buf.len() < 512 {
+                let rem = 512 - init_buf.len();
+                let take = chunk
+                    .char_indices()
+                    .take_while(|(i, c)| i + c.len_utf8() <= rem)
+                    .last()
+                    .map(|(i, c)| i + c.len_utf8())
+                    .unwrap_or(0);
+                init_buf.push_str(&chunk[..take]);
+            }
+        }
+
+        // Send a sacrificial warmup line to absorb first-byte corruption observed in round #4.
+        let warmup_write = pty.write(session_id, "echo __DIAG_WARMUP__\n").await;
+        let warmup_deadline = tokio::time::Instant::now() + Duration::from_millis(400);
+        let mut warmup_buf = String::new();
+        while let Ok(Some(chunk)) = tokio::time::timeout_at(warmup_deadline, rx.recv()).await {
+            if warmup_buf.len() < 512 {
+                let rem = 512 - warmup_buf.len();
+                let take = chunk
+                    .char_indices()
+                    .take_while(|(i, c)| i + c.len_utf8() <= rem)
+                    .last()
+                    .map(|(i, c)| i + c.len_utf8())
+                    .unwrap_or(0);
+                warmup_buf.push_str(&chunk[..take]);
+            }
+        }
+
+        let cmd = "printf '__D_START__\\n'; declare -p PS1 PROMPT_COMMAND PS0 2>&1; printf '__D_HAS_A='; [[ \"${PS1:-}\" == *\"133;A\"* ]] && echo yes || echo no; printf '__D_HAS_B='; [[ \"${PS1:-}\" == *\"133;B\"* ]] && echo yes || echo no; printf '__D_END__\\n'\n";
+        let cmd_write = pty.write(session_id, cmd).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let mut out = String::new();
+        while let Ok(Some(chunk)) = tokio::time::timeout_at(deadline, rx.recv()).await {
+            if out.len() < 4096 {
+                let rem = 4096 - out.len();
+                let take = chunk
+                    .char_indices()
+                    .take_while(|(i, c)| i + c.len_utf8() <= rem)
+                    .last()
+                    .map(|(i, c)| i + c.len_utf8())
+                    .unwrap_or(0);
+                out.push_str(&chunk[..take]);
+            }
+            if out.contains("__D_END__\r\n") || out.contains("__D_END__\n") {
+                break;
+            }
+        }
+        format!(
+            "warmup_write={warmup_write:?} cmd_write={cmd_write:?} init={init_buf:?} warmup={warmup_buf:?} out={out:?}"
+        )
+    }
+
     async fn setup_bash_pty(ws: &TempDir, label: &str) -> (PtyManager, String, ProcessSupervisor) {
         let pty = PtyManager::new();
         let si_mgr = ShellIntegrationManager::with_base_dir(ws.0.join("shell-integration"));
@@ -1896,57 +1956,48 @@ mod step9_4_pipeline_tests {
             // Collect /proc diagnostics BEFORE writing probe or closing the PTY session.
             let proc_diag = collect_proc_diagnostics(info.pid);
 
-            // Diagnostic run #4: write probe via PtyManager::write and observe output for 3s,
-            // then re-read /proc/<pid>/io to compare bash's additional wchar/syscw.
-            let probe_marker = "__WADDLE_DIAG_PROBE__";
-            let probe_cmd = format!("echo {probe_marker}\n");
-            let probe_write_res = pty.write(&info.id, &probe_cmd).await;
-            let probe_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-            let mut probe_all = String::new();
-            let mut probe_chunks = 0usize;
-            let mut probe_bytes = 0usize;
-            while let Ok(Some(chunk)) =
-                tokio::time::timeout_at(probe_deadline, diag_rx.recv()).await
-            {
-                probe_chunks += 1;
-                probe_bytes += chunk.len();
-                if probe_all.len() < 4096 {
-                    let rem = 4096 - probe_all.len();
-                    let take = chunk
-                        .char_indices()
-                        .take_while(|(i, c)| i + c.len_utf8() <= rem)
-                        .last()
-                        .map(|(i, c)| i + c.len_utf8())
-                        .unwrap_or(0);
-                    probe_all.push_str(&chunk[..take]);
-                }
-            }
-            let probe_has_marker = probe_all.contains(probe_marker);
-            let probe_has_133a = probe_all.contains("133;A");
-            let probe_has_133b = probe_all.contains("133;B");
-            let probe_preview_end = probe_all
-                .char_indices()
-                .take_while(|(i, c)| i + c.len_utf8() <= 1024)
-                .last()
-                .map(|(i, c)| i + c.len_utf8())
-                .unwrap_or(0);
-            let probe_preview = &probe_all[..probe_preview_end];
-            #[cfg(target_os = "linux")]
-            let io_after = match std::fs::read_to_string(format!("/proc/{}/io", info.pid)) {
-                Ok(io) => io
-                    .lines()
-                    .filter(|line| {
-                        matches!(
-                            line.split(':').next(),
-                            Some("rchar" | "wchar" | "syscr" | "syscw")
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" | "),
-                Err(e) => format!("unavailable({e})"),
-            };
-            #[cfg(not(target_os = "linux"))]
-            let io_after = "unsupported_non_linux".to_string();
+            // Diagnostic run #5: send warmup line (absorbs first-byte corruption) then dump
+            // PS1 / PROMPT_COMMAND / PS0 + explicit 133;A / 133;B substring checks on BOTH
+            // the failing session and a control session created via provision_headless_with_shell_integration.
+            let fail_probe = probe_shell_vars(&pty, &info.id, &mut diag_rx).await;
+
+            // Control session using the passing ExecutionContextRegistry provision path.
+            let ctrl_ws = TempDir::new(&format!("{label}_ctrl"));
+            let ctrl_pty = PtyManager::new();
+            let ctrl_sup =
+                ProcessSupervisor::with_timeouts(Duration::from_secs(10), Duration::from_secs(3));
+            let mut ctrl_contexts = crate::agent::ExecutionContextRegistry::new();
+            let ctrl_run = AgentRun::new_default(format!("run_diag_ctrl_{label}"), "init").unwrap();
+            let ctrl_si_mgr = ShellIntegrationManager::with_base_dir(ctrl_ws.0.join("si"));
+            let ctrl_spawn_started = std::time::Instant::now();
+            let ctrl_ctx = ctrl_contexts
+                .provision_headless_with_shell_integration(
+                    &ctrl_pty,
+                    &ctrl_run,
+                    PtyCreateOptions {
+                        rows: 24,
+                        cols: 80,
+                        cwd: Some(ctrl_ws.0.to_string_lossy().into_owned()),
+                        shell: Some("/bin/bash".to_string()),
+                    },
+                    &ctrl_si_mgr,
+                    shell_integration::ShellIntegrationMode::Auto,
+                    100,
+                )
+                .await
+                .unwrap();
+            let ctrl_spawn_ms = ctrl_spawn_started.elapsed().as_millis();
+            let mut ctrl_rx = ctrl_pty
+                .subscribe_output(&ctrl_ctx.session_id)
+                .await
+                .unwrap();
+            let ctrl_wait_started = std::time::Instant::now();
+            let ctrl_wait_res = ctrl_sup
+                .wait_for_shell_prompt(&ctrl_pty, &ctrl_ctx.session_id, Duration::from_secs(5))
+                .await;
+            let ctrl_wait_ms = ctrl_wait_started.elapsed().as_millis();
+            let ctrl_probe = probe_shell_vars(&ctrl_pty, &ctrl_ctx.session_id, &mut ctrl_rx).await;
+            let _ = ctrl_pty.close(&ctrl_ctx.session_id).await;
 
             let _ = pty.close(&info.id).await;
             panic!(
@@ -1955,9 +2006,8 @@ mod step9_4_pipeline_tests {
                  rx_closed={rx_closed}, rx_empty={rx_empty}, script_exists={script_exists}, \
                  spawn_ms={spawn_ms}, wait_ms={wait_ms}, total_ms={total_ms}, \
                  chunks={chunk_count}, total_bytes={total_bytes}, preview={captured:?}, {proc_diag}, \
-                 probe_write={probe_write_res:?}, probe_chunks={probe_chunks}, probe_bytes={probe_bytes}, \
-                 probe_has_marker={probe_has_marker}, probe_has_133a={probe_has_133a}, probe_has_133b={probe_has_133b}, \
-                 probe_preview={probe_preview:?}, io_after=[{io_after}]",
+                 fail_probe=[{fail_probe}], \
+                 ctrl=[spawn_ms={ctrl_spawn_ms} wait_ms={ctrl_wait_ms} wait_res={ctrl_wait_res:?} probe=[{ctrl_probe}]]",
                 info.shell_integration.state,
                 pid = info.pid,
                 spawn_ms = spawn_elapsed.as_millis(),
