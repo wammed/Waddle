@@ -1242,17 +1242,28 @@ pub(crate) async fn pipeline_submit_approval_impl(
     }
 }
 
+pub(crate) struct PipelineApprovedExecParams<'a> {
+    pub session_id: &'a str,
+    pub pane_id: Option<String>,
+    pub pipeline_run_id: &'a str,
+    pub segments: Vec<String>,
+    pub now_ms: i64,
+}
+
 pub(crate) async fn pipeline_execute_approved_impl(
     pty: &PtyManager,
     supervisor: &agent::ProcessSupervisor,
     approval_registry: &tokio::sync::Mutex<ApprovalRegistry>,
     history_store: &HistoryStore,
-    session_id: &str,
-    pane_id: Option<String>,
-    pipeline_run_id: &str,
-    segments: Vec<String>,
-    now_ms: i64,
+    params: PipelineApprovedExecParams<'_>,
 ) -> Result<CommandResult, String> {
+    let PipelineApprovedExecParams {
+        session_id,
+        pane_id,
+        pipeline_run_id,
+        segments,
+        now_ms,
+    } = params;
     if !pipeline_run_id.starts_with("pipe_") {
         return Err(format!(
             "Invalid pipeline_run_id '{}': must start with 'pipe_'",
@@ -1361,11 +1372,13 @@ async fn pipeline_execute_approved(
         supervisor.as_ref(),
         &state.approval_registry,
         &state.history_store,
-        &session_id,
-        pane_id,
-        &pipeline_run_id,
-        segments,
-        current_epoch_ms(),
+        PipelineApprovedExecParams {
+            session_id: &session_id,
+            pane_id,
+            pipeline_run_id: &pipeline_run_id,
+            segments,
+            now_ms: current_epoch_ms(),
+        },
     )
     .await
 }
@@ -1627,267 +1640,9 @@ mod step9_4_pipeline_tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
-    fn collect_proc_diagnostics(pid: u32) -> String {
-        let stat_raw = std::fs::read_to_string(format!("/proc/{pid}/stat"));
-        let stat_summary = match stat_raw {
-            Ok(ref s) => {
-                if let (Some(lp), Some(rp)) = (s.find('('), s.rfind(')')) {
-                    let comm = &s[lp + 1..rp];
-                    let fields: Vec<&str> = s[rp + 2..].split_whitespace().collect();
-                    let state = fields.first().copied().unwrap_or("?");
-                    let ppid = fields.get(1).copied().unwrap_or("?");
-                    let pgrp = fields.get(2).copied().unwrap_or("?");
-                    let session = fields.get(3).copied().unwrap_or("?");
-                    let tty_nr = fields.get(4).copied().unwrap_or("?");
-                    let tpgid = fields.get(5).copied().unwrap_or("?");
-                    let fg_match = if pgrp != "?" && tpgid != "?" {
-                        (pgrp == tpgid).to_string()
-                    } else {
-                        "unknown".to_string()
-                    };
-                    format!(
-                        "comm={comm} state={state} ppid={ppid} pgrp={pgrp} session={session} tty_nr={tty_nr} tpgid={tpgid} fg_match={fg_match}"
-                    )
-                } else {
-                    format!("unparseable_stat={s:?}")
-                }
-            }
-            Err(e) => format!("stat_err={e}"),
-        };
-
-        let status_summary = match std::fs::read_to_string(format!("/proc/{pid}/status")) {
-            Ok(status) => status
-                .lines()
-                .filter(|line| {
-                    matches!(
-                        line.split(':').next(),
-                        Some(
-                            "State"
-                                | "SigPnd"
-                                | "ShdPnd"
-                                | "SigBlk"
-                                | "SigIgn"
-                                | "SigCgt"
-                                | "TracerPid"
-                        )
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(" | "),
-            Err(e) => format!("status_err={e}"),
-        };
-
-        let wchan = match std::fs::read_to_string(format!("/proc/{pid}/wchan")) {
-            Ok(w) => w.trim().to_string(),
-            Err(e) => format!("unavailable({e})"),
-        };
-
-        // Scan /proc/*/stat for direct children (works even without CONFIG_PROC_CHILDREN).
-        let mut children = Vec::new();
-        if let Ok(entries) = std::fs::read_dir("/proc") {
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                let Ok(cpid) = name.to_string_lossy().parse::<u32>() else {
-                    continue;
-                };
-                if cpid == pid {
-                    continue;
-                }
-                let Ok(cs) = std::fs::read_to_string(format!("/proc/{cpid}/stat")) else {
-                    continue;
-                };
-                if let (Some(lp), Some(rp)) = (cs.find('('), cs.rfind(')')) {
-                    let ccomm = &cs[lp + 1..rp];
-                    let fields: Vec<&str> = cs[rp + 2..].split_whitespace().collect();
-                    let cstate = fields.first().copied().unwrap_or("?");
-                    let cppid = fields.get(1).and_then(|v| v.parse::<u32>().ok());
-                    if cppid == Some(pid) {
-                        let cwchan = std::fs::read_to_string(format!("/proc/{cpid}/wchan"))
-                            .map(|w| w.trim().to_string())
-                            .unwrap_or_else(|e| format!("err({e})"));
-                        children.push(format!("{cpid}:{cstate}:{ccomm}:wchan={cwchan}"));
-                    }
-                }
-            }
-        }
-        let children_summary = if children.is_empty() {
-            "none".to_string()
-        } else {
-            children.join(", ")
-        };
-
-        let syscall_summary = match std::fs::read_to_string(format!("/proc/{pid}/syscall")) {
-            Ok(raw) => {
-                let trimmed = raw.trim();
-                let parts: Vec<&str> = trimmed.split_whitespace().collect();
-                let decoded = match parts.first().copied() {
-                    Some("7") => {
-                        let nfds = parts.get(2).copied().unwrap_or("?");
-                        let timeout = parts.get(3).copied().unwrap_or("?");
-                        format!(" (x86_64 poll nfds={nfds} timeout_ms={timeout})")
-                    }
-                    Some("271") => {
-                        let nfds = parts.get(2).copied().unwrap_or("?");
-                        let tsp = parts.get(3).copied().unwrap_or("?");
-                        format!(" (x86_64 ppoll nfds={nfds} tsp_ptr={tsp})")
-                    }
-                    Some("270") => {
-                        let nfds = parts.get(1).copied().unwrap_or("?");
-                        let tsp = parts.get(5).copied().unwrap_or("?");
-                        format!(" (x86_64 pselect6 nfds={nfds} tsp_ptr={tsp})")
-                    }
-                    Some("0") => {
-                        let fd = parts.get(1).copied().unwrap_or("?");
-                        let count = parts.get(3).copied().unwrap_or("?");
-                        format!(" (x86_64 read fd={fd} count={count})")
-                    }
-                    _ => String::new(),
-                };
-                format!("{trimmed}{decoded}")
-            }
-            Err(e) => format!("unavailable({e})"),
-        };
-
-        let mut fds: Vec<(u32, String)> = Vec::new();
-        if let Ok(entries) = std::fs::read_dir(format!("/proc/{pid}/fd")) {
-            for entry in entries.flatten() {
-                let Ok(fd_num) = entry.file_name().to_string_lossy().parse::<u32>() else {
-                    continue;
-                };
-                let target = std::fs::read_link(entry.path())
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_else(|e| format!("err({e})"));
-                fds.push((fd_num, target));
-            }
-        }
-        fds.sort_by_key(|(n, _)| *n);
-        let fd_summary = if fds.is_empty() {
-            "none_or_unreadable".to_string()
-        } else {
-            fds.iter()
-                .map(|(n, t)| format!("{n}->{t}"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-
-        let io_summary = match std::fs::read_to_string(format!("/proc/{pid}/io")) {
-            Ok(io) => io
-                .lines()
-                .filter(|line| {
-                    matches!(
-                        line.split(':').next(),
-                        Some("rchar" | "wchar" | "syscr" | "syscw" | "read_bytes" | "write_bytes")
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(" | "),
-            Err(e) => format!("unavailable({e})"),
-        };
-
-        let environ_summary = match std::fs::read(format!("/proc/{pid}/environ")) {
-            Ok(bytes) => bytes
-                .split(|b| *b == 0)
-                .filter(|entry| !entry.is_empty())
-                .filter_map(|entry| std::str::from_utf8(entry).ok())
-                .filter(|kv| {
-                    let key = kv.split('=').next().unwrap_or("");
-                    matches!(
-                        key,
-                        "TERM"
-                            | "COLORTERM"
-                            | "PROMPT_COMMAND"
-                            | "PS1"
-                            | "PS0"
-                            | "SHELL"
-                            | "HOME"
-                            | "PWD"
-                            | "ENV"
-                    ) || key.starts_with("WADDLE_")
-                        || key.starts_with("BASH")
-                        || key.starts_with("KITTY_")
-                })
-                .collect::<Vec<_>>()
-                .join(" | "),
-            Err(e) => format!("unavailable({e})"),
-        };
-
-        format!(
-            "proc=[{stat_summary}] status=[{status_summary}] wchan=[{wchan}] \
-             children=[{children_summary}] syscall=[{syscall_summary}] \
-             fds=[{fd_summary}] io=[{io_summary}] environ=[{environ_summary}]"
-        )
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    fn collect_proc_diagnostics(_pid: u32) -> String {
-        "proc_diagnostics=unsupported_non_linux".to_string()
-    }
-
-    async fn probe_shell_vars(
-        pty: &PtyManager,
-        session_id: &str,
-        rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
-    ) -> String {
-        let mut init_buf = String::new();
-        while let Ok(chunk) = rx.try_recv() {
-            if init_buf.len() < 512 {
-                let rem = 512 - init_buf.len();
-                let take = chunk
-                    .char_indices()
-                    .take_while(|(i, c)| i + c.len_utf8() <= rem)
-                    .last()
-                    .map(|(i, c)| i + c.len_utf8())
-                    .unwrap_or(0);
-                init_buf.push_str(&chunk[..take]);
-            }
-        }
-
-        // Send a sacrificial warmup line to absorb first-byte corruption observed in round #4.
-        let warmup_write = pty.write(session_id, "echo __DIAG_WARMUP__\n").await;
-        let warmup_deadline = tokio::time::Instant::now() + Duration::from_millis(400);
-        let mut warmup_buf = String::new();
-        while let Ok(Some(chunk)) = tokio::time::timeout_at(warmup_deadline, rx.recv()).await {
-            if warmup_buf.len() < 512 {
-                let rem = 512 - warmup_buf.len();
-                let take = chunk
-                    .char_indices()
-                    .take_while(|(i, c)| i + c.len_utf8() <= rem)
-                    .last()
-                    .map(|(i, c)| i + c.len_utf8())
-                    .unwrap_or(0);
-                warmup_buf.push_str(&chunk[..take]);
-            }
-        }
-
-        let cmd = "printf '__D_START__\\n'; declare -p PS1 PROMPT_COMMAND PS0 2>&1; printf '__D_HAS_A='; [[ \"${PS1:-}\" == *\"133;A\"* ]] && echo yes || echo no; printf '__D_HAS_B='; [[ \"${PS1:-}\" == *\"133;B\"* ]] && echo yes || echo no; printf '__D_END__\\n'\n";
-        let cmd_write = pty.write(session_id, cmd).await;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        let mut out = String::new();
-        while let Ok(Some(chunk)) = tokio::time::timeout_at(deadline, rx.recv()).await {
-            if out.len() < 4096 {
-                let rem = 4096 - out.len();
-                let take = chunk
-                    .char_indices()
-                    .take_while(|(i, c)| i + c.len_utf8() <= rem)
-                    .last()
-                    .map(|(i, c)| i + c.len_utf8())
-                    .unwrap_or(0);
-                out.push_str(&chunk[..take]);
-            }
-            if out.contains("__D_END__\r\n") || out.contains("__D_END__\n") {
-                break;
-            }
-        }
-        format!(
-            "warmup_write={warmup_write:?} cmd_write={cmd_write:?} init={init_buf:?} warmup={warmup_buf:?} out={out:?}"
-        )
-    }
-
-    async fn setup_bash_pty(ws: &TempDir, label: &str) -> (PtyManager, String, ProcessSupervisor) {
+    async fn setup_bash_pty(ws: &TempDir) -> (PtyManager, String, ProcessSupervisor) {
         let pty = PtyManager::new();
         let si_mgr = ShellIntegrationManager::with_base_dir(ws.0.join("shell-integration"));
-        let spawn_started = std::time::Instant::now();
         let info = pty
             .create_pty_internal(
                 None,
@@ -1902,134 +1657,19 @@ mod step9_4_pipeline_tests {
             )
             .await
             .unwrap();
-        let spawn_elapsed = spawn_started.elapsed();
-        let bash_script = si_mgr.bash_script_path();
-        if info.shell_integration.state != shell_integration::ShellIntegrationState::Active {
-            panic!(
-                "[diag:{label}] shell integration not Active: state={:?}, status={:?}, \
-                 spawn_ms={}, script_exists={}, pid={}",
-                info.shell_integration.state,
-                info.shell_integration,
-                spawn_elapsed.as_millis(),
-                bash_script.exists(),
-                info.pid
-            );
-        }
-
-        // Independent observer to capture bytes received during wait_for_shell_prompt
-        // without changing product code.
-        let mut diag_rx = pty.subscribe_output(&info.id).await.unwrap();
         let supervisor =
             ProcessSupervisor::with_timeouts(Duration::from_secs(10), Duration::from_secs(3));
-        let wait_started = std::time::Instant::now();
-        // Diagnostic run #3 (Step 9.4 CI PromptTimeout investigation): keep 60s wait for
-        // comparability and collect /proc state + children + observer channel state before closing.
-        let wait_res = supervisor
-            .wait_for_shell_prompt(&pty, &info.id, Duration::from_secs(60))
-            .await;
-        let wait_elapsed = wait_started.elapsed();
-        let total_elapsed = spawn_started.elapsed();
-
-        if let Err(err) = wait_res {
-            let mut captured = String::new();
-            let mut chunk_count = 0usize;
-            let mut total_bytes = 0usize;
-            while let Ok(chunk) = diag_rx.try_recv() {
-                chunk_count += 1;
-                total_bytes += chunk.len();
-                if captured.len() < 1024 {
-                    let rem = 1024 - captured.len();
-                    let take = chunk
-                        .char_indices()
-                        .take_while(|(i, c)| i + c.len_utf8() <= rem)
-                        .last()
-                        .map(|(i, c)| i + c.len_utf8())
-                        .unwrap_or(0);
-                    captured.push_str(&chunk[..take]);
-                }
-            }
-            let rx_closed = diag_rx.is_closed();
-            let rx_empty = diag_rx.is_empty();
-            let alive = pty.is_session_alive(&info.id).await;
-            let lock_holder = pty.session_lock_holder(&info.id).await.ok().flatten();
-            let script_exists = bash_script.exists();
-            // Collect /proc diagnostics BEFORE writing probe or closing the PTY session.
-            let proc_diag = collect_proc_diagnostics(info.pid);
-
-            // Diagnostic run #5: send warmup line (absorbs first-byte corruption) then dump
-            // PS1 / PROMPT_COMMAND / PS0 + explicit 133;A / 133;B substring checks on BOTH
-            // the failing session and a control session created via provision_headless_with_shell_integration.
-            let fail_probe = probe_shell_vars(&pty, &info.id, &mut diag_rx).await;
-
-            // Control session using the passing ExecutionContextRegistry provision path.
-            let ctrl_ws = TempDir::new(&format!("{label}_ctrl"));
-            let ctrl_pty = PtyManager::new();
-            let ctrl_sup =
-                ProcessSupervisor::with_timeouts(Duration::from_secs(10), Duration::from_secs(3));
-            let mut ctrl_contexts = crate::agent::ExecutionContextRegistry::new();
-            let ctrl_run = AgentRun::new_default(format!("run_diag_ctrl_{label}"), "init").unwrap();
-            let ctrl_si_mgr = ShellIntegrationManager::with_base_dir(ctrl_ws.0.join("si"));
-            let ctrl_spawn_started = std::time::Instant::now();
-            let ctrl_ctx = ctrl_contexts
-                .provision_headless_with_shell_integration(
-                    &ctrl_pty,
-                    &ctrl_run,
-                    PtyCreateOptions {
-                        rows: 24,
-                        cols: 80,
-                        cwd: Some(ctrl_ws.0.to_string_lossy().into_owned()),
-                        shell: Some("/bin/bash".to_string()),
-                    },
-                    &ctrl_si_mgr,
-                    shell_integration::ShellIntegrationMode::Auto,
-                    100,
-                )
-                .await
-                .unwrap();
-            let ctrl_spawn_ms = ctrl_spawn_started.elapsed().as_millis();
-            let mut ctrl_rx = ctrl_pty
-                .subscribe_output(&ctrl_ctx.session_id)
-                .await
-                .unwrap();
-            let ctrl_wait_started = std::time::Instant::now();
-            let ctrl_wait_res = ctrl_sup
-                .wait_for_shell_prompt(&ctrl_pty, &ctrl_ctx.session_id, Duration::from_secs(5))
-                .await;
-            let ctrl_wait_ms = ctrl_wait_started.elapsed().as_millis();
-            let ctrl_probe = probe_shell_vars(&ctrl_pty, &ctrl_ctx.session_id, &mut ctrl_rx).await;
-            let _ = ctrl_pty.close(&ctrl_ctx.session_id).await;
-
-            let _ = pty.close(&info.id).await;
-            panic!(
-                "[diag:{label}] wait_for_shell_prompt failed: err={err:?}, \
-                 si_state={:?}, pid={pid}, alive={alive}, lock_holder={lock_holder:?}, \
-                 rx_closed={rx_closed}, rx_empty={rx_empty}, script_exists={script_exists}, \
-                 spawn_ms={spawn_ms}, wait_ms={wait_ms}, total_ms={total_ms}, \
-                 chunks={chunk_count}, total_bytes={total_bytes}, preview={captured:?}, {proc_diag}, \
-                 fail_probe=[{fail_probe}], \
-                 ctrl=[spawn_ms={ctrl_spawn_ms} wait_ms={ctrl_wait_ms} wait_res={ctrl_wait_res:?} probe=[{ctrl_probe}]]",
-                info.shell_integration.state,
-                pid = info.pid,
-                spawn_ms = spawn_elapsed.as_millis(),
-                wait_ms = wait_elapsed.as_millis(),
-                total_ms = total_elapsed.as_millis(),
-            );
-        }
-        eprintln!(
-            "[diag:{label}] ok: si_state={:?}, pid={}, spawn_ms={}, wait_ms={}, total_ms={}",
-            info.shell_integration.state,
-            info.pid,
-            spawn_elapsed.as_millis(),
-            wait_elapsed.as_millis(),
-            total_elapsed.as_millis(),
-        );
+        supervisor
+            .wait_for_shell_prompt(&pty, &info.id, Duration::from_secs(5))
+            .await
+            .unwrap();
         (pty, info.id, supervisor)
     }
 
     #[tokio::test]
     async fn pipeline_safe_executes_without_approval_and_writes_auto_audit() {
         let ws = TempDir::new("safe");
-        let (pty, session_id, supervisor) = setup_bash_pty(&ws, "safe").await;
+        let (pty, session_id, supervisor) = setup_bash_pty(&ws).await;
         let store = HistoryStore::open_in_memory().unwrap();
         let segments = vec!["pwd".to_string()];
 
@@ -2095,7 +1735,7 @@ mod step9_4_pipeline_tests {
     async fn pipeline_review_requires_approval_consumes_ticket_once_and_blocks_double_run() {
         let ws = TempDir::new("review");
         std::fs::write(ws.0.join("app.log"), "ok\nerror one\nerror two\n").unwrap();
-        let (pty, session_id, supervisor) = setup_bash_pty(&ws, "review").await;
+        let (pty, session_id, supervisor) = setup_bash_pty(&ws).await;
         let store = HistoryStore::open_in_memory().unwrap();
         let registry = tokio::sync::Mutex::new(ApprovalRegistry::new());
         let segments = vec![
@@ -2138,11 +1778,13 @@ mod step9_4_pipeline_tests {
             &supervisor,
             &registry,
             &store,
-            &session_id,
-            Some("pane-pipe-2".to_string()),
-            &run_id,
-            segments.clone(),
-            2_100,
+            PipelineApprovedExecParams {
+                session_id: &session_id,
+                pane_id: Some("pane-pipe-2".to_string()),
+                pipeline_run_id: &run_id,
+                segments: segments.clone(),
+                now_ms: 2_100,
+            },
         )
         .await
         .unwrap_err();
@@ -2179,11 +1821,13 @@ mod step9_4_pipeline_tests {
             &supervisor,
             &registry,
             &store,
-            &session_id,
-            Some("pane-pipe-2".to_string()),
-            &run_id,
-            segments.clone(),
-            2_300,
+            PipelineApprovedExecParams {
+                session_id: &session_id,
+                pane_id: Some("pane-pipe-2".to_string()),
+                pipeline_run_id: &run_id,
+                segments: segments.clone(),
+                now_ms: 2_300,
+            },
         )
         .await
         .unwrap();
@@ -2215,11 +1859,13 @@ mod step9_4_pipeline_tests {
             &supervisor,
             &registry,
             &store,
-            &session_id,
-            Some("pane-pipe-2".to_string()),
-            &run_id,
-            segments,
-            2_400,
+            PipelineApprovedExecParams {
+                session_id: &session_id,
+                pane_id: Some("pane-pipe-2".to_string()),
+                pipeline_run_id: &run_id,
+                segments,
+                now_ms: 2_400,
+            },
         )
         .await
         .unwrap_err();
@@ -2250,7 +1896,7 @@ mod step9_4_pipeline_tests {
     #[tokio::test]
     async fn pipeline_safe_adapter_rejects_mismatched_command_request() {
         let ws = TempDir::new("safe_mismatch");
-        let (pty, session_id, supervisor) = setup_bash_pty(&ws, "safe_mismatch").await;
+        let (pty, session_id, supervisor) = setup_bash_pty(&ws).await;
         let cwd_str = ws.0.to_string_lossy().into_owned();
         let cwd_path = ws.0.as_path();
         let ctx = AgentNormalizationContext::with_workspace_and_cwd_paths(

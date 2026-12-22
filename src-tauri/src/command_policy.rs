@@ -2206,12 +2206,10 @@ fn inspect_pipeline_segment_operators(seg: &str) -> Result<(), String> {
             '(' | ')' => {
                 return Err("subshell/command substitution '(...)' is not allowed".to_string())
             }
-            '\\' => {
-                if chars.next().is_none() {
-                    return Err(
-                        "trailing backslash escape is not allowed at segment boundary".to_string(),
-                    );
-                }
+            '\\' if chars.next().is_none() => {
+                return Err(
+                    "trailing backslash escape is not allowed at segment boundary".to_string(),
+                );
             }
             _ => {}
         }

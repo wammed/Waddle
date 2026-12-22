@@ -99,8 +99,11 @@ jobs:
         working-directory: src-tauri
         run: cargo fmt --all -- --check
 
-      - name: Install kitty-terminfo (TEMP diagnostic)
-        # TEMP diagnostic (Step 9.4 CI PromptTimeout round 7): evaluate xterm-kitty terminfo vs cols=80
+      - name: Install kitty-terminfo
+        # Waddle sets TERM=xterm-kitty for every spawned shell (src-tauri/src/pty.rs).
+        # The xterm-kitty terminfo entry is a prerequisite: without it, prompts whose
+        # width reaches or exceeds the terminal width can suppress OSC 133 markers and
+        # cause prompt detection to time out.
         run: |
           sudo apt-get update
           sudo apt-get install -y kitty-terminfo
@@ -108,8 +111,7 @@ jobs:
 
       - name: Run Rust tests
         working-directory: src-tauri
-        # TEMP diagnostic (Step 9.4 CI PromptTimeout round 6): revert to `cargo test --all-targets` in final fix
-        run: cargo test --lib step9_4_pipeline_tests
+        run: cargo test --all-targets
 
       - name: Run Clippy
         working-directory: src-tauri

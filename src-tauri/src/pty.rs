@@ -573,6 +573,10 @@ impl PtyManager {
         let build_cmd = |plan: Option<&crate::shell_integration::ShellLaunchPlan>| {
             let mut cmd = CommandBuilder::new(&shell_cmd);
             cmd.cwd(&target_cwd);
+            // Known prerequisite (Step 9.4 CI investigation): Waddle expects the `xterm-kitty`
+            // terminfo entry to be installed in the environment. Without it, when the expanded
+            // prompt width reaches or exceeds the terminal width (e.g. 80 cols with a long cwd),
+            // bash/readline does not render the OSC 133 A/B markers and prompt detection can time out.
             cmd.env("TERM", "xterm-kitty");
             cmd.env("COLORTERM", "truecolor");
             cmd.env("WADDLE_TERMINAL", "1");
