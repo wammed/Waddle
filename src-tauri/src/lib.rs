@@ -1893,7 +1893,7 @@ mod step9_4_pipeline_tests {
                 None,
                 PtyCreateOptions {
                     rows: 24,
-                    cols: 80,
+                    cols: 200,
                     cwd: Some(ws.0.to_string_lossy().into_owned()),
                     shell: Some("/bin/bash".to_string()),
                 },
