@@ -6,10 +6,14 @@
 //! ## 責務と権限の不変条件
 //!
 //! - **権限の正本は型付きゲートであり、`CommandRequest` は記録・対応付け専用である。**
-//!   - Safe 入口（`execute_agent_safe_request`）：Step 1.8 / 9.2 で検証済みの
+//!   - Agent Safe 入口（`execute_agent_safe_request`）：Step 1.8 / 9.2 で検証済みの
 //!     `&AgentSafeCommand` を必須とする。
-//!   - 承認済み入口（`execute_approved_step_request`）：Phase 6 の単回承認チケット消費と
+//!   - Agent 承認済み入口（`execute_approved_step_request`）：Phase 6 の単回承認チケット消費と
 //!     `Phase7ApprovedExecutionPermit` を経由する。
+//!   - Pipeline Safe 入口（`execute_pipeline_safe_request`）：Step 9.4 全体評価器が発行する
+//!     `&PipelineSafeCommand` を必須とする（評価器外からは構築不可）。
+//!   - Pipeline 承認済み入口（`execute_pipeline_approved_request`）：`AgentRun` を伴わず
+//!     Phase 6 の単回承認チケット消費（`step_index = 0`）と `Phase7ApprovedExecutionPermit` を経由する。
 //! - **`CommandRequest` 単体から実行できるメソッドは設けない**（`raw_command` 文字列や
 //!   `policy_decision` の自己申告を実行可否の根拠にしない。D-P9 判断メモ論点 2 案 A）。
 //! - どちらの入口でも `CommandRequest.raw_command` 等と型付き証明が一致しない場合は
@@ -33,14 +37,15 @@ use crate::agent::run_state::{AgentRun, AgentRunState};
 use crate::agent::types::AgentSafeCommand;
 use crate::agent_review::approval::{ApprovalModelError, ApprovalRegistry};
 use crate::agent_review::normalization::AgentNormalizationContext;
+use crate::command_policy::{AgentPolicyAction, PipelineSafeCommand};
 use crate::execution_types::{CommandRequest, CommandResult, ExecutionSource};
 use crate::history_store::HistoryStore;
 use crate::pty::PtyManager;
 use futures_util::future::BoxFuture;
 
-/// 共通実行アダプター境界（2 入口）。
+/// 共通実行アダプター境界（Agent 2 入口＋Pipeline 2 入口）。
 ///
-/// 封印ラッパー型は採らず、`AgentSafe` 用と承認済み用の 2 メソッドのみを公開する。
+/// 封印ラッパー型は採らず、型付き証明または単回チケット消費を伴う 4 メソッドのみを公開する。
 /// `CommandRequest` 単体を受け取って実行するメソッドは絶対に設けない。
 pub trait ExecutionAdapter: Send + Sync {
     /// 検証済み `&AgentSafeCommand` を伴う Safe 実行入口。
@@ -69,6 +74,29 @@ pub trait ExecutionAdapter: Send + Sync {
         history_store: &'a HistoryStore,
         ctx: &'a AgentNormalizationContext<'a>,
         step_index: u32,
+        request: &'a CommandRequest,
+        now_ms: i64,
+    ) -> BoxFuture<'a, Result<CommandResult, SupervisorError>>;
+
+    /// Step 9.4: 全体評価器が発行した `&PipelineSafeCommand` を伴う Pipeline Safe 実行入口。
+    fn execute_pipeline_safe_request<'a>(
+        &'a self,
+        pty: &'a PtyManager,
+        safe_cmd: &'a PipelineSafeCommand,
+        request: &'a CommandRequest,
+    ) -> BoxFuture<'a, Result<CommandResult, SupervisorError>>;
+
+    /// Step 9.4: `AgentRun` を作らず Phase 6 単回承認チケット（`step_index = 0`）を消費する
+    /// Pipeline 承認済み実行入口。
+    #[allow(clippy::too_many_arguments)]
+    fn execute_pipeline_approved_request<'a>(
+        &'a self,
+        pty: &'a PtyManager,
+        registry: &'a tokio::sync::Mutex<ApprovalRegistry>,
+        history_store: &'a HistoryStore,
+        ctx: &'a AgentNormalizationContext<'a>,
+        pipeline_run_id: &'a str,
+        approval_id: &'a str,
         request: &'a CommandRequest,
         now_ms: i64,
     ) -> BoxFuture<'a, Result<CommandResult, SupervisorError>>;
@@ -309,6 +337,239 @@ pub(crate) fn validate_approved_request(
     if request.cwd != expected_cwd {
         return Err(SupervisorError::RequestMismatch {
             detail: "CommandRequest.cwd does not match approved cwd".to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Pipeline Safe 経路の `CommandRequest` をバックエンド側で構築する（Step 9.4）。
+///
+/// `cwd` はセッションのライブ cwd を解決した実値、`policy_decision` は `PipelineSafeCommand`
+/// 内の射影、`pipeline_segments` は検証済み segment 列。
+pub fn build_pipeline_safe_command_request(
+    request_id: String,
+    safe_cmd: &PipelineSafeCommand,
+    session_id: &str,
+    pane_id: Option<String>,
+    pipeline_run_id: &str,
+    cwd: String,
+) -> CommandRequest {
+    CommandRequest {
+        request_id,
+        source: ExecutionSource::Pipeline,
+        session_id: session_id.to_string(),
+        pane_id,
+        run_id: Some(pipeline_run_id.to_string()),
+        step_index: Some(0),
+        raw_command: safe_cmd.normalized_composed_command().to_string(),
+        cwd,
+        approval_ticket_id: None,
+        policy_decision: Some(safe_cmd.policy_decision().clone()),
+        approval_request_id: None,
+        pipeline_segments: Some(safe_cmd.segments().to_vec()),
+    }
+}
+
+/// Pipeline 承認済み経路の `CommandRequest` をチケット消費前に読み取り専用で構築する（Step 9.4）。
+pub async fn build_pipeline_approved_command_request(
+    pipeline_run_id: &str,
+    approval_id: &str,
+    session_id: &str,
+    pane_id: Option<String>,
+    segments: Vec<String>,
+    registry: &tokio::sync::Mutex<ApprovalRegistry>,
+) -> Result<CommandRequest, SupervisorError> {
+    if !pipeline_run_id.starts_with("pipe_") {
+        return Err(SupervisorError::RequestMismatch {
+            detail: format!(
+                "Pipeline run_id '{}' must start with 'pipe_'",
+                pipeline_run_id
+            ),
+        });
+    }
+    let (raw_command, cwd, policy_decision) = {
+        let reg_guard = registry.lock().await;
+        let approval_req =
+            reg_guard
+                .get(approval_id)
+                .ok_or_else(|| ApprovalModelError::UnknownApprovalId {
+                    approval_id: approval_id.to_string(),
+                })?;
+        (
+            approval_req.raw_command.clone(),
+            approval_req.cwd.clone(),
+            approval_req.evaluation.to_policy_decision(),
+        )
+    };
+    Ok(CommandRequest {
+        request_id: format!("{}:0:approved:{}", pipeline_run_id, approval_id),
+        source: ExecutionSource::Pipeline,
+        session_id: session_id.to_string(),
+        pane_id,
+        run_id: Some(pipeline_run_id.to_string()),
+        step_index: Some(0),
+        raw_command,
+        cwd,
+        approval_ticket_id: None,
+        policy_decision: Some(policy_decision),
+        approval_request_id: Some(approval_id.to_string()),
+        pipeline_segments: Some(segments),
+    })
+}
+
+/// Pipeline Safe 入口の fail-closed 照合（Step 9.4）。
+pub(crate) fn validate_pipeline_safe_request(
+    safe_cmd: &PipelineSafeCommand,
+    request: &CommandRequest,
+) -> Result<(), SupervisorError> {
+    if request.source != ExecutionSource::Pipeline {
+        return Err(SupervisorError::RequestMismatch {
+            detail: format!(
+                "expected ExecutionSource::Pipeline, got {:?}",
+                request.source
+            ),
+        });
+    }
+    if request.request_id.trim().is_empty() {
+        return Err(SupervisorError::RequestMismatch {
+            detail: "CommandRequest.request_id must not be empty".to_string(),
+        });
+    }
+    if request.session_id.trim().is_empty() {
+        return Err(SupervisorError::RequestMismatch {
+            detail: "CommandRequest.session_id must not be empty".to_string(),
+        });
+    }
+    if request
+        .run_id
+        .as_deref()
+        .is_none_or(|id| !id.starts_with("pipe_"))
+    {
+        return Err(SupervisorError::RequestMismatch {
+            detail: "Pipeline CommandRequest.run_id must start with 'pipe_'".to_string(),
+        });
+    }
+    if request.step_index != Some(0) {
+        return Err(SupervisorError::RequestMismatch {
+            detail: format!(
+                "Pipeline CommandRequest.step_index must be Some(0), got {:?}",
+                request.step_index
+            ),
+        });
+    }
+    if request.cwd.trim().is_empty() {
+        return Err(SupervisorError::RequestMismatch {
+            detail: "CommandRequest.cwd must not be empty".to_string(),
+        });
+    }
+    if request.approval_request_id.is_some() || request.approval_ticket_id.is_some() {
+        return Err(SupervisorError::RequestMismatch {
+            detail: "Pipeline Safe CommandRequest must not carry approval IDs".to_string(),
+        });
+    }
+    if request.policy_decision.as_ref().map(|d| d.action) != Some(AgentPolicyAction::AgentSafe) {
+        return Err(SupervisorError::RequestMismatch {
+            detail: "Pipeline Safe CommandRequest.policy_decision must be AgentSafe".to_string(),
+        });
+    }
+    if request.pipeline_segments.as_deref() != Some(safe_cmd.segments()) {
+        return Err(SupervisorError::RequestMismatch {
+            detail: "CommandRequest.pipeline_segments does not match verified PipelineSafeCommand"
+                .to_string(),
+        });
+    }
+    if request.raw_command != safe_cmd.normalized_composed_command() {
+        return Err(SupervisorError::RequestMismatch {
+            detail: "CommandRequest.raw_command does not match verified PipelineSafeCommand"
+                .to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Pipeline 承認済み入口の fail-closed 照合（チケット消費前・permit 取得後の両方で利用）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn validate_pipeline_approved_request(
+    pipeline_run_id: &str,
+    approval_id: &str,
+    expected_raw_command: &str,
+    expected_cwd: &str,
+    request: &CommandRequest,
+) -> Result<(), SupervisorError> {
+    if !pipeline_run_id.starts_with("pipe_") {
+        return Err(SupervisorError::RequestMismatch {
+            detail: format!(
+                "Pipeline run_id '{}' must start with 'pipe_'",
+                pipeline_run_id
+            ),
+        });
+    }
+    if request.source != ExecutionSource::Pipeline {
+        return Err(SupervisorError::RequestMismatch {
+            detail: format!(
+                "expected ExecutionSource::Pipeline, got {:?}",
+                request.source
+            ),
+        });
+    }
+    if request.request_id.trim().is_empty() {
+        return Err(SupervisorError::RequestMismatch {
+            detail: "CommandRequest.request_id must not be empty".to_string(),
+        });
+    }
+    if request.session_id.trim().is_empty() {
+        return Err(SupervisorError::RequestMismatch {
+            detail: "CommandRequest.session_id must not be empty".to_string(),
+        });
+    }
+    if request.run_id.as_deref() != Some(pipeline_run_id) {
+        return Err(SupervisorError::RequestMismatch {
+            detail: format!(
+                "CommandRequest.run_id {:?} does not match pipeline '{}'",
+                request.run_id, pipeline_run_id
+            ),
+        });
+    }
+    if request.step_index != Some(0) {
+        return Err(SupervisorError::RequestMismatch {
+            detail: format!(
+                "Pipeline CommandRequest.step_index must be Some(0), got {:?}",
+                request.step_index
+            ),
+        });
+    }
+    if request.approval_request_id.as_deref() != Some(approval_id) {
+        return Err(SupervisorError::RequestMismatch {
+            detail: format!(
+                "CommandRequest.approval_request_id {:?} does not match approval '{}'",
+                request.approval_request_id, approval_id
+            ),
+        });
+    }
+    if request
+        .pipeline_segments
+        .as_deref()
+        .is_none_or(|segs| segs.is_empty())
+    {
+        return Err(SupervisorError::RequestMismatch {
+            detail: "Pipeline CommandRequest.pipeline_segments must be non-empty".to_string(),
+        });
+    }
+    if request.policy_decision.as_ref().map(|d| d.action) != Some(AgentPolicyAction::AgentReview) {
+        return Err(SupervisorError::RequestMismatch {
+            detail: "Pipeline Approved CommandRequest.policy_decision must be AgentReview"
+                .to_string(),
+        });
+    }
+    if request.raw_command != expected_raw_command {
+        return Err(SupervisorError::RequestMismatch {
+            detail: "CommandRequest.raw_command does not match approved pipeline command"
+                .to_string(),
+        });
+    }
+    if request.cwd != expected_cwd {
+        return Err(SupervisorError::RequestMismatch {
+            detail: "CommandRequest.cwd does not match approved pipeline cwd".to_string(),
         });
     }
     Ok(())

@@ -68,16 +68,18 @@
 //! | 厳格評価（共通実行ポリシー） | `CommandPolicy::evaluate_execution_policy(cmd, ctx)` | `AgentPolicyEvaluation`（`to_policy_decision()` で `PolicyDecision` へ射影） | Agent（Step 9.5）・Pipeline（Step 9.4） | `evaluate_for_agent*` は本入口への後方互換委譲。正規化・TOCTOU ピン留め込み |
 //! | 軽量評価 | `CommandPolicy::evaluate(cmd)` | `CommandPolicyEvaluation`（`PolicyAction`） | PTY 書き込みガード・History パネル再実行確認 | 対話入力向け。厳格評価の最低防御線としても内部利用 |
 //!
-//! ## 5. 実行アダプター配線範囲（Step 9.3）
+//! ## 5. 実行アダプター配線範囲（Step 9.3 / Step 9.4）
 //!
 //! | 経路 | 入口（`execution_adapter::ExecutionAdapter`） | 権限の正本 | 状態 |
 //! | --- | --- | --- | --- |
 //! | Agent（Safe） | `execute_agent_safe_request` | `&AgentSafeCommand`（Step 1.8 / 9.2 検証済み証人） | 配線済み（Step 9.3） |
 //! | Agent（承認済み） | `execute_approved_step_request` | 承認チケット消費＋`Phase7ApprovedExecutionPermit` | 配線済み（Step 9.3） |
-//! | Pipeline | — | — | 未配線（Step 9.4 予定。9.3 ではフロントエンドの要求構築関数のみ） |
+//! | Pipeline（評価） | `CommandPolicy::evaluate_pipeline_policy` | 合成規則＋既存厳格評価（無変更） | 配線済み（Step 9.4・IPC `pipeline_evaluate`） |
+//! | Pipeline（Safe） | `execute_pipeline_safe_request` | `&PipelineSafeCommand`（全体評価器発行の証人） | 配線済み（Step 9.4・IPC `pipeline_execute_safe`、監査 `auto`） |
+//! | Pipeline（承認提出・承認後実行） | `execute_pipeline_approved_request` | 承認チケット消費（`step_index = 0`）＋`Phase7ApprovedExecutionPermit` | 配線済み（Step 9.4・IPC `pipeline_submit_approval` / `pipeline_execute_approved`） |
 //! | User | — | — | 対象外（対話 PTY 書き込み） |
 //!
-//! どちらの入口でも `CommandRequest` は記録・対応付け専用であり、権限判断の根拠にしない。
+//! いずれの入口でも `CommandRequest` は記録・対応付け専用であり、権限判断の根拠にしない。
 //! `CommandRequest` 単体で実行できる入口は設けない。
 
 use crate::command_policy::AgentPolicyAction;

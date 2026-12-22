@@ -820,3 +820,36 @@ export interface AgentApprovalSnapshot {
   allows_preapproval_list: boolean;
 }
 
+// Phase 9 (Step 9.4): Pipeline whole-evaluation, approval, and unified execution IPC DTOs
+export interface PipelineSegmentEvaluation {
+  index: number;
+  segment: string;
+  action: AgentPolicyAction;
+  reason: string;
+  matched_pattern?: string | null;
+}
+
+export interface PipelinePolicyEvaluation {
+  action: AgentPolicyAction;
+  reason: string;
+  matched_pattern?: string | null;
+  composed_command: string;
+  segments: PipelineSegmentEvaluation[];
+  block_classification?: AgentBlockClassification | null;
+}
+
+export interface PipelineSafeExecuteResponse {
+  executed: boolean;
+  evaluation: PipelinePolicyEvaluation;
+  pipeline_run_id?: string | null;
+  result?: CommandResult | null;
+}
+
+export interface PipelineApprovalSubmitResponse {
+  submitted: boolean;
+  evaluation: PipelinePolicyEvaluation;
+  pipeline_run_id?: string | null;
+  approval_id?: string | null;
+  display?: ApprovalDisplayInfo | null;
+}
+

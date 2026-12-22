@@ -589,6 +589,7 @@ export function App() {
             chatModeRequest={chatModeRequest}
             onChatModeChange={setDockChatMode}
             activeSessionId={(activePane || activeTab?.panes[0])?.sessionId}
+            activePaneId={(activePane || activeTab?.panes[0])?.id}
             onDiagnoseRecord={handleExplicitWatchdogDiagnose}
             onOpenFile={handleOpenFileInEditor}
             aiConfig={config.ai}

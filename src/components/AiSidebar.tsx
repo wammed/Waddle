@@ -77,6 +77,7 @@ export interface AiSidebarProps {
   activeTab?: CopilotTab;
   onTabChange?: (tab: CopilotTab) => void;
   activeSessionId?: string;
+  activePaneId?: string;
   onDiagnoseRecord?: (record: ExecutionRecord) => void;
   aiConfig?: AppConfig['ai'];
   initialAgentSnapshot?: AgentApprovalSnapshot;
@@ -98,6 +99,7 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({
   activeTab,
   onTabChange,
   activeSessionId,
+  activePaneId,
   onDiagnoseRecord,
   aiConfig,
   initialAgentSnapshot,
@@ -852,7 +854,8 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({
         <PipelineBuilderPanel
           stages={pipelineStages}
           onStagesChange={setPipelineStages}
-          onExecute={onExecuteCommand}
+          activeSessionId={activeSessionId}
+          activePaneId={activePaneId}
         />
       )}
 

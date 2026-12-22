@@ -38,6 +38,10 @@ import {
   ApprovalDisplayInfo,
   AgentApprovalSnapshot,
   AgentApprovalSubmitResult,
+  CommandResult,
+  PipelinePolicyEvaluation,
+  PipelineSafeExecuteResponse,
+  PipelineApprovalSubmitResponse,
 } from '../types';
 import { formatAiChatConnectionError } from './aiSettingsState';
 import { aiConnectionStore } from './aiConnectionStatus';
@@ -1100,6 +1104,67 @@ export const TauriApi = {
       throw new Error('Step 8.0 agent run IPC requires Tauri backend runtime');
     }
     return await invoke<AgentRunSnapshot>('agent_get_run_snapshot', { runId });
+  },
+
+  // Phase 9 (Step 9.4): Pipeline evaluation, approval submission, and unified execution IPC
+  async pipelineEvaluate(params: {
+    sessionId: string;
+    segments: string[];
+  }): Promise<PipelinePolicyEvaluation> {
+    if (!isTauri()) {
+      throw new Error('Step 9.4 pipeline IPC requires Tauri backend runtime');
+    }
+    return await invoke<PipelinePolicyEvaluation>('pipeline_evaluate', {
+      sessionId: params.sessionId,
+      segments: params.segments,
+    });
+  },
+
+  async pipelineExecuteSafe(params: {
+    sessionId: string;
+    paneId?: string | null;
+    segments: string[];
+  }): Promise<PipelineSafeExecuteResponse> {
+    if (!isTauri()) {
+      throw new Error('Step 9.4 pipeline IPC requires Tauri backend runtime');
+    }
+    return await invoke<PipelineSafeExecuteResponse>('pipeline_execute_safe', {
+      sessionId: params.sessionId,
+      paneId: params.paneId ?? null,
+      segments: params.segments,
+    });
+  },
+
+  async pipelineSubmitApproval(params: {
+    sessionId: string;
+    paneId?: string | null;
+    segments: string[];
+  }): Promise<PipelineApprovalSubmitResponse> {
+    if (!isTauri()) {
+      throw new Error('Step 9.4 pipeline IPC requires Tauri backend runtime');
+    }
+    return await invoke<PipelineApprovalSubmitResponse>('pipeline_submit_approval', {
+      sessionId: params.sessionId,
+      paneId: params.paneId ?? null,
+      segments: params.segments,
+    });
+  },
+
+  async pipelineExecuteApproved(params: {
+    sessionId: string;
+    paneId?: string | null;
+    pipelineRunId: string;
+    segments: string[];
+  }): Promise<CommandResult> {
+    if (!isTauri()) {
+      throw new Error('Step 9.4 pipeline IPC requires Tauri backend runtime');
+    }
+    return await invoke<CommandResult>('pipeline_execute_approved', {
+      sessionId: params.sessionId,
+      paneId: params.paneId ?? null,
+      pipelineRunId: params.pipelineRunId,
+      segments: params.segments,
+    });
   },
 };
 

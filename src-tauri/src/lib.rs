@@ -25,8 +25,8 @@ use agent::{
     RunDriverSource, TaskPlannerInput,
 };
 use agent_review::{
-    AgentApprovalSnapshot, AgentApprovalSubmitResult, AgentNormalizationContext,
-    ApprovalDisplayInfo, ApprovalRegistry, ApprovalRequestParams,
+    record_pipeline_auto_audit, AgentApprovalSnapshot, AgentApprovalSubmitResult,
+    AgentNormalizationContext, ApprovalDisplayInfo, ApprovalRegistry, ApprovalRequestParams,
 };
 use ai_backend::service::{
     check_ollama_status_for_config, edit_code_with_mode_and_backend, explain_error_with_backend,
@@ -34,9 +34,15 @@ use ai_backend::service::{
     stream_chat_with_backend, AiEditMode, CommandSuggestion, ErrorExplanation, LegacyChatMessage,
     OllamaStatus, TerminalContext,
 };
-use command_policy::{CommandPolicy, CommandPolicyEvaluation, PolicyAction};
+use command_policy::{
+    AgentPolicyAction, CommandPolicy, CommandPolicyEvaluation, PipelinePolicyEvaluation,
+    PolicyAction,
+};
 use config::ConfigManager;
-use execution_types::{ExecutionRecord, TerminalEvent};
+use execution_adapter::{
+    build_pipeline_approved_command_request, build_pipeline_safe_command_request, ExecutionAdapter,
+};
+use execution_types::{CommandResult, ExecutionRecord, TerminalEvent};
 use history_store::{
     AgentAuditEntry, AiHistoryContext, HistoryQuery, HistoryQueryResult, HistoryStats,
     HistoryStore, LegacySessionHistoryEntry, PruneReport, WatchdogAuditEntry,
@@ -1060,6 +1066,310 @@ fn agent_get_run_snapshot(
         .map_err(|e| e.to_string())
 }
 
+// --- Phase 9 (Step 9.4): Pipeline Evaluation, Approval, and Unified Execution Commands ---
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub(crate) struct PipelineSafeExecuteResponse {
+    pub executed: bool,
+    pub evaluation: PipelinePolicyEvaluation,
+    pub pipeline_run_id: Option<String>,
+    pub result: Option<CommandResult>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub(crate) struct PipelineApprovalSubmitResponse {
+    pub submitted: bool,
+    pub evaluation: PipelinePolicyEvaluation,
+    pub pipeline_run_id: Option<String>,
+    pub approval_id: Option<String>,
+    pub display: Option<ApprovalDisplayInfo>,
+}
+
+async fn resolve_pipeline_live_cwd(pty: &PtyManager, session_id: &str) -> Result<String, String> {
+    let cwd = pty
+        .get_cwd(session_id)
+        .await
+        .map_err(|e| format!("Failed to resolve live cwd for session '{session_id}': {e}"))?;
+    if cwd.trim().is_empty() {
+        return Err(format!(
+            "Live cwd for session '{session_id}' is empty; refusing to run pipeline"
+        ));
+    }
+    Ok(cwd)
+}
+
+pub(crate) async fn pipeline_evaluate_impl(
+    pty: &PtyManager,
+    session_id: &str,
+    segments: &[String],
+) -> Result<PipelinePolicyEvaluation, String> {
+    let live_cwd = resolve_pipeline_live_cwd(pty, session_id).await?;
+    let cwd_path = std::path::Path::new(&live_cwd);
+    let ctx = AgentNormalizationContext::with_workspace_and_cwd_paths(
+        Some(cwd_path),
+        Some(cwd_path),
+        false,
+    );
+    CommandPolicy::evaluate_pipeline_policy(segments, &ctx)
+}
+
+pub(crate) async fn pipeline_execute_safe_impl(
+    pty: &PtyManager,
+    supervisor: &agent::ProcessSupervisor,
+    history_store: &HistoryStore,
+    session_id: &str,
+    pane_id: Option<String>,
+    segments: &[String],
+    now_ms: i64,
+) -> Result<PipelineSafeExecuteResponse, String> {
+    let live_cwd = resolve_pipeline_live_cwd(pty, session_id).await?;
+    let cwd_path = std::path::Path::new(&live_cwd);
+    let ctx = AgentNormalizationContext::with_workspace_and_cwd_paths(
+        Some(cwd_path),
+        Some(cwd_path),
+        false,
+    );
+    // Always re-evaluate server-side; never trust a client-supplied evaluation result.
+    let evaluation = CommandPolicy::evaluate_pipeline_policy(segments, &ctx)?;
+    if evaluation.action != AgentPolicyAction::AgentSafe {
+        return Ok(PipelineSafeExecuteResponse {
+            executed: false,
+            evaluation,
+            pipeline_run_id: None,
+            result: None,
+        });
+    }
+    let Some(safe_cmd) = evaluation.safe_command() else {
+        return Err("Pipeline evaluation returned AgentSafe without a typed witness".to_string());
+    };
+    let pipeline_run_id = format!("pipe_{}", uuid::Uuid::new_v4().simple());
+    let request = build_pipeline_safe_command_request(
+        format!("{}:0:safe", pipeline_run_id),
+        safe_cmd,
+        session_id,
+        pane_id,
+        &pipeline_run_id,
+        live_cwd,
+    );
+    let result = supervisor
+        .execute_pipeline_safe_request(pty, safe_cmd, &request)
+        .await
+        .map_err(|e| e.to_string())?;
+    record_pipeline_auto_audit(
+        &pipeline_run_id,
+        safe_cmd.raw_composed_command(),
+        &evaluation.reason,
+        result.exit_code,
+        history_store,
+        now_ms,
+    )
+    .map_err(|e| format!("{e:?}"))?;
+
+    Ok(PipelineSafeExecuteResponse {
+        executed: true,
+        evaluation,
+        pipeline_run_id: Some(pipeline_run_id),
+        result: Some(result),
+    })
+}
+
+pub(crate) async fn pipeline_submit_approval_impl(
+    pty: &PtyManager,
+    approval_registry: &tokio::sync::Mutex<ApprovalRegistry>,
+    history_store: &HistoryStore,
+    session_id: &str,
+    pane_id: Option<String>,
+    segments: &[String],
+    now_ms: i64,
+) -> Result<PipelineApprovalSubmitResponse, String> {
+    let live_cwd = resolve_pipeline_live_cwd(pty, session_id).await?;
+    let cwd_path = std::path::Path::new(&live_cwd);
+    let ctx = AgentNormalizationContext::with_workspace_and_cwd_paths(
+        Some(cwd_path),
+        Some(cwd_path),
+        false,
+    );
+    // Always re-evaluate server-side; only AgentReview pipelines may be submitted.
+    let evaluation = CommandPolicy::evaluate_pipeline_policy(segments, &ctx)?;
+    if evaluation.action != AgentPolicyAction::AgentReview {
+        return Ok(PipelineApprovalSubmitResponse {
+            submitted: false,
+            evaluation,
+            pipeline_run_id: None,
+            approval_id: None,
+            display: None,
+        });
+    }
+    let pipeline_run_id = format!("pipe_{}", uuid::Uuid::new_v4().simple());
+    let approval_id = format!("apr_{}_0", pipeline_run_id);
+    let submit_res = {
+        let mut reg_guard = approval_registry.lock().await;
+        reg_guard
+            .submit_step_command_with_audit(
+                ApprovalRequestParams {
+                    approval_id: approval_id.clone(),
+                    run_id: pipeline_run_id.clone(),
+                    step_index: 0,
+                    session_id: session_id.to_string(),
+                    pane_id,
+                    workspace_root: Some(live_cwd.clone()),
+                    cwd: live_cwd.clone(),
+                    raw_command: evaluation.composed_command.clone(),
+                    created_at_ms: now_ms,
+                    timeout_ms: None,
+                },
+                &ctx,
+                Some(history_store),
+            )
+            .map_err(|e| format!("{e:?}"))?
+    };
+
+    match submit_res {
+        AgentApprovalSubmitResult::Pending { display } => Ok(PipelineApprovalSubmitResponse {
+            submitted: true,
+            evaluation,
+            pipeline_run_id: Some(pipeline_run_id),
+            approval_id: Some(approval_id),
+            display: Some(display),
+        }),
+        AgentApprovalSubmitResult::Blocked { blocked } => Err(format!(
+            "Pipeline blocked and cannot be submitted for approval: {}",
+            blocked.reason
+        )),
+        AgentApprovalSubmitResult::Safe { reason, .. } => Err(format!(
+            "Pipeline unexpectedly classified as AgentSafe during approval submit: {reason}"
+        )),
+    }
+}
+
+pub(crate) async fn pipeline_execute_approved_impl(
+    pty: &PtyManager,
+    supervisor: &agent::ProcessSupervisor,
+    approval_registry: &tokio::sync::Mutex<ApprovalRegistry>,
+    history_store: &HistoryStore,
+    session_id: &str,
+    pane_id: Option<String>,
+    pipeline_run_id: &str,
+    segments: Vec<String>,
+    now_ms: i64,
+) -> Result<CommandResult, String> {
+    if !pipeline_run_id.starts_with("pipe_") {
+        return Err(format!(
+            "Invalid pipeline_run_id '{}': must start with 'pipe_'",
+            pipeline_run_id
+        ));
+    }
+    let approval_id = format!("apr_{}_0", pipeline_run_id);
+    let stored_cwd = {
+        let reg_guard = approval_registry.lock().await;
+        reg_guard
+            .get(&approval_id)
+            .ok_or_else(|| format!("Unknown approval_id '{approval_id}' for pipeline run"))?
+            .cwd
+            .clone()
+    };
+    let request = build_pipeline_approved_command_request(
+        pipeline_run_id,
+        &approval_id,
+        session_id,
+        pane_id,
+        segments,
+        approval_registry,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    let cwd_path = std::path::Path::new(&stored_cwd);
+    let ctx = AgentNormalizationContext::with_workspace_and_cwd_paths(
+        Some(cwd_path),
+        Some(cwd_path),
+        false,
+    );
+    supervisor
+        .execute_pipeline_approved_request(
+            pty,
+            approval_registry,
+            history_store,
+            &ctx,
+            pipeline_run_id,
+            &approval_id,
+            &request,
+            now_ms,
+        )
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn pipeline_evaluate(
+    state: State<'_, AppState>,
+    session_id: String,
+    segments: Vec<String>,
+) -> Result<PipelinePolicyEvaluation, String> {
+    pipeline_evaluate_impl(&state.pty_manager, &session_id, &segments).await
+}
+
+#[tauri::command]
+async fn pipeline_execute_safe(
+    state: State<'_, AppState>,
+    session_id: String,
+    pane_id: Option<String>,
+    segments: Vec<String>,
+) -> Result<PipelineSafeExecuteResponse, String> {
+    let supervisor = state.agent_run_registry.supervisor();
+    pipeline_execute_safe_impl(
+        &state.pty_manager,
+        supervisor.as_ref(),
+        &state.history_store,
+        &session_id,
+        pane_id,
+        &segments,
+        current_epoch_ms(),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn pipeline_submit_approval(
+    state: State<'_, AppState>,
+    session_id: String,
+    pane_id: Option<String>,
+    segments: Vec<String>,
+) -> Result<PipelineApprovalSubmitResponse, String> {
+    pipeline_submit_approval_impl(
+        &state.pty_manager,
+        &state.approval_registry,
+        &state.history_store,
+        &session_id,
+        pane_id,
+        &segments,
+        current_epoch_ms(),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn pipeline_execute_approved(
+    state: State<'_, AppState>,
+    session_id: String,
+    pane_id: Option<String>,
+    pipeline_run_id: String,
+    segments: Vec<String>,
+) -> Result<CommandResult, String> {
+    let supervisor = state.agent_run_registry.supervisor();
+    pipeline_execute_approved_impl(
+        &state.pty_manager,
+        supervisor.as_ref(),
+        &state.approval_registry,
+        &state.history_store,
+        &session_id,
+        pane_id,
+        &pipeline_run_id,
+        segments,
+        current_epoch_ms(),
+    )
+    .await
+}
+
 // --- Kitty Graphics Commands ---
 
 #[tauri::command]
@@ -1197,6 +1507,10 @@ pub fn run() {
             agent_resume_run,
             agent_cancel_run,
             agent_get_run_snapshot,
+            pipeline_evaluate,
+            pipeline_execute_safe,
+            pipeline_submit_approval,
+            pipeline_execute_approved,
             editor_open_file,
             editor_save_file,
             editor_save_autosave,
@@ -1278,5 +1592,319 @@ mod pty_shell_tests {
             resolve_effective_pty_shell(None, Some("/nonexistent/shell".to_string())),
             Some("/nonexistent/shell".to_string())
         );
+    }
+}
+
+#[cfg(test)]
+mod step9_4_pipeline_tests {
+    use super::*;
+    use crate::agent::ProcessSupervisor;
+    use crate::agent_review::ApprovalState;
+    use crate::execution_types::CommandState;
+    use std::time::Duration;
+
+    struct TempDir(std::path::PathBuf);
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "waddle_step9_4_{}_{}",
+                label,
+                uuid::Uuid::new_v4().simple()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            Self(dir)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    async fn setup_bash_pty(ws: &TempDir) -> (PtyManager, String, ProcessSupervisor) {
+        let pty = PtyManager::new();
+        let si_mgr = ShellIntegrationManager::with_base_dir(ws.0.join("shell-integration"));
+        let info = pty
+            .create_pty_internal(
+                None,
+                PtyCreateOptions {
+                    rows: 24,
+                    cols: 80,
+                    cwd: Some(ws.0.to_string_lossy().into_owned()),
+                    shell: Some("/bin/bash".to_string()),
+                },
+                &si_mgr,
+                shell_integration::ShellIntegrationMode::Auto,
+            )
+            .await
+            .unwrap();
+        let supervisor =
+            ProcessSupervisor::with_timeouts(Duration::from_secs(10), Duration::from_secs(3));
+        supervisor
+            .wait_for_shell_prompt(&pty, &info.id, Duration::from_secs(5))
+            .await
+            .unwrap();
+        (pty, info.id, supervisor)
+    }
+
+    #[tokio::test]
+    async fn pipeline_safe_executes_without_approval_and_writes_auto_audit() {
+        let ws = TempDir::new("safe");
+        let (pty, session_id, supervisor) = setup_bash_pty(&ws).await;
+        let store = HistoryStore::open_in_memory().unwrap();
+        let segments = vec!["pwd".to_string()];
+
+        let eval = pipeline_evaluate_impl(&pty, &session_id, &segments)
+            .await
+            .unwrap();
+        assert_eq!(eval.action, AgentPolicyAction::AgentSafe);
+
+        let safe_res = pipeline_execute_safe_impl(
+            &pty,
+            &supervisor,
+            &store,
+            &session_id,
+            Some("pane-pipe-1".to_string()),
+            &segments,
+            1_000,
+        )
+        .await
+        .unwrap();
+        assert!(safe_res.executed);
+        let run_id = safe_res.pipeline_run_id.unwrap();
+        assert!(run_id.starts_with("pipe_"));
+        let result = safe_res.result.unwrap();
+        assert_eq!(result.status, CommandState::Completed);
+        assert_eq!(result.exit_code, Some(0));
+        assert!(result.started_at_ms.is_some());
+        assert!(result.finished_at_ms.is_some());
+        assert_eq!(result.termination_reason, None);
+
+        let audit = store.query_audit_entries(Some(&run_id), None).unwrap();
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0].approval_status, "auto");
+        assert_eq!(audit[0].step_index, 0);
+        assert_eq!(audit[0].exit_code, Some(0));
+
+        // Session must be unlocked after completion.
+        assert_eq!(pty.session_lock_holder(&session_id).await.unwrap(), None);
+
+        // Busy/locked session (held by an Agent run) must fail closed.
+        pty.lock_session_for_run(&session_id, "run_other_agent")
+            .await
+            .unwrap();
+        let busy_err = pipeline_execute_safe_impl(
+            &pty,
+            &supervisor,
+            &store,
+            &session_id,
+            Some("pane-pipe-1".to_string()),
+            &segments,
+            1_100,
+        )
+        .await
+        .unwrap_err();
+        assert!(busy_err.contains("already locked"));
+
+        let _ = pty
+            .unlock_session_for_run(&session_id, "run_other_agent")
+            .await;
+        let _ = pty.close(&session_id).await;
+    }
+
+    #[tokio::test]
+    async fn pipeline_review_requires_approval_consumes_ticket_once_and_blocks_double_run() {
+        let ws = TempDir::new("review");
+        std::fs::write(ws.0.join("app.log"), "ok\nerror one\nerror two\n").unwrap();
+        let (pty, session_id, supervisor) = setup_bash_pty(&ws).await;
+        let store = HistoryStore::open_in_memory().unwrap();
+        let registry = tokio::sync::Mutex::new(ApprovalRegistry::new());
+        let segments = vec![
+            "cat app.log".to_string(),
+            "grep -i \"error\"".to_string(),
+            "wc -l".to_string(),
+        ];
+
+        // 1. Evaluate -> AgentReview
+        let eval = pipeline_evaluate_impl(&pty, &session_id, &segments)
+            .await
+            .unwrap();
+        assert_eq!(eval.action, AgentPolicyAction::AgentReview);
+
+        // 2. Submit approval -> Pending (no command executed yet)
+        let submit = pipeline_submit_approval_impl(
+            &pty,
+            &registry,
+            &store,
+            &session_id,
+            Some("pane-pipe-2".to_string()),
+            &segments,
+            2_000,
+        )
+        .await
+        .unwrap();
+        assert!(submit.submitted);
+        let run_id = submit.pipeline_run_id.unwrap();
+        let approval_id = submit.approval_id.unwrap();
+        assert!(run_id.starts_with("pipe_"));
+        assert_eq!(approval_id, format!("apr_{}_0", run_id));
+        assert_eq!(
+            registry.lock().await.get(&approval_id).unwrap().state,
+            ApprovalState::Pending
+        );
+
+        // 3. Unapproved execution MUST fail closed
+        let unapproved_err = pipeline_execute_approved_impl(
+            &pty,
+            &supervisor,
+            &registry,
+            &store,
+            &session_id,
+            Some("pane-pipe-2".to_string()),
+            &run_id,
+            segments.clone(),
+            2_100,
+        )
+        .await
+        .unwrap_err();
+        assert!(!unapproved_err.is_empty());
+
+        // 4. Approve via existing ApprovalRegistry flow
+        {
+            let cwd_path = ws.0.as_path();
+            let ctx = AgentNormalizationContext::with_workspace_and_cwd_paths(
+                Some(cwd_path),
+                Some(cwd_path),
+                false,
+            );
+            registry
+                .lock()
+                .await
+                .approve_single_step_display_with_audit(
+                    &approval_id,
+                    2_200,
+                    None,
+                    &ctx,
+                    Some(&store),
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            registry.lock().await.get(&approval_id).unwrap().state,
+            ApprovalState::ApprovedNotExecuted
+        );
+
+        // 5. Execute after approval -> ticket consumed once, result recorded, session unlocked
+        let res = pipeline_execute_approved_impl(
+            &pty,
+            &supervisor,
+            &registry,
+            &store,
+            &session_id,
+            Some("pane-pipe-2".to_string()),
+            &run_id,
+            segments.clone(),
+            2_300,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.status, CommandState::Completed);
+        assert_eq!(res.exit_code, Some(0));
+        assert!(res.output_masked.contains('2'));
+        assert!(res.started_at_ms.is_some());
+        assert!(res.finished_at_ms.is_some());
+        assert_eq!(res.termination_reason, None);
+        assert_eq!(
+            registry.lock().await.get(&approval_id).unwrap().state,
+            ApprovalState::Consumed
+        );
+        assert_eq!(pty.session_lock_holder(&session_id).await.unwrap(), None);
+
+        // 6. Audit rows include awaiting_approval and approved entries for run_id
+        let audit = store.query_audit_entries(Some(&run_id), None).unwrap();
+        assert!(audit
+            .iter()
+            .any(|e| e.approval_status == "awaiting_approval"));
+        assert!(audit.iter().any(|e| e.approval_status == "approved"));
+        assert!(audit
+            .iter()
+            .any(|e| e.approval_status == "approved" && e.exit_code == Some(0)));
+
+        // 7. Double consume MUST fail closed
+        let double_err = pipeline_execute_approved_impl(
+            &pty,
+            &supervisor,
+            &registry,
+            &store,
+            &session_id,
+            Some("pane-pipe-2".to_string()),
+            &run_id,
+            segments,
+            2_400,
+        )
+        .await
+        .unwrap_err();
+        assert!(!double_err.is_empty());
+
+        // 8. Block pipeline MUST NOT submit approval
+        let block_submit = pipeline_submit_approval_impl(
+            &pty,
+            &registry,
+            &store,
+            &session_id,
+            Some("pane-pipe-2".to_string()),
+            &["cat app.log".to_string(), "rm -f app.log".to_string()],
+            2_500,
+        )
+        .await
+        .unwrap();
+        assert!(!block_submit.submitted);
+        assert_eq!(
+            block_submit.evaluation.action,
+            AgentPolicyAction::AgentBlock
+        );
+        assert!(block_submit.approval_id.is_none());
+
+        let _ = pty.close(&session_id).await;
+    }
+
+    #[tokio::test]
+    async fn pipeline_safe_adapter_rejects_mismatched_command_request() {
+        let ws = TempDir::new("safe_mismatch");
+        let (pty, session_id, supervisor) = setup_bash_pty(&ws).await;
+        let cwd_str = ws.0.to_string_lossy().into_owned();
+        let cwd_path = ws.0.as_path();
+        let ctx = AgentNormalizationContext::with_workspace_and_cwd_paths(
+            Some(cwd_path),
+            Some(cwd_path),
+            false,
+        );
+        let eval = CommandPolicy::evaluate_pipeline_policy(&["pwd".to_string()], &ctx).unwrap();
+        let safe_cmd = eval.safe_command().unwrap();
+        let mut req = build_pipeline_safe_command_request(
+            "req-pipe-fc".to_string(),
+            safe_cmd,
+            &session_id,
+            Some("pane-1".to_string()),
+            "pipe_test_fc",
+            cwd_str,
+        );
+        req.raw_command = "echo TAMPERED".to_string();
+        let err = supervisor
+            .execute_pipeline_safe_request(&pty, safe_cmd, &req)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            agent::SupervisorError::RequestMismatch { .. }
+        ));
+        assert_eq!(pty.session_lock_holder(&session_id).await.unwrap(), None);
+        let _ = pty.close(&session_id).await;
     }
 }

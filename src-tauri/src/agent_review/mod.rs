@@ -16,10 +16,10 @@ pub mod normalization;
 
 pub use approval::{
     assess_command_side_effects, extract_approval_requests_from_aggregated_run,
-    extract_approval_requests_from_delegation, record_phase4_outcome_audit, sha256_hex,
-    AgentApprovalSnapshot, AgentApprovalSubmitResult, AgentBlockedDisplayNotice,
-    ApprovalDisplayInfo, ApprovalModelError, ApprovalRegistry, ApprovalRequest,
-    ApprovalRequestParams, ApprovalState, ApprovalTicket, AuditApprovalVocabulary,
+    extract_approval_requests_from_delegation, record_phase4_outcome_audit,
+    record_pipeline_auto_audit, sha256_hex, AgentApprovalSnapshot, AgentApprovalSubmitResult,
+    AgentBlockedDisplayNotice, ApprovalDisplayInfo, ApprovalModelError, ApprovalRegistry,
+    ApprovalRequest, ApprovalRequestParams, ApprovalState, ApprovalTicket, AuditApprovalVocabulary,
     Phase4ApprovalExtraction, Phase4BlockedCommandNotice, Phase7ApprovedExecutionPermit,
     SideEffectCategory, SideEffectRiskLevel, SideEffectSummary, DEFAULT_APPROVAL_TIMEOUT_MS,
     MAX_APPROVAL_TIMEOUT_MS,

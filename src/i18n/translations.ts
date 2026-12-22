@@ -556,6 +556,25 @@ export interface Translations {
     nextMatch: string;
     closeSearch: string;
   };
+  pipeline: {
+    evaluating: string;
+    executing: string;
+    awaitingApprovalTitle: string;
+    awaitingApprovalHint: string;
+    approvedReadyTitle: string;
+    approvedReadyHint: string;
+    blockedTitle: string;
+    deniedNotice: string;
+    timedOutNotice: string;
+    resultTitle: string;
+    resultStatusLabel: string;
+    resultExitCodeLabel: string;
+    resultDurationLabel: string;
+    errorTitle: string;
+    noSessionError: string;
+    checkApprovalBtn: string;
+    runApprovedBtn: string;
+  };
 }
 
 export const translations: Record<Language, Translations> = {
@@ -1136,6 +1155,27 @@ export const translations: Record<Language, Translations> = {
       nextMatch: 'Next Match',
       closeSearch: 'Close Search (Esc)',
     },
+    pipeline: {
+      evaluating: 'Evaluating pipeline policy...',
+      executing: 'Executing pipeline...',
+      awaitingApprovalTitle: 'Awaiting Approval',
+      awaitingApprovalHint:
+        'Review and approve this pipeline in the Approvals panel (Agent tab), then click Check Status or Run again.',
+      approvedReadyTitle: 'Approved — Ready to Run',
+      approvedReadyHint:
+        'Approval does not execute automatically. Click Run Approved Pipeline to execute once.',
+      blockedTitle: 'Blocked by Policy',
+      deniedNotice: 'Approval was denied. Pipeline was not executed.',
+      timedOutNotice: 'Approval expired. Pipeline was not executed.',
+      resultTitle: 'Execution Result',
+      resultStatusLabel: 'Status',
+      resultExitCodeLabel: 'Exit code',
+      resultDurationLabel: 'Duration',
+      errorTitle: 'Pipeline Error',
+      noSessionError: 'No active terminal session is available.',
+      checkApprovalBtn: 'Check Status',
+      runApprovedBtn: 'Run Approved Pipeline',
+    },
   },
 
   'en-GB': {
@@ -1714,6 +1754,27 @@ export const translations: Record<Language, Translations> = {
       prevMatch: 'Previous Match',
       nextMatch: 'Next Match',
       closeSearch: 'Close Search (Esc)',
+    },
+    pipeline: {
+      evaluating: 'Evaluating pipeline policy...',
+      executing: 'Executing pipeline...',
+      awaitingApprovalTitle: 'Awaiting Approval',
+      awaitingApprovalHint:
+        'Review and approve this pipeline in the Approvals panel (Agent tab), then click Check Status or Run again.',
+      approvedReadyTitle: 'Approved — Ready to Run',
+      approvedReadyHint:
+        'Approval does not execute automatically. Click Run Approved Pipeline to execute once.',
+      blockedTitle: 'Blocked by Policy',
+      deniedNotice: 'Approval was denied. Pipeline was not executed.',
+      timedOutNotice: 'Approval expired. Pipeline was not executed.',
+      resultTitle: 'Execution Result',
+      resultStatusLabel: 'Status',
+      resultExitCodeLabel: 'Exit code',
+      resultDurationLabel: 'Duration',
+      errorTitle: 'Pipeline Error',
+      noSessionError: 'No active terminal session is available.',
+      checkApprovalBtn: 'Check Status',
+      runApprovedBtn: 'Run Approved Pipeline',
     },
   },
 
@@ -2294,6 +2355,27 @@ export const translations: Record<Language, Translations> = {
       prevMatch: '前の一致',
       nextMatch: '次の一致',
       closeSearch: '検索を閉じる (Esc)',
+    },
+    pipeline: {
+      evaluating: 'パイプラインを評価中...',
+      executing: 'パイプラインを実行中...',
+      awaitingApprovalTitle: '承認待ち',
+      awaitingApprovalHint:
+        '既存の承認パネル（Agent タブ）で承認操作を行ってから、「状態を確認」または再度「実行」を押してください。',
+      approvedReadyTitle: '承認済み・実行待ち',
+      approvedReadyHint:
+        '承認だけでは実行されません。「承認済みを実行」を押すと 1 回だけ実行されます。',
+      blockedTitle: 'ポリシーによりブロック',
+      deniedNotice: '承認が拒否されました。パイプラインは実行されていません。',
+      timedOutNotice: '承認の有効期限が切れました。パイプラインは実行されていません。',
+      resultTitle: '実行結果',
+      resultStatusLabel: '状態',
+      resultExitCodeLabel: '終了コード',
+      resultDurationLabel: '所要時間',
+      errorTitle: 'パイプラインエラー',
+      noSessionError: 'アクティブなターミナルセッションがありません。',
+      checkApprovalBtn: '状態を確認',
+      runApprovedBtn: '承認済みを実行',
     },
   },
 };

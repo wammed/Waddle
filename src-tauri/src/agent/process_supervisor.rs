@@ -31,9 +31,11 @@ use crate::agent_review::approval::{
     ApprovalModelError, ApprovalRegistry, Phase7ApprovedExecutionPermit,
 };
 use crate::agent_review::normalization::AgentNormalizationContext;
+use crate::command_policy::PipelineSafeCommand;
 use crate::execution_adapter::{
     build_agent_safe_command_request, build_approved_command_request, resolve_safe_cwd,
-    validate_agent_safe_request, validate_approved_request, ExecutionAdapter,
+    validate_agent_safe_request, validate_approved_request, validate_pipeline_approved_request,
+    validate_pipeline_safe_request, ExecutionAdapter,
 };
 use crate::execution_types::{
     CommandRequest, CommandResult, CommandState, MeasurementProvenance, TerminationReason,
@@ -865,6 +867,137 @@ impl ExecutionAdapter for ProcessSupervisor {
                         &approval_id,
                         run.run_id(),
                         step_index,
+                        result.status,
+                        result.exit_code,
+                        result.provenance,
+                        now_ms,
+                        Some(history_store),
+                    )
+                    .map_err(SupervisorError::ExecutionResultRecord)?;
+            }
+            Ok(result)
+        })
+    }
+
+    fn execute_pipeline_safe_request<'a>(
+        &'a self,
+        pty: &'a PtyManager,
+        safe_cmd: &'a PipelineSafeCommand,
+        request: &'a CommandRequest,
+    ) -> BoxFuture<'a, Result<CommandResult, SupervisorError>> {
+        Box::pin(async move {
+            validate_pipeline_safe_request(safe_cmd, request)?;
+            let pipeline_run_id =
+                request
+                    .run_id
+                    .as_deref()
+                    .ok_or_else(|| SupervisorError::RequestMismatch {
+                        detail: "Pipeline Safe CommandRequest.run_id is missing".to_string(),
+                    })?;
+            if self.is_session_busy(&request.session_id).await {
+                return Err(SupervisorError::SessionBusy {
+                    session_id: request.session_id.clone(),
+                });
+            }
+            pty.lock_session_for_run(&request.session_id, pipeline_run_id)
+                .await?;
+            let exec_res = self
+                .execute_in_session(
+                    pty,
+                    &request.session_id,
+                    pipeline_run_id,
+                    &request.request_id,
+                    safe_cmd.normalized_composed_command(),
+                    Some(&request.cwd),
+                )
+                .await;
+            let _ = pty
+                .unlock_session_for_run(&request.session_id, pipeline_run_id)
+                .await;
+            exec_res
+        })
+    }
+
+    fn execute_pipeline_approved_request<'a>(
+        &'a self,
+        pty: &'a PtyManager,
+        registry: &'a tokio::sync::Mutex<ApprovalRegistry>,
+        history_store: &'a HistoryStore,
+        ctx: &'a AgentNormalizationContext<'a>,
+        pipeline_run_id: &'a str,
+        approval_id: &'a str,
+        request: &'a CommandRequest,
+        now_ms: i64,
+    ) -> BoxFuture<'a, Result<CommandResult, SupervisorError>> {
+        Box::pin(async move {
+            if self.is_session_busy(&request.session_id).await {
+                return Err(SupervisorError::SessionBusy {
+                    session_id: request.session_id.clone(),
+                });
+            }
+
+            // Validate CommandRequest against stored ApprovalRequest BEFORE consuming ticket.
+            let permit: Phase7ApprovedExecutionPermit = {
+                let mut reg_guard = registry.lock().await;
+                let (expected_raw_command, expected_cwd) = {
+                    let approval_req = reg_guard.get(approval_id).ok_or_else(|| {
+                        ApprovalModelError::UnknownApprovalId {
+                            approval_id: approval_id.to_string(),
+                        }
+                    })?;
+                    (approval_req.raw_command.clone(), approval_req.cwd.clone())
+                };
+                validate_pipeline_approved_request(
+                    pipeline_run_id,
+                    approval_id,
+                    &expected_raw_command,
+                    &expected_cwd,
+                    request,
+                )?;
+                reg_guard.consume_issued_ticket_for_phase7_with_audit(
+                    approval_id,
+                    pipeline_run_id,
+                    0,
+                    &expected_raw_command,
+                    now_ms,
+                    ctx,
+                    Some(history_store),
+                )?
+            };
+
+            // Second fail-closed check against the consumed permit itself.
+            validate_pipeline_approved_request(
+                pipeline_run_id,
+                approval_id,
+                permit.raw_command(),
+                permit.cwd(),
+                request,
+            )?;
+
+            pty.lock_session_for_run(&request.session_id, pipeline_run_id)
+                .await?;
+            let exec_res = self
+                .execute_in_session(
+                    pty,
+                    &request.session_id,
+                    pipeline_run_id,
+                    &request.request_id,
+                    permit.raw_command(),
+                    Some(permit.cwd()),
+                )
+                .await;
+            let _ = pty
+                .unlock_session_for_run(&request.session_id, pipeline_run_id)
+                .await;
+            let result = exec_res?;
+
+            {
+                let mut reg_guard = registry.lock().await;
+                reg_guard
+                    .record_approved_execution_result_with_audit(
+                        approval_id,
+                        pipeline_run_id,
+                        0,
                         result.status,
                         result.exit_code,
                         result.provenance,

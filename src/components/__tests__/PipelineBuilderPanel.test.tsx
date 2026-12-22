@@ -1,28 +1,111 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { I18nProvider } from '../../i18n';
+import type { ApprovalDisplayInfo, CommandResult, PipelinePolicyEvaluation } from '../../types';
 import {
   COMMON_PRESETS,
   DEFAULT_PIPELINE_STAGES,
+  INITIAL_PIPELINE_RUN_STATE,
   PipelineBuilderPanel,
   addPipelineStage,
   applyPipelinePreset,
   buildPipelineCommandRequest,
   composePipelineCommand,
-  executePipelineCommand,
   movePipelineStage,
   parseInitialPipelineStages,
   removePipelineStage,
+  resetPipelineRunState,
+  resolvePipelineApprovalState,
+  runPipelineAction,
   updatePipelineStage,
+  type PipelineApiClient,
 } from '../PipelineBuilderPanel';
 
-describe('Phase 8 Step 8.5/8.8: PipelineBuilderPanel', () => {
+function makeEval(
+  action: 'AgentSafe' | 'AgentReview' | 'AgentBlock',
+  composed = 'ls -la | cat Cargo.toml',
+  reason = 'test reason'
+): PipelinePolicyEvaluation {
+  return {
+    action,
+    reason,
+    matched_pattern: null,
+    composed_command: composed,
+    segments: [{ index: 0, segment: composed, action, reason }],
+  };
+}
+
+function makeResult(status: 'completed' | 'failed' = 'completed'): CommandResult {
+  return {
+    request_id: 'req-1',
+    status,
+    exit_code: status === 'completed' ? 0 : 1,
+    trust: 'confirmed',
+    provenance: 'osc',
+    output_masked: 'ok',
+    output_truncated: false,
+    duration_ms: 42,
+    started_at_ms: 1000,
+    finished_at_ms: 1042,
+    termination_reason: status === 'completed' ? null : 'non_zero_exit',
+  };
+}
+
+function makeMockApi(overrides: Partial<PipelineApiClient> = {}): PipelineApiClient {
+  return {
+    pipelineEvaluate: vi.fn(async () => makeEval('AgentSafe')),
+    pipelineExecuteSafe: vi.fn(async () => ({
+      executed: true,
+      evaluation: makeEval('AgentSafe'),
+      pipeline_run_id: 'pipe_safe_1',
+      result: makeResult('completed'),
+    })),
+    pipelineSubmitApproval: vi.fn(async () => ({
+      submitted: true,
+      evaluation: makeEval('AgentReview', 'cat app.log | wc -l', 'needs approval'),
+      pipeline_run_id: 'pipe_rev_1',
+      approval_id: 'apr_pipe_rev_1_0',
+      display: null,
+    })),
+    pipelineExecuteApproved: vi.fn(async () => makeResult('completed')),
+    agentListApprovalItems: vi.fn(async () => ({ items: [] })),
+    ...overrides,
+  };
+}
+
+function makeApprovalItem(state: ApprovalDisplayInfo['state']): ApprovalDisplayInfo {
+  return {
+    approval_id: 'apr_pipe_rev_1_0',
+    run_id: 'pipe_rev_1',
+    step_index: 0,
+    cwd: '/workspace',
+    full_command: 'cat app.log | wc -l',
+    command_masked: 'cat app.log | wc -l',
+    policy_action: 'AgentReview',
+    policy_reason: 'needs approval',
+    side_effects: {
+      categories: ['read_only_or_unknown'],
+      risk_level: 'low',
+      may_modify_workspace: false,
+      may_access_network: false,
+      may_spawn_external_process: false,
+      summary_text: 'read-only',
+      warnings: [],
+      artifact_destinations: [],
+    },
+    state,
+    state_notice: '',
+    can_execute_phase7_handoff: state === 'approved_not_executed',
+    was_executed: state === 'consumed',
+  };
+}
+
+describe('Phase 8 Step 8.5/8.8 & Phase 9 Step 9.4: PipelineBuilderPanel', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
   });
 
   it('supports adding, editing, removing (min 1 guard), and reordering stages', () => {
-    // Add default & snippet
     const added = addPipelineStage(DEFAULT_PIPELINE_STAGES);
     expect(added).toHaveLength(4);
     expect(added[3].command).toBe('grep "pattern"');
@@ -30,11 +113,9 @@ describe('Phase 8 Step 8.5/8.8: PipelineBuilderPanel', () => {
     const addedCustom = addPipelineStage(DEFAULT_PIPELINE_STAGES, 'sort -u');
     expect(addedCustom[3].command).toBe('sort -u');
 
-    // Update
     const updated = updatePipelineStage(addedCustom, '2', 'grep -E "warn|error"');
     expect(updated[1].command).toBe('grep -E "warn|error"');
 
-    // Reorder (up/down + boundary no-ops)
     expect(movePipelineStage(updated, 0, 'up')).toBe(updated);
     expect(movePipelineStage(updated, updated.length - 1, 'down')).toBe(updated);
     const movedDown = movePipelineStage(updated, 0, 'down');
@@ -43,7 +124,6 @@ describe('Phase 8 Step 8.5/8.8: PipelineBuilderPanel', () => {
     const movedUp = movePipelineStage(movedDown, 1, 'up');
     expect(movedUp[0].id).toBe('1');
 
-    // Remove & min-1 guard
     const removed = removePipelineStage(updated, '3');
     expect(removed).toHaveLength(3);
     expect(removed.some((s) => s.id === '3')).toBe(false);
@@ -53,7 +133,7 @@ describe('Phase 8 Step 8.5/8.8: PipelineBuilderPanel', () => {
   });
 
   it('applies presets and composes pipeline command joined with " | "', () => {
-    const preset = COMMON_PRESETS[1]; // 大容量ディスク消費調査
+    const preset = COMMON_PRESETS[1];
     const applied = applyPipelinePreset(preset);
     expect(applied).toHaveLength(preset.stages.length);
     expect(applied[0].command).toBe('du -h --max-depth=1 .');
@@ -62,7 +142,6 @@ describe('Phase 8 Step 8.5/8.8: PipelineBuilderPanel', () => {
       'du -h --max-depth=1 . | sort -hr | head -n 10'
     );
 
-    // Trims and drops empty stages when composing
     expect(
       composePipelineCommand([
         { id: '1', command: '  ls -la  ' },
@@ -87,10 +166,7 @@ describe('Phase 8 Step 8.5/8.8: PipelineBuilderPanel', () => {
   it('renders panel without modal chrome, initializes from initialCommand, and exposes Copy/Run', () => {
     const html = renderToStaticMarkup(
       <I18nProvider language="en-US">
-        <PipelineBuilderPanel
-          initialCommand="ps aux | grep node | wc -l"
-          onExecute={vi.fn()}
-        />
+        <PipelineBuilderPanel initialCommand="ps aux | grep node | wc -l" />
       </I18nProvider>
     );
     expect(html).toContain('data-testid="pipeline-builder-panel"');
@@ -103,25 +179,6 @@ describe('Phase 8 Step 8.5/8.8: PipelineBuilderPanel', () => {
     expect(html).not.toContain('aria-label="Close"');
   });
 
-  it('passes " | "-joined pipeline command to onExecute and ignores empty pipelines', () => {
-    const onExecute = vi.fn();
-    const sent = executePipelineCommand(
-      [
-        { id: '1', command: '  cat app.log ' },
-        { id: '2', command: '   ' },
-        { id: '3', command: 'sort -u' },
-      ],
-      onExecute
-    );
-    expect(sent).toBe('cat app.log | sort -u');
-    expect(onExecute).toHaveBeenCalledTimes(1);
-    expect(onExecute).toHaveBeenCalledWith('cat app.log | sort -u');
-
-    const emptySent = executePipelineCommand([{ id: '1', command: '   ' }], onExecute);
-    expect(emptySent).toBeNull();
-    expect(onExecute).toHaveBeenCalledTimes(1);
-  });
-
   it('supports controlled stages for tab persistence and provides aria-labels on icon-only controls', () => {
     const preserved = [
       { id: 'p1', command: 'ls -la' },
@@ -129,11 +186,7 @@ describe('Phase 8 Step 8.5/8.8: PipelineBuilderPanel', () => {
     ];
     const html = renderToStaticMarkup(
       <I18nProvider language="en-US">
-        <PipelineBuilderPanel
-          stages={preserved}
-          onStagesChange={vi.fn()}
-          onExecute={vi.fn()}
-        />
+        <PipelineBuilderPanel stages={preserved} onStagesChange={vi.fn()} />
       </I18nProvider>
     );
     expect(html).toContain('ls -la | grep Cargo');
@@ -143,20 +196,16 @@ describe('Phase 8 Step 8.5/8.8: PipelineBuilderPanel', () => {
     expect(html).toContain('aria-label="Move stage down"');
     expect(html).toContain('aria-label="Remove stage"');
 
-    // Uncontrolled mode initializes independently from initialCommand
     const uncontrolledHtml = renderToStaticMarkup(
       <I18nProvider language="en-US">
-        <PipelineBuilderPanel
-          initialCommand="echo hi | cat"
-          onExecute={vi.fn()}
-        />
+        <PipelineBuilderPanel initialCommand="echo hi | cat" />
       </I18nProvider>
     );
     expect(uncontrolledHtml).toContain('echo hi | cat');
     expect(uncontrolledHtml).not.toContain('ls -la | grep Cargo');
   });
 
-  it('builds a Pipeline CommandRequest shape without changing executePipelineCommand (Step 9.3)', () => {
+  it('builds a Pipeline CommandRequest mirror shape (Step 9.3)', () => {
     const req = buildPipelineCommandRequest({
       requestId: 'req-pipe-1',
       segments: ['  cat app.log ', '  ', 'grep error'],
@@ -179,8 +228,6 @@ describe('Phase 8 Step 8.5/8.8: PipelineBuilderPanel', () => {
       approval_request_id: null,
       pipeline_segments: ['cat app.log', 'grep error'],
     });
-
-    // Empty segments or composed command returns null
     expect(
       buildPipelineCommandRequest({
         requestId: 'req-empty',
@@ -191,15 +238,144 @@ describe('Phase 8 Step 8.5/8.8: PipelineBuilderPanel', () => {
         paneId: 'pane-1',
       })
     ).toBeNull();
-    expect(
-      buildPipelineCommandRequest({
-        requestId: 'req-empty-cmd',
-        segments: ['cat app.log'],
-        composedCommand: '   ',
-        cwd: '/workspace',
-        sessionId: 'sess-1',
-        paneId: 'pane-1',
-      })
-    ).toBeNull();
+  });
+
+  it('runs Safe pipelines immediately via evaluate -> executeSafe (Step 9.4)', async () => {
+    const api = makeMockApi();
+    const next = await runPipelineAction({
+      current: INITIAL_PIPELINE_RUN_STATE,
+      stages: [
+        { id: '1', command: 'ls -la' },
+        { id: '2', command: 'cat Cargo.toml' },
+      ],
+      sessionId: 'sess-1',
+      paneId: 'pane-1',
+      api,
+    });
+    expect(api.pipelineEvaluate).toHaveBeenCalledTimes(1);
+    expect(api.pipelineExecuteSafe).toHaveBeenCalledTimes(1);
+    expect(api.pipelineSubmitApproval).not.toHaveBeenCalled();
+    expect(next.phase).toBe('completed');
+    expect(next.result?.exit_code).toBe(0);
+    expect(next.result?.duration_ms).toBe(42);
+  });
+
+  it('handles Review -> awaiting_approval -> approved_ready (no auto-exec) -> executeApproved (Step 9.4)', async () => {
+    const api = makeMockApi({
+      pipelineEvaluate: vi.fn(async () => makeEval('AgentReview', 'cat app.log | wc -l', 'missing operand')),
+      agentListApprovalItems: vi.fn(async () => ({ items: [makeApprovalItem('approved_not_executed')] })),
+    });
+    const stages = [
+      { id: '1', command: 'cat app.log' },
+      { id: '2', command: 'wc -l' },
+    ];
+
+    // 1. First Run submits approval and stays awaiting_approval
+    const awaiting = await runPipelineAction({
+      current: INITIAL_PIPELINE_RUN_STATE,
+      stages,
+      sessionId: 'sess-1',
+      paneId: 'pane-1',
+      api,
+    });
+    expect(api.pipelineSubmitApproval).toHaveBeenCalledTimes(1);
+    expect(api.pipelineExecuteSafe).not.toHaveBeenCalled();
+    expect(api.pipelineExecuteApproved).not.toHaveBeenCalled();
+    expect(awaiting.phase).toBe('awaiting_approval');
+    expect(awaiting.pipelineRunId).toBe('pipe_rev_1');
+
+    // 2. Checking approval transitions to approved_ready WITHOUT executing
+    const ready = await runPipelineAction({
+      current: awaiting,
+      stages,
+      sessionId: 'sess-1',
+      paneId: 'pane-1',
+      api,
+    });
+    expect(api.agentListApprovalItems).toHaveBeenCalledWith('pipe_rev_1');
+    expect(api.pipelineExecuteApproved).not.toHaveBeenCalled();
+    expect(ready.phase).toBe('approved_ready');
+
+    // 3. Explicit second Run executes once via pipelineExecuteApproved
+    const done = await runPipelineAction({
+      current: ready,
+      stages,
+      sessionId: 'sess-1',
+      paneId: 'pane-1',
+      api,
+    });
+    expect(api.pipelineExecuteApproved).toHaveBeenCalledWith({
+      sessionId: 'sess-1',
+      paneId: 'pane-1',
+      pipelineRunId: 'pipe_rev_1',
+      segments: ['cat app.log', 'wc -l'],
+    });
+    expect(done.phase).toBe('completed');
+    expect(done.pipelineRunId).toBeNull();
+  });
+
+  it('handles denied/timed_out approvals and resets pending state on stage change (Step 9.4)', () => {
+    const awaiting = {
+      ...INITIAL_PIPELINE_RUN_STATE,
+      phase: 'awaiting_approval' as const,
+      pipelineRunId: 'pipe_rev_1',
+      approvalId: 'apr_pipe_rev_1_0',
+    };
+    const denied = resolvePipelineApprovalState(awaiting, [makeApprovalItem('denied')]);
+    expect(denied.phase).toBe('failed');
+    expect(denied.notice).toBe('denied');
+    expect(denied.pipelineRunId).toBeNull();
+
+    const timedOut = resolvePipelineApprovalState(awaiting, [makeApprovalItem('timed_out')]);
+    expect(timedOut.phase).toBe('failed');
+    expect(timedOut.notice).toBe('timed_out');
+    expect(timedOut.pipelineRunId).toBeNull();
+
+    const reset = resetPipelineRunState();
+    expect(reset).toEqual(INITIAL_PIPELINE_RUN_STATE);
+  });
+
+  it('blocks AgentBlock pipelines and disables Run button in rendered UI (Step 9.4)', async () => {
+    const api = makeMockApi({
+      pipelineEvaluate: vi.fn(async () => makeEval('AgentBlock', 'cat a | rm -f a', 'forbidden rm')),
+    });
+    const blocked = await runPipelineAction({
+      current: INITIAL_PIPELINE_RUN_STATE,
+      stages: [
+        { id: '1', command: 'cat a' },
+        { id: '2', command: 'rm -f a' },
+      ],
+      sessionId: 'sess-1',
+      paneId: 'pane-1',
+      api,
+    });
+    expect(blocked.phase).toBe('blocked');
+    expect(api.pipelineExecuteSafe).not.toHaveBeenCalled();
+    expect(api.pipelineSubmitApproval).not.toHaveBeenCalled();
+
+    const blockedHtml = renderToStaticMarkup(
+      <I18nProvider language="en-US">
+        <PipelineBuilderPanel initialRunState={blocked} />
+      </I18nProvider>
+    );
+    expect(blockedHtml).toContain('data-testid="pipeline-status-blocked"');
+    expect(blockedHtml).toContain('forbidden rm');
+    expect(blockedHtml).toMatch(/data-testid="pipeline-run-btn"[^>]*disabled=""/);
+
+    const awaitingHtml = renderToStaticMarkup(
+      <I18nProvider language="ja">
+        <PipelineBuilderPanel
+          initialRunState={{
+            ...INITIAL_PIPELINE_RUN_STATE,
+            phase: 'awaiting_approval',
+            pipelineRunId: 'pipe_rev_1',
+            approvalId: 'apr_pipe_rev_1_0',
+            evaluation: makeEval('AgentReview', 'cat a | wc -l', 'missing operand'),
+          }}
+        />
+      </I18nProvider>
+    );
+    expect(awaitingHtml).toContain('承認待ち');
+    expect(awaitingHtml).toContain('状態を確認');
   });
 });

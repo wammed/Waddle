@@ -11,7 +11,15 @@ import {
   ChevronDown,
 } from 'lucide-react';
 import { useI18n } from '../i18n';
-import type { CommandRequest } from '../types';
+import { TauriApi } from '../services/tauriApi';
+import type {
+  ApprovalDisplayInfo,
+  CommandRequest,
+  CommandResult,
+  PipelineApprovalSubmitResponse,
+  PipelinePolicyEvaluation,
+  PipelineSafeExecuteResponse,
+} from '../types';
 
 export interface PipelineStage {
   id: string;
@@ -24,11 +32,73 @@ export interface PipelinePreset {
   stages: Array<{ command: string; explanation?: string }>;
 }
 
+export type PipelineRunPhase =
+  | 'idle'
+  | 'evaluating'
+  | 'awaiting_approval'
+  | 'approved_ready'
+  | 'executing'
+  | 'completed'
+  | 'failed'
+  | 'blocked';
+
+export type PipelineTerminalNotice = 'denied' | 'timed_out' | null;
+
+export interface PipelineRunState {
+  phase: PipelineRunPhase;
+  pipelineRunId: string | null;
+  approvalId: string | null;
+  evaluation: PipelinePolicyEvaluation | null;
+  result: CommandResult | null;
+  error: string | null;
+  notice: PipelineTerminalNotice;
+}
+
+export const INITIAL_PIPELINE_RUN_STATE: PipelineRunState = {
+  phase: 'idle',
+  pipelineRunId: null,
+  approvalId: null,
+  evaluation: null,
+  result: null,
+  error: null,
+  notice: null,
+};
+
+export function resetPipelineRunState(): PipelineRunState {
+  return { ...INITIAL_PIPELINE_RUN_STATE };
+}
+
+export interface PipelineApiClient {
+  pipelineEvaluate: (params: {
+    sessionId: string;
+    segments: string[];
+  }) => Promise<PipelinePolicyEvaluation>;
+  pipelineExecuteSafe: (params: {
+    sessionId: string;
+    paneId?: string | null;
+    segments: string[];
+  }) => Promise<PipelineSafeExecuteResponse>;
+  pipelineSubmitApproval: (params: {
+    sessionId: string;
+    paneId?: string | null;
+    segments: string[];
+  }) => Promise<PipelineApprovalSubmitResponse>;
+  pipelineExecuteApproved: (params: {
+    sessionId: string;
+    paneId?: string | null;
+    pipelineRunId: string;
+    segments: string[];
+  }) => Promise<CommandResult>;
+  agentListApprovalItems: (runId?: string | null) => Promise<{ items: ApprovalDisplayInfo[] }>;
+}
+
 export interface PipelineBuilderPanelProps {
-  onExecute: (pipelineCommand: string) => void;
   initialCommand?: string;
   stages?: PipelineStage[];
   onStagesChange?: (stages: PipelineStage[]) => void;
+  activeSessionId?: string;
+  activePaneId?: string;
+  initialRunState?: PipelineRunState;
 }
 
 export const DEFAULT_PIPELINE_STAGES: PipelineStage[] = [
@@ -122,19 +192,200 @@ export function composePipelineCommand(stages: PipelineStage[]): string {
     .join(' | ');
 }
 
-export function executePipelineCommand(
-  stages: PipelineStage[],
-  onExecute: (pipelineCommand: string) => void
-): string | null {
-  const composed = composePipelineCommand(stages);
-  if (!composed) return null;
-  onExecute(composed);
-  return composed;
+export function extractPipelineSegments(stages: PipelineStage[]): string[] {
+  return stages
+    .map((s) => s.command.trim())
+    .filter((c) => c.length > 0);
 }
 
 /**
- * Step 9.3 preparation for Step 9.4 Pipeline integration: builds a `CommandRequest`
- * matching the Rust contract without switching `executePipelineCommand` execution.
+ * Transitions `awaiting_approval` based on the latest approval registry snapshot.
+ * Never executes a pipeline automatically when approval becomes `approved_not_executed`.
+ */
+export function resolvePipelineApprovalState(
+  current: PipelineRunState,
+  items: ApprovalDisplayInfo[]
+): PipelineRunState {
+  if (current.phase !== 'awaiting_approval' || !current.pipelineRunId) {
+    return current;
+  }
+  const matched = items.find(
+    (item) =>
+      (current.approvalId && item.approval_id === current.approvalId) ||
+      item.run_id === current.pipelineRunId
+  );
+  if (!matched) {
+    return current;
+  }
+  if (matched.state === 'approved_not_executed') {
+    return {
+      ...current,
+      phase: 'approved_ready',
+      approvalId: matched.approval_id,
+      error: null,
+      notice: null,
+    };
+  }
+  if (matched.state === 'denied') {
+    return {
+      ...current,
+      phase: 'failed',
+      pipelineRunId: null,
+      approvalId: null,
+      notice: 'denied',
+      error: null,
+    };
+  }
+  if (matched.state === 'timed_out') {
+    return {
+      ...current,
+      phase: 'failed',
+      pipelineRunId: null,
+      approvalId: null,
+      notice: 'timed_out',
+      error: null,
+    };
+  }
+  return current;
+}
+
+/**
+ * Step 9.4 Pipeline Run state machine transition handler.
+ *
+ * - `approved_ready`: executes once via `pipelineExecuteApproved`.
+ * - `awaiting_approval`: refreshes approval status via `agentListApprovalItems` (approval != execution).
+ * - otherwise: evaluates whole pipeline via `pipelineEvaluate`:
+ *   - `AgentSafe` -> executes via `pipelineExecuteSafe`.
+ *   - `AgentReview` -> submits approval via `pipelineSubmitApproval` and waits in `awaiting_approval`.
+ *   - `AgentBlock` -> transitions to `blocked` with reason (neither executes nor submits approval).
+ */
+export async function runPipelineAction(params: {
+  current: PipelineRunState;
+  stages: PipelineStage[];
+  sessionId?: string;
+  paneId?: string | null;
+  api?: PipelineApiClient;
+  noSessionError?: string;
+}): Promise<PipelineRunState> {
+  const api = params.api ?? TauriApi;
+  const segments = extractPipelineSegments(params.stages);
+  if (segments.length === 0) {
+    return resetPipelineRunState();
+  }
+  if (!params.sessionId) {
+    return {
+      ...resetPipelineRunState(),
+      phase: 'failed',
+      error: params.noSessionError ?? 'No active terminal session is available.',
+    };
+  }
+
+  try {
+    if (params.current.phase === 'awaiting_approval' && params.current.pipelineRunId) {
+      const snapshot = await api.agentListApprovalItems(params.current.pipelineRunId);
+      return resolvePipelineApprovalState(params.current, snapshot.items);
+    }
+
+    if (params.current.phase === 'approved_ready' && params.current.pipelineRunId) {
+      const result = await api.pipelineExecuteApproved({
+        sessionId: params.sessionId,
+        paneId: params.paneId ?? null,
+        pipelineRunId: params.current.pipelineRunId,
+        segments,
+      });
+      return {
+        ...params.current,
+        phase: result.status === 'completed' ? 'completed' : 'failed',
+        pipelineRunId: null,
+        approvalId: null,
+        result,
+        error: null,
+        notice: null,
+      };
+    }
+
+    const evaluation = await api.pipelineEvaluate({
+      sessionId: params.sessionId,
+      segments,
+    });
+
+    if (evaluation.action === 'AgentBlock') {
+      return {
+        phase: 'blocked',
+        pipelineRunId: null,
+        approvalId: null,
+        evaluation,
+        result: null,
+        error: null,
+        notice: null,
+      };
+    }
+
+    if (evaluation.action === 'AgentSafe') {
+      const safeRes = await api.pipelineExecuteSafe({
+        sessionId: params.sessionId,
+        paneId: params.paneId ?? null,
+        segments,
+      });
+      if (!safeRes.executed) {
+        return {
+          phase: safeRes.evaluation.action === 'AgentBlock' ? 'blocked' : 'idle',
+          pipelineRunId: null,
+          approvalId: null,
+          evaluation: safeRes.evaluation,
+          result: null,
+          error: null,
+          notice: null,
+        };
+      }
+      return {
+        phase: safeRes.result?.status === 'completed' ? 'completed' : 'failed',
+        pipelineRunId: safeRes.pipeline_run_id ?? null,
+        approvalId: null,
+        evaluation: safeRes.evaluation,
+        result: safeRes.result ?? null,
+        error: null,
+        notice: null,
+      };
+    }
+
+    // AgentReview: submit approval request and wait without executing.
+    const submitRes = await api.pipelineSubmitApproval({
+      sessionId: params.sessionId,
+      paneId: params.paneId ?? null,
+      segments,
+    });
+    if (!submitRes.submitted) {
+      return {
+        phase: submitRes.evaluation.action === 'AgentBlock' ? 'blocked' : 'idle',
+        pipelineRunId: null,
+        approvalId: null,
+        evaluation: submitRes.evaluation,
+        result: null,
+        error: null,
+        notice: null,
+      };
+    }
+    return {
+      phase: 'awaiting_approval',
+      pipelineRunId: submitRes.pipeline_run_id ?? null,
+      approvalId: submitRes.approval_id ?? null,
+      evaluation: submitRes.evaluation,
+      result: null,
+      error: null,
+      notice: null,
+    };
+  } catch (err) {
+    return {
+      ...resetPipelineRunState(),
+      phase: 'failed',
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+/**
+ * Step 9.3/9.4 TS mirror of Rust `CommandRequest` for Pipeline requests.
  */
 export interface PipelineCommandRequestInput {
   requestId: string;
@@ -218,20 +469,27 @@ export function applyPipelinePreset(preset: PipelinePreset): PipelineStage[] {
 }
 
 export const PipelineBuilderPanel: React.FC<PipelineBuilderPanelProps> = ({
-  onExecute,
   initialCommand,
   stages: controlledStages,
   onStagesChange,
+  activeSessionId,
+  activePaneId,
+  initialRunState,
 }) => {
-  const { language } = useI18n();
+  const { language, t } = useI18n();
   const isJa = language === 'ja';
   const [internalStages, setInternalStages] = useState<PipelineStage[]>(
     () => parseInitialPipelineStages(initialCommand) ?? DEFAULT_PIPELINE_STAGES
   );
+  const [runState, setRunState] = useState<PipelineRunState>(
+    () => initialRunState ?? INITIAL_PIPELINE_RUN_STATE
+  );
   const stages = controlledStages ?? internalStages;
+  // Reset any pending run/approval state whenever stages change to prevent approval drift.
   const updateStages = (
     updater: PipelineStage[] | ((prev: PipelineStage[]) => PipelineStage[])
   ) => {
+    setRunState(resetPipelineRunState());
     if (onStagesChange) {
       const next = typeof updater === 'function' ? updater(stages) : updater;
       onStagesChange(next);
@@ -246,10 +504,12 @@ export const PipelineBuilderPanel: React.FC<PipelineBuilderPanelProps> = ({
     const parsed = parseInitialPipelineStages(initialCommand);
     if (parsed) {
       setInternalStages(parsed);
+      setRunState(resetPipelineRunState());
     }
   }, [initialCommand, controlledStages]);
 
   const fullPipelineCommand = composePipelineCommand(stages);
+  const isBusy = runState.phase === 'evaluating' || runState.phase === 'executing';
 
   const handleCopy = () => {
     navigator.clipboard.writeText(fullPipelineCommand);
@@ -257,8 +517,23 @@ export const PipelineBuilderPanel: React.FC<PipelineBuilderPanelProps> = ({
     setTimeout(() => setCopied(false), 1500);
   };
 
-  const handleRun = () => {
-    executePipelineCommand(stages, onExecute);
+  const handleRun = async () => {
+    if (isBusy) return;
+    const prev = runState;
+    setRunState({
+      ...prev,
+      phase: prev.phase === 'approved_ready' ? 'executing' : 'evaluating',
+      error: null,
+      notice: null,
+    });
+    const next = await runPipelineAction({
+      current: prev,
+      stages,
+      sessionId: activeSessionId,
+      paneId: activePaneId ?? null,
+      noSessionError: t.pipeline.noSessionError,
+    });
+    setRunState(next);
   };
 
   return (
@@ -366,6 +641,61 @@ export const PipelineBuilderPanel: React.FC<PipelineBuilderPanelProps> = ({
         </div>
       </div>
 
+      {/* Evaluation / Approval / Execution Status */}
+      {runState.phase !== 'idle' && (
+        <div
+          className={`pipeline-status-banner pipeline-status-${runState.phase}`}
+          data-testid={`pipeline-status-${runState.phase}`}
+        >
+          {runState.phase === 'evaluating' && <span>{t.pipeline.evaluating}</span>}
+          {runState.phase === 'executing' && <span>{t.pipeline.executing}</span>}
+          {runState.phase === 'awaiting_approval' && (
+            <div>
+              <strong>{t.pipeline.awaitingApprovalTitle}</strong>
+              <p>{t.pipeline.awaitingApprovalHint}</p>
+              {runState.evaluation?.reason && <p>{runState.evaluation.reason}</p>}
+            </div>
+          )}
+          {runState.phase === 'approved_ready' && (
+            <div>
+              <strong>{t.pipeline.approvedReadyTitle}</strong>
+              <p>{t.pipeline.approvedReadyHint}</p>
+            </div>
+          )}
+          {runState.phase === 'blocked' && (
+            <div>
+              <strong>{t.pipeline.blockedTitle}</strong>
+              {runState.evaluation?.reason && <p>{runState.evaluation.reason}</p>}
+            </div>
+          )}
+          {runState.result && (runState.phase === 'completed' || runState.phase === 'failed') && (
+            <div>
+              <strong>{t.pipeline.resultTitle}</strong>
+              <div>
+                <span>
+                  {t.pipeline.resultStatusLabel}: {runState.result.status}
+                </span>{' '}
+                <span>
+                  {t.pipeline.resultExitCodeLabel}: {runState.result.exit_code ?? '—'}
+                </span>{' '}
+                <span>
+                  {t.pipeline.resultDurationLabel}:{' '}
+                  {runState.result.duration_ms != null ? `${runState.result.duration_ms}ms` : '—'}
+                </span>
+              </div>
+            </div>
+          )}
+          {runState.notice === 'denied' && <p>{t.pipeline.deniedNotice}</p>}
+          {runState.notice === 'timed_out' && <p>{t.pipeline.timedOutNotice}</p>}
+          {runState.error && (
+            <div>
+              <strong>{t.pipeline.errorTitle}</strong>
+              <p>{runState.error}</p>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Live Preview & Action Footer */}
       <div className="pipeline-footer">
         <div>
@@ -393,9 +723,16 @@ export const PipelineBuilderPanel: React.FC<PipelineBuilderPanelProps> = ({
             className="pipeline-run-btn"
             data-testid="pipeline-run-btn"
             onClick={handleRun}
+            disabled={isBusy || !fullPipelineCommand || runState.phase === 'blocked'}
           >
             <Play size={13} fill="#11111b" />
-            {isJa ? 'ターミナルで即時実行' : 'Run in Terminal'}
+            {runState.phase === 'awaiting_approval'
+              ? t.pipeline.checkApprovalBtn
+              : runState.phase === 'approved_ready'
+                ? t.pipeline.runApprovedBtn
+                : isJa
+                  ? 'ターミナルで即時実行'
+                  : 'Run in Terminal'}
           </button>
         </div>
       </div>

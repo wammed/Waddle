@@ -2056,6 +2056,409 @@ fn matches_word_boundary(text: &str, word: &str) -> bool {
     false
 }
 
+/// Per-segment result returned by `CommandPolicy::evaluate_pipeline_policy` (Step 9.4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PipelineSegmentEvaluation {
+    pub index: usize,
+    pub segment: String,
+    pub action: AgentPolicyAction,
+    pub reason: String,
+    pub matched_pattern: Option<String>,
+}
+
+/// Non-forgeable typed witness that an entire pipeline passed Step 9.4 composition rules
+/// as `AgentSafe` (all segments `AgentSafe` under unchanged `evaluate_execution_policy`,
+/// strictly connected by unquoted single `|` with no redirections or substitutions).
+///
+/// Private fields and omission of `Deserialize` prevent constructing this outside
+/// `CommandPolicy::evaluate_pipeline_policy`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PipelineSafeCommand {
+    segments: Vec<String>,
+    raw_composed_command: String,
+    normalized_composed_command: String,
+    policy_decision: PolicyDecision,
+}
+
+impl PipelineSafeCommand {
+    pub fn segments(&self) -> &[String] {
+        &self.segments
+    }
+
+    pub fn raw_composed_command(&self) -> &str {
+        &self.raw_composed_command
+    }
+
+    pub fn normalized_composed_command(&self) -> &str {
+        &self.normalized_composed_command
+    }
+
+    pub fn policy_decision(&self) -> &PolicyDecision {
+        &self.policy_decision
+    }
+}
+
+/// Aggregate result returned by `CommandPolicy::evaluate_pipeline_policy` (Step 9.4).
+///
+/// Intentionally omits `Deserialize` and skips serializing `safe_command` so callers
+/// cannot forge or round-trip the typed Safe witness.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PipelinePolicyEvaluation {
+    pub action: AgentPolicyAction,
+    pub reason: String,
+    pub matched_pattern: Option<String>,
+    pub composed_command: String,
+    pub segments: Vec<PipelineSegmentEvaluation>,
+    pub block_classification: Option<AgentBlockClassification>,
+    #[serde(skip_serializing)]
+    safe_command: Option<PipelineSafeCommand>,
+}
+
+impl PipelinePolicyEvaluation {
+    pub fn to_policy_decision(&self) -> PolicyDecision {
+        PolicyDecision {
+            action: self.action,
+            reason: self.reason.clone(),
+        }
+    }
+
+    pub fn safe_command(&self) -> Option<&PipelineSafeCommand> {
+        self.safe_command.as_ref()
+    }
+
+    pub fn into_safe_command(self) -> Option<PipelineSafeCommand> {
+        self.safe_command
+    }
+}
+
+/// Checks a single pipeline segment for shell operators, redirections, substitutions,
+/// or trailing escapes that violate the Step 9.4 linear `stdout -> stdin` pipe rule.
+fn inspect_pipeline_segment_operators(seg: &str) -> Result<(), String> {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = seg.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        if c == '\'' && !in_double {
+            in_single = !in_single;
+            continue;
+        }
+        if c == '"' && !in_single {
+            in_double = !in_double;
+            continue;
+        }
+        if in_single {
+            continue;
+        }
+
+        if c == '$' && chars.peek() == Some(&'(') {
+            return Err("command substitution '$(' is forbidden".to_string());
+        }
+        if c == '`' {
+            return Err("backtick command substitution is forbidden".to_string());
+        }
+
+        if in_double {
+            if c == '\\' {
+                if let Some(&next_ch) = chars.peek() {
+                    if next_ch != '$' && next_ch != '`' {
+                        chars.next();
+                    }
+                }
+            }
+            continue;
+        }
+
+        match c {
+            '|' => {
+                if chars.peek() == Some(&'|') {
+                    return Err(
+                        "logical OR operator '||' is not allowed inside a segment".to_string()
+                    );
+                }
+                return Err("nested pipe '|' is not allowed inside a segment".to_string());
+            }
+            '&' => {
+                if chars.peek() == Some(&'&') {
+                    return Err("logical AND operator '&&' is not allowed".to_string());
+                }
+                if chars.peek() == Some(&'>') {
+                    return Err("redirection '&>' is not allowed".to_string());
+                }
+                return Err("background operator '&' is not allowed".to_string());
+            }
+            ';' => return Err("command separator ';' is not allowed".to_string()),
+            '>' => {
+                if chars.peek() == Some(&'(') {
+                    return Err("process substitution '>(' is not allowed".to_string());
+                }
+                return Err("output redirection '>' is not allowed".to_string());
+            }
+            '<' => {
+                if chars.peek() == Some(&'(') {
+                    return Err("process substitution '<(' is not allowed".to_string());
+                }
+                if chars.peek() == Some(&'<') {
+                    return Err("heredoc redirection '<<' is not allowed".to_string());
+                }
+                return Err("input redirection '<' is not allowed".to_string());
+            }
+            '(' | ')' => {
+                return Err("subshell/command substitution '(...)' is not allowed".to_string())
+            }
+            '\\' => {
+                if chars.next().is_none() {
+                    return Err(
+                        "trailing backslash escape is not allowed at segment boundary".to_string(),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if in_single || in_double {
+        return Err("unclosed quote at segment boundary".to_string());
+    }
+
+    Ok(())
+}
+
+/// Splits a composed pipeline string strictly on unquoted single `|`.
+/// Returns `None` if any non-pipe compound operator, redirection, substitution, or unclosed quote is found.
+fn split_unquoted_single_pipes(composed: &str) -> Option<Vec<String>> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = composed.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        if c == '\'' && !in_double {
+            in_single = !in_single;
+            current.push(c);
+            continue;
+        }
+        if c == '"' && !in_single {
+            in_double = !in_double;
+            current.push(c);
+            continue;
+        }
+        if in_single {
+            current.push(c);
+            continue;
+        }
+        if (c == '$' && chars.peek() == Some(&'(')) || c == '`' {
+            return None;
+        }
+        if in_double {
+            current.push(c);
+            if c == '\\' {
+                if let Some(&next_ch) = chars.peek() {
+                    if next_ch != '$' && next_ch != '`' {
+                        current.push(chars.next().unwrap());
+                    }
+                }
+            }
+            continue;
+        }
+        match c {
+            '|' => {
+                if chars.peek() == Some(&'|') {
+                    return None;
+                }
+                let trimmed = current.trim();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                parts.push(trimmed.to_string());
+                current.clear();
+            }
+            '&' | ';' | '>' | '<' | '(' | ')' => return None,
+            '\\' => {
+                current.push(c);
+                current.push(chars.next()?);
+            }
+            _ => current.push(c),
+        }
+    }
+    if in_single || in_double {
+        return None;
+    }
+    let trimmed = current.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    parts.push(trimmed.to_string());
+    Some(parts)
+}
+
+impl CommandPolicy {
+    /// Step 9.4: Evaluates an entire Pipeline as a single unit layered strictly on top of
+    /// unchanged `evaluate_execution_policy`.
+    ///
+    /// Rules:
+    /// 1. Evaluates the composed string via `evaluate_execution_policy`; if `AgentBlock`, returns `AgentBlock`.
+    /// 2. Evaluates each segment via `evaluate_execution_policy`; if any is `AgentBlock`, returns `AgentBlock`.
+    /// 3. Overall `AgentSafe` requires ALL of:
+    ///    (a) every segment is `AgentSafe`,
+    ///    (b) connections are strictly unquoted single `|` (no `&&`, `||`, `;`, `&`),
+    ///    (c) no redirections (`>`, `>>`, `<`, `&>`, `<<`),
+    ///    (d) no command/process substitutions,
+    ///    (e) composed string splits back into the exact trimmed segment sequence (linear stdout -> stdin).
+    /// 4. Otherwise returns `AgentReview` (fail-closed) with specific segment/rule reasons.
+    pub fn evaluate_pipeline_policy(
+        segments: &[String],
+        ctx: &AgentNormalizationContext<'_>,
+    ) -> Result<PipelinePolicyEvaluation, String> {
+        if segments.is_empty() {
+            return Err("Pipeline must contain at least one segment".to_string());
+        }
+        let mut trimmed_segments = Vec::with_capacity(segments.len());
+        for (idx, raw) in segments.iter().enumerate() {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(format!("Pipeline segment #{} must not be empty", idx + 1));
+            }
+            trimmed_segments.push(trimmed.to_string());
+        }
+
+        let composed_command = trimmed_segments.join(" | ");
+
+        // 1. Evaluate composed command as a whole.
+        let composed_eval = Self::evaluate_execution_policy(&composed_command, ctx);
+
+        // 2. Evaluate each segment individually.
+        let mut segment_evals = Vec::with_capacity(trimmed_segments.len());
+        let mut normalized_segments = Vec::with_capacity(trimmed_segments.len());
+        let mut first_blocked_segment: Option<(
+            usize,
+            &str,
+            Option<String>,
+            Option<AgentBlockClassification>,
+        )> = None;
+        let mut review_reasons = Vec::new();
+        let mut composition_failures = Vec::new();
+
+        for (idx, seg) in trimmed_segments.iter().enumerate() {
+            let eval = Self::evaluate_execution_policy(seg, ctx);
+            if eval.action == AgentPolicyAction::AgentBlock && first_blocked_segment.is_none() {
+                first_blocked_segment = Some((
+                    idx,
+                    // Store reason below after push or clone now
+                    "",
+                    eval.matched_pattern.clone(),
+                    eval.block_classification.clone(),
+                ));
+            }
+            if eval.action == AgentPolicyAction::AgentReview {
+                review_reasons.push(format!("segment #{}: {}", idx + 1, eval.reason));
+            }
+            if let Err(reason) = inspect_pipeline_segment_operators(seg) {
+                composition_failures.push(format!("segment #{}: {}", idx + 1, reason));
+            }
+            normalized_segments.push(
+                eval.normalized_command
+                    .clone()
+                    .unwrap_or_else(|| seg.clone()),
+            );
+            segment_evals.push(PipelineSegmentEvaluation {
+                index: idx,
+                segment: seg.clone(),
+                action: eval.action,
+                reason: eval.reason,
+                matched_pattern: eval.matched_pattern,
+            });
+        }
+
+        // Propagate full-command AgentBlock first (inherits its exact reason/classification).
+        if composed_eval.action == AgentPolicyAction::AgentBlock {
+            return Ok(PipelinePolicyEvaluation {
+                action: AgentPolicyAction::AgentBlock,
+                reason: composed_eval.reason,
+                matched_pattern: composed_eval.matched_pattern,
+                composed_command,
+                segments: segment_evals,
+                block_classification: composed_eval.block_classification,
+                safe_command: None,
+            });
+        }
+
+        // Propagate any segment-level AgentBlock.
+        if let Some((idx, _, matched_pattern, block_classification)) = first_blocked_segment {
+            let seg_reason = &segment_evals[idx].reason;
+            return Ok(PipelinePolicyEvaluation {
+                action: AgentPolicyAction::AgentBlock,
+                reason: format!("Pipeline segment #{} is blocked: {}", idx + 1, seg_reason),
+                matched_pattern,
+                composed_command,
+                segments: segment_evals,
+                block_classification,
+                safe_command: None,
+            });
+        }
+
+        // Verify linear stdout -> stdin structural round-trip.
+        if split_unquoted_single_pipes(&composed_command).as_deref()
+            != Some(trimmed_segments.as_slice())
+        {
+            composition_failures.push(
+                "composed pipeline does not match a linear sequence of single '|' pipes"
+                    .to_string(),
+            );
+        }
+
+        // Overall AgentSafe requires all segments AgentSafe AND zero composition failures.
+        if review_reasons.is_empty() && composition_failures.is_empty() {
+            let reason = if trimmed_segments.len() == 1 {
+                format!(
+                    "Single pipeline segment passed AgentSafe: {}",
+                    segment_evals[0].reason
+                )
+            } else {
+                format!(
+                    "All {} pipeline segments passed AgentSafe with linear single-pipe stdout->stdin composition",
+                    trimmed_segments.len()
+                )
+            };
+            let normalized_composed_command = normalized_segments.join(" | ");
+            let policy_decision = PolicyDecision {
+                action: AgentPolicyAction::AgentSafe,
+                reason: reason.clone(),
+            };
+            return Ok(PipelinePolicyEvaluation {
+                action: AgentPolicyAction::AgentSafe,
+                reason,
+                matched_pattern: None,
+                composed_command: composed_command.clone(),
+                segments: segment_evals,
+                block_classification: None,
+                safe_command: Some(PipelineSafeCommand {
+                    segments: trimmed_segments,
+                    raw_composed_command: composed_command,
+                    normalized_composed_command,
+                    policy_decision,
+                }),
+            });
+        }
+
+        // Otherwise fail-closed to AgentReview with concrete diagnostics.
+        let mut details = Vec::new();
+        details.extend(composition_failures);
+        details.extend(review_reasons);
+        let reason = format!("Pipeline requires approval ({})", details.join("; "));
+        Ok(PipelinePolicyEvaluation {
+            action: AgentPolicyAction::AgentReview,
+            reason,
+            matched_pattern: Some("pipeline_review".to_string()),
+            composed_command,
+            segments: segment_evals,
+            block_classification: None,
+            safe_command: None,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3091,5 +3494,132 @@ mod tests {
             assert_eq!(decision.action, unified.action);
             assert_eq!(decision.reason, unified.reason);
         }
+    }
+
+    #[test]
+    fn test_step9_4_pipeline_policy_matrix_preserves_existing_strict_rules() {
+        let cwd = std::env::current_dir().unwrap();
+        let ctx =
+            AgentNormalizationContext::with_workspace_and_cwd_paths(Some(&cwd), Some(&cwd), false);
+
+        // 1. Empty input -> Err
+        assert!(CommandPolicy::evaluate_pipeline_policy(&[], &ctx).is_err());
+        assert!(CommandPolicy::evaluate_pipeline_policy(&["   ".to_string()], &ctx).is_err());
+        assert!(CommandPolicy::evaluate_pipeline_policy(
+            &["pwd".to_string(), "".to_string()],
+            &ctx
+        )
+        .is_err());
+
+        // 2. Single-segment AgentSafe command -> Safe with typed witness
+        let single = CommandPolicy::evaluate_pipeline_policy(&["pwd".to_string()], &ctx).unwrap();
+        assert_eq!(single.action, AgentPolicyAction::AgentSafe);
+        assert!(single.safe_command().is_some());
+        assert_eq!(
+            single.to_policy_decision().action,
+            AgentPolicyAction::AgentSafe
+        );
+
+        // 3. Multi-segment all-AgentSafe single-pipe -> Safe with typed witness
+        let all_safe = CommandPolicy::evaluate_pipeline_policy(
+            &["ls -la".to_string(), "cat Cargo.toml".to_string()],
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!(all_safe.action, AgentPolicyAction::AgentSafe);
+        assert!(all_safe.safe_command().is_some());
+        assert_eq!(all_safe.composed_command, "ls -la | cat Cargo.toml");
+
+        // 4. Preset typical examples under unchanged strict segment rules (Option A):
+        // grep without file operand / wc without file operand / ps,sort,awk outside allowlist -> AgentReview
+        let cat_grep_wc = CommandPolicy::evaluate_pipeline_policy(
+            &[
+                "cat Cargo.toml".to_string(),
+                "grep -i \"name\"".to_string(),
+                "wc -l".to_string(),
+            ],
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!(cat_grep_wc.action, AgentPolicyAction::AgentReview);
+        assert!(cat_grep_wc.safe_command().is_none());
+        assert!(cat_grep_wc.reason.contains("segment #2"));
+        assert!(cat_grep_wc.reason.contains("segment #3"));
+
+        let ps_sort_awk_head = CommandPolicy::evaluate_pipeline_policy(
+            &[
+                "ps aux".to_string(),
+                "sort -rk 4".to_string(),
+                "awk '{print $2, $4, $11}'".to_string(),
+                "head -n 10".to_string(),
+            ],
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!(ps_sort_awk_head.action, AgentPolicyAction::AgentReview);
+        assert!(ps_sort_awk_head.safe_command().is_none());
+        assert!(ps_sort_awk_head.reason.contains("segment #1"));
+
+        // 5. Any AgentReview segment -> overall Review
+        let review_seg = CommandPolicy::evaluate_pipeline_policy(
+            &["ls -la".to_string(), "head -n 5".to_string()],
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!(review_seg.action, AgentPolicyAction::AgentReview);
+        assert!(review_seg.safe_command().is_none());
+
+        // 6. Any AgentBlock segment -> overall Block
+        let block_rm = CommandPolicy::evaluate_pipeline_policy(
+            &["cat Cargo.toml".to_string(), "rm -f Cargo.toml".to_string()],
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!(block_rm.action, AgentPolicyAction::AgentBlock);
+        assert!(block_rm.safe_command().is_none());
+        assert!(block_rm.block_classification.is_some());
+
+        // 7. Compound operators (&&, ||, ;) -> never Safe
+        for bad in [
+            vec!["ls -la && pwd".to_string()],
+            vec!["ls -la".to_string(), "pwd || pwd".to_string()],
+            vec!["ls -la".to_string(), "pwd; ls -la".to_string()],
+            vec!["ls -la &".to_string()],
+        ] {
+            let eval = CommandPolicy::evaluate_pipeline_policy(&bad, &ctx).unwrap();
+            assert_ne!(
+                eval.action,
+                AgentPolicyAction::AgentSafe,
+                "Compound operator {:?} must never be AgentSafe",
+                bad
+            );
+            assert!(eval.safe_command().is_none());
+        }
+
+        // 8. Redirection and command substitution -> never Safe (Block)
+        for bad in [
+            vec!["cat Cargo.toml > out.txt".to_string()],
+            vec!["cat Cargo.toml".to_string(), "echo $(pwd)".to_string()],
+            vec!["ls -la".to_string(), "cat `which ls`".to_string()],
+        ] {
+            let eval = CommandPolicy::evaluate_pipeline_policy(&bad, &ctx).unwrap();
+            assert_eq!(
+                eval.action,
+                AgentPolicyAction::AgentBlock,
+                "Unsafe syntax {:?} must be AgentBlock, got {:?}",
+                bad,
+                eval
+            );
+            assert!(eval.safe_command().is_none());
+        }
+
+        // 9. Input redirection '<' -> never Safe
+        let input_redir = CommandPolicy::evaluate_pipeline_policy(
+            &["cat Cargo.toml < Cargo.toml".to_string()],
+            &ctx,
+        )
+        .unwrap();
+        assert_ne!(input_redir.action, AgentPolicyAction::AgentSafe);
+        assert!(input_redir.safe_command().is_none());
     }
 }

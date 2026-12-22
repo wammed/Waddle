@@ -1716,6 +1716,33 @@ fn build_masked_audit_entry(
     }
 }
 
+/// Persists a Pipeline Safe execution audit row using the existing `auto` vocabulary
+/// and masked entry builder (Step 9.4; no new vocabulary or DB schema change).
+pub fn record_pipeline_auto_audit(
+    pipeline_run_id: &str,
+    raw_command: &str,
+    policy_reason: &str,
+    exit_code: Option<i32>,
+    history_store: &HistoryStore,
+    created_at_ms: i64,
+) -> Result<AgentAuditEntry, ApprovalModelError> {
+    let mut entry = build_masked_audit_entry(
+        "aud_pipe_auto",
+        pipeline_run_id,
+        0,
+        raw_command,
+        AgentPolicyAction::AgentSafe,
+        policy_reason,
+        AuditApprovalVocabulary::Auto,
+        created_at_ms,
+    );
+    entry.exit_code = exit_code;
+    history_store
+        .insert_audit_entry(&entry)
+        .map_err(|reason| ApprovalModelError::AuditLogWriteFailed { reason })?;
+    Ok(entry)
+}
+
 /// Persists Phase 4 delegation/aggregation outcomes (`auto`, `deferred`, `limit_stopped`,
 /// `blocked`, `awaiting_approval`) atomically into `agent_audit_log` (`Step 6.8`).
 pub fn record_phase4_outcome_audit(
