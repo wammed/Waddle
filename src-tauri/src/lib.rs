@@ -1717,8 +1717,105 @@ mod step9_4_pipeline_tests {
             children.join(", ")
         };
 
+        let syscall_summary = match std::fs::read_to_string(format!("/proc/{pid}/syscall")) {
+            Ok(raw) => {
+                let trimmed = raw.trim();
+                let parts: Vec<&str> = trimmed.split_whitespace().collect();
+                let decoded = match parts.first().copied() {
+                    Some("7") => {
+                        let nfds = parts.get(2).copied().unwrap_or("?");
+                        let timeout = parts.get(3).copied().unwrap_or("?");
+                        format!(" (x86_64 poll nfds={nfds} timeout_ms={timeout})")
+                    }
+                    Some("271") => {
+                        let nfds = parts.get(2).copied().unwrap_or("?");
+                        let tsp = parts.get(3).copied().unwrap_or("?");
+                        format!(" (x86_64 ppoll nfds={nfds} tsp_ptr={tsp})")
+                    }
+                    Some("270") => {
+                        let nfds = parts.get(1).copied().unwrap_or("?");
+                        let tsp = parts.get(5).copied().unwrap_or("?");
+                        format!(" (x86_64 pselect6 nfds={nfds} tsp_ptr={tsp})")
+                    }
+                    Some("0") => {
+                        let fd = parts.get(1).copied().unwrap_or("?");
+                        let count = parts.get(3).copied().unwrap_or("?");
+                        format!(" (x86_64 read fd={fd} count={count})")
+                    }
+                    _ => String::new(),
+                };
+                format!("{trimmed}{decoded}")
+            }
+            Err(e) => format!("unavailable({e})"),
+        };
+
+        let mut fds: Vec<(u32, String)> = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(format!("/proc/{pid}/fd")) {
+            for entry in entries.flatten() {
+                let Ok(fd_num) = entry.file_name().to_string_lossy().parse::<u32>() else {
+                    continue;
+                };
+                let target = std::fs::read_link(entry.path())
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|e| format!("err({e})"));
+                fds.push((fd_num, target));
+            }
+        }
+        fds.sort_by_key(|(n, _)| *n);
+        let fd_summary = if fds.is_empty() {
+            "none_or_unreadable".to_string()
+        } else {
+            fds.iter()
+                .map(|(n, t)| format!("{n}->{t}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+
+        let io_summary = match std::fs::read_to_string(format!("/proc/{pid}/io")) {
+            Ok(io) => io
+                .lines()
+                .filter(|line| {
+                    matches!(
+                        line.split(':').next(),
+                        Some("rchar" | "wchar" | "syscr" | "syscw" | "read_bytes" | "write_bytes")
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" | "),
+            Err(e) => format!("unavailable({e})"),
+        };
+
+        let environ_summary = match std::fs::read(format!("/proc/{pid}/environ")) {
+            Ok(bytes) => bytes
+                .split(|b| *b == 0)
+                .filter(|entry| !entry.is_empty())
+                .filter_map(|entry| std::str::from_utf8(entry).ok())
+                .filter(|kv| {
+                    let key = kv.split('=').next().unwrap_or("");
+                    matches!(
+                        key,
+                        "TERM"
+                            | "COLORTERM"
+                            | "PROMPT_COMMAND"
+                            | "PS1"
+                            | "PS0"
+                            | "SHELL"
+                            | "HOME"
+                            | "PWD"
+                            | "ENV"
+                    ) || key.starts_with("WADDLE_")
+                        || key.starts_with("BASH")
+                        || key.starts_with("KITTY_")
+                })
+                .collect::<Vec<_>>()
+                .join(" | "),
+            Err(e) => format!("unavailable({e})"),
+        };
+
         format!(
-            "proc=[{stat_summary}] status=[{status_summary}] wchan=[{wchan}] children=[{children_summary}]"
+            "proc=[{stat_summary}] status=[{status_summary}] wchan=[{wchan}] \
+             children=[{children_summary}] syscall=[{syscall_summary}] \
+             fds=[{fd_summary}] io=[{io_summary}] environ=[{environ_summary}]"
         )
     }
 
