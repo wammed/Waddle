@@ -1732,6 +1732,59 @@ mod step9_4_pipeline_tests {
     }
 
     #[tokio::test]
+    async fn pipeline_filter_safe_executes_without_approval_and_writes_auto_audit() {
+        let ws = TempDir::new("filter_safe");
+        std::fs::write(
+            ws.0.join("Cargo.toml"),
+            "[package]\nname = \"waddle\"\nversion = \"0.1.0\"\n# name comment\n",
+        )
+        .unwrap();
+        let (pty, session_id, supervisor) = setup_bash_pty(&ws).await;
+        let store = HistoryStore::open_in_memory().unwrap();
+        let segments = vec![
+            "cat Cargo.toml".to_string(),
+            "grep -i \"name\"".to_string(),
+            "wc -l".to_string(),
+        ];
+
+        let eval = pipeline_evaluate_impl(&pty, &session_id, &segments)
+            .await
+            .unwrap();
+        assert_eq!(eval.action, AgentPolicyAction::AgentSafe);
+
+        let safe_res = pipeline_execute_safe_impl(
+            &pty,
+            &supervisor,
+            &store,
+            &session_id,
+            Some("pane-pipe-filter".to_string()),
+            &segments,
+            1_500,
+        )
+        .await
+        .unwrap();
+        assert!(safe_res.executed);
+        let run_id = safe_res.pipeline_run_id.unwrap();
+        assert!(run_id.starts_with("pipe_"));
+        let result = safe_res.result.unwrap();
+        assert_eq!(result.status, CommandState::Completed);
+        assert_eq!(result.exit_code, Some(0));
+        assert!(result.output_masked.contains('2'));
+        assert!(result.started_at_ms.is_some());
+        assert!(result.finished_at_ms.is_some());
+        assert_eq!(result.termination_reason, None);
+
+        let audit = store.query_audit_entries(Some(&run_id), None).unwrap();
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0].approval_status, "auto");
+        assert_eq!(audit[0].step_index, 0);
+        assert_eq!(audit[0].exit_code, Some(0));
+
+        assert_eq!(pty.session_lock_holder(&session_id).await.unwrap(), None);
+        let _ = pty.close(&session_id).await;
+    }
+
+    #[tokio::test]
     async fn pipeline_review_requires_approval_consumes_ticket_once_and_blocks_double_run() {
         let ws = TempDir::new("review");
         std::fs::write(ws.0.join("app.log"), "ok\nerror one\nerror two\n").unwrap();
@@ -1740,7 +1793,7 @@ mod step9_4_pipeline_tests {
         let registry = tokio::sync::Mutex::new(ApprovalRegistry::new());
         let segments = vec![
             "cat app.log".to_string(),
-            "grep -i \"error\"".to_string(),
+            "awk '/error/'".to_string(),
             "wc -l".to_string(),
         ];
 

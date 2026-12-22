@@ -6,6 +6,25 @@
 //! - Any unknown flag, missing required operand (e.g., stdin-blocking `cat` / `head` / `tail`
 //!   without file paths), dangerous/external-exec flag, or symlink-dereferencing flag is
 //!   rejected from `AgentSafe` (`AgentReview` or `AgentBlock`).
+//!
+//! Stdin-filter exception (2026-12-22):
+//! - For the 5 existing filter commands (`cat`, `head`, `tail`, `wc`, `grep`), omitted file
+//!   operands are permitted ONLY in a provable pipe stdin context (`StdinSource::Pipe`, passed
+//!   exclusively by `CommandPolicy::evaluate_pipeline_policy` for segments with `idx >= 1`).
+//! - In terminal context (Agent routes, standalone commands, pipeline segment `idx == 0`, and
+//!   composed-command evaluation), omitted operands remain rejected to prevent stdin hangs.
+//! - Explicit stdin operand `-`, unknown flags, and dangerous flags remain rejected in all contexts.
+
+/// Provenance of stdin supplied to argv schema validation.
+///
+/// `Terminal` is the default and preserves the strict Phase 6 operand checks (preventing
+/// stdin-blocking hangs). `Pipe` is passed strictly for Pipeline segments after the first
+/// (`idx >= 1`) where upstream stdout feeds stdin linearly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StdinSource {
+    Terminal,
+    Pipe,
+}
 
 /// Explicit schema description for documentation, auditing, and testing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,23 +48,23 @@ pub const ALLOWLIST_ARGV_SCHEMAS: &[CommandArgvSchemaDoc] = &[
     },
     CommandArgvSchemaDoc {
         command: "cat",
-        allowed_summary: "Short flags [nbsETvAet] (combinable), safe long flags (--number, --number-nonblank, --squeeze-blank, --show-ends, --show-tabs, --show-nonprinting, --show-all), '--', and >=1 workspace paths",
-        forbidden_or_review_flags: "0 file args / '-' (stdin hang), unknown flags",
+        allowed_summary: "Short flags [nbsETvAet] (combinable), safe long flags (--number, --number-nonblank, --squeeze-blank, --show-ends, --show-tabs, --show-nonprinting, --show-all), '--', and >=1 workspace paths (0 file args allowed only in pipe context, idx >= 1)",
+        forbidden_or_review_flags: "0 file args in terminal context (stdin hang; pipe context only), '-' in any context, unknown flags",
     },
     CommandArgvSchemaDoc {
         command: "head",
-        allowed_summary: "-n/-c <uint>, --lines/--bytes <uint> (or =<uint>), [qvz] / --quiet / --silent / --verbose / --zero-terminated, '--', and >=1 workspace paths",
-        forbidden_or_review_flags: "0 file args / '-' (stdin hang), non-numeric counts, unknown flags",
+        allowed_summary: "-n/-c <uint>, --lines/--bytes <uint> (or =<uint>), [qvz] / --quiet / --silent / --verbose / --zero-terminated, '--', and >=1 workspace paths (0 file args allowed only in pipe context, idx >= 1)",
+        forbidden_or_review_flags: "0 file args in terminal context (stdin hang; pipe context only), '-' in any context, non-numeric counts, unknown flags",
     },
     CommandArgvSchemaDoc {
         command: "tail",
-        allowed_summary: "-n/-c <[+]uint>, --lines/--bytes <[+]uint> (or =<[+]uint>), [qvz] / --quiet / --silent / --verbose / --zero-terminated, '--', and >=1 workspace paths",
-        forbidden_or_review_flags: "-f, -F, --follow*, --pid*, --retry, -s/--sleep-interval (streaming/hang), 0 file args / '-', unknown flags",
+        allowed_summary: "-n/-c <[+]uint>, --lines/--bytes <[+]uint> (or =<[+]uint>), [qvz] / --quiet / --silent / --verbose / --zero-terminated, '--', and >=1 workspace paths (0 file args allowed only in pipe context, idx >= 1)",
+        forbidden_or_review_flags: "-f, -F, --follow*, --pid*, --retry, -s/--sleep-interval (streaming/hang), 0 file args in terminal context (pipe context only), '-' in any context, unknown flags",
     },
     CommandArgvSchemaDoc {
         command: "wc",
-        allowed_summary: "Short flags [lwcmL] (combinable), long flags (--lines, --words, --bytes, --chars, --max-line-length), '--', and >=1 workspace paths",
-        forbidden_or_review_flags: "--files0-from* (external file-list read), 0 file args / '-', unknown flags",
+        allowed_summary: "Short flags [lwcmL] (combinable), long flags (--lines, --words, --bytes, --chars, --max-line-length), '--', and >=1 workspace paths (0 file args allowed only in pipe context, idx >= 1)",
+        forbidden_or_review_flags: "--files0-from* (external file-list read), 0 file args in terminal context (pipe context only), '-' in any context, unknown flags",
     },
     CommandArgvSchemaDoc {
         command: "file",
@@ -69,8 +88,8 @@ pub const ALLOWLIST_ARGV_SCHEMAS: &[CommandArgvSchemaDoc] = &[
     },
     CommandArgvSchemaDoc {
         command: "grep",
-        allowed_summary: "Read-only search flags ([rnHhivwxFEGlcoqsbI], -e/-A/-B/-C/-m, --recursive, --max-count=*, --include=*, --exclude=*, --exclude-dir=*), '--', pattern + paths (or -r with >=1 pos)",
-        forbidden_or_review_flags: "-R/--dereference-recursive, -f/--file*, --exclude-from*, stdin-only without -r, unknown flags",
+        allowed_summary: "Read-only search flags ([rnHhivwxFEGlcoqsbI], -e/-A/-B/-C/-m, --recursive, --max-count=*, --include=*, --exclude=*, --exclude-dir=*), '--', pattern + paths (or -r with >=1 pos; in pipe context idx >= 1: non-recursive pattern-only or -e/--regexp with 0 file args)",
+        forbidden_or_review_flags: "-R/--dereference-recursive, -f/--file*, --exclude-from*, stdin-only without -r in terminal context (0 file args allowed only in pipe context, idx >= 1), '-' in any context, unknown flags",
     },
     CommandArgvSchemaDoc {
         command: "find",
@@ -92,18 +111,31 @@ pub fn validate_command_argv_schema(
     exec_name: &str,
     args: &[String],
 ) -> Result<(), (String, &'static str)> {
+    validate_command_argv_schema_with_stdin(exec_name, args, StdinSource::Terminal)
+}
+
+/// Validates `args` against the per-command `argv` schema using the given `stdin_source`.
+///
+/// Only the 5 stdin-filter commands (`cat`, `head`, `tail`, `wc`, `grep`) relax omitted
+/// operand checks under `StdinSource::Pipe`. All other commands and all flag/`-` rejections
+/// are unchanged regardless of `stdin_source`.
+pub(crate) fn validate_command_argv_schema_with_stdin(
+    exec_name: &str,
+    args: &[String],
+    stdin_source: StdinSource,
+) -> Result<(), (String, &'static str)> {
     match exec_name {
         "ls" => validate_ls(args),
         "pwd" => validate_pwd(args),
-        "cat" => validate_cat(args),
-        "head" => validate_head_or_tail(args, false),
-        "tail" => validate_head_or_tail(args, true),
-        "wc" => validate_wc(args),
+        "cat" => validate_cat(args, stdin_source),
+        "head" => validate_head_or_tail(args, false, stdin_source),
+        "tail" => validate_head_or_tail(args, true, stdin_source),
+        "wc" => validate_wc(args, stdin_source),
         "file" => validate_file(args),
         "stat" => validate_stat(args),
         "which" => validate_which(args),
         "rg" => validate_rg(args),
-        "grep" => validate_grep(args),
+        "grep" => validate_grep(args, stdin_source),
         "find" => validate_find(args),
         "git" => validate_git(args),
         _ => Err((
@@ -260,7 +292,7 @@ fn validate_pwd(args: &[String]) -> Result<(), (String, &'static str)> {
     ))
 }
 
-fn validate_cat(args: &[String]) -> Result<(), (String, &'static str)> {
+fn validate_cat(args: &[String], stdin_source: StdinSource) -> Result<(), (String, &'static str)> {
     const SHORT: &[char] = &['n', 'b', 's', 'E', 'T', 'v', 'A', 'e', 't'];
     let mut after_ddash = false;
     let mut path_count = 0usize;
@@ -296,13 +328,17 @@ fn validate_cat(args: &[String]) -> Result<(), (String, &'static str)> {
             path_count += 1;
         }
     }
-    if path_count == 0 {
+    if path_count == 0 && stdin_source != StdinSource::Pipe {
         return Err(reject_missing_operand("cat", "at least one file path"));
     }
     Ok(())
 }
 
-fn validate_head_or_tail(args: &[String], is_tail: bool) -> Result<(), (String, &'static str)> {
+fn validate_head_or_tail(
+    args: &[String],
+    is_tail: bool,
+    stdin_source: StdinSource,
+) -> Result<(), (String, &'static str)> {
     let cmd = if is_tail { "tail" } else { "head" };
     let mut after_ddash = false;
     let mut path_count = 0usize;
@@ -397,13 +433,13 @@ fn validate_head_or_tail(args: &[String], is_tail: bool) -> Result<(), (String, 
         i += 1;
     }
 
-    if path_count == 0 {
+    if path_count == 0 && stdin_source != StdinSource::Pipe {
         return Err(reject_missing_operand(cmd, "at least one file path"));
     }
     Ok(())
 }
 
-fn validate_wc(args: &[String]) -> Result<(), (String, &'static str)> {
+fn validate_wc(args: &[String], stdin_source: StdinSource) -> Result<(), (String, &'static str)> {
     const SHORT: &[char] = &['l', 'w', 'c', 'm', 'L'];
     let mut after_ddash = false;
     let mut path_count = 0usize;
@@ -433,7 +469,7 @@ fn validate_wc(args: &[String]) -> Result<(), (String, &'static str)> {
             path_count += 1;
         }
     }
-    if path_count == 0 {
+    if path_count == 0 && stdin_source != StdinSource::Pipe {
         return Err(reject_missing_operand("wc", "at least one file path"));
     }
     Ok(())
@@ -753,7 +789,7 @@ fn validate_rg(args: &[String]) -> Result<(), (String, &'static str)> {
     Ok(())
 }
 
-fn validate_grep(args: &[String]) -> Result<(), (String, &'static str)> {
+fn validate_grep(args: &[String], stdin_source: StdinSource) -> Result<(), (String, &'static str)> {
     const SHORT_BOOL: &[char] = &[
         'r', 'n', 'H', 'h', 'i', 'v', 'w', 'x', 'F', 'E', 'G', 'l', 'c', 'o', 'q', 's', 'b', 'I',
     ];
@@ -878,9 +914,11 @@ fn validate_grep(args: &[String]) -> Result<(), (String, &'static str)> {
         i += 1;
     }
 
-    let ok = if has_e {
-        is_recursive || pos_count >= 1
-    } else if is_recursive {
+    let ok = if is_recursive {
+        pos_count >= 1
+    } else if has_e {
+        stdin_source == StdinSource::Pipe || pos_count >= 1
+    } else if stdin_source == StdinSource::Pipe {
         pos_count >= 1
     } else {
         pos_count >= 2

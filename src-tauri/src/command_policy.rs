@@ -1,4 +1,4 @@
-use crate::agent_review::argv_schema::validate_command_argv_schema;
+use crate::agent_review::argv_schema::{validate_command_argv_schema_with_stdin, StdinSource};
 use crate::agent_review::block_policy::{
     classify_block_pattern, inspect_build_or_test_command, AgentBlockClassification,
 };
@@ -632,6 +632,14 @@ impl CommandPolicy {
         cmd: &str,
         ctx: &AgentNormalizationContext<'_>,
     ) -> AgentPolicyEvaluation {
+        Self::evaluate_execution_policy_with_stdin(cmd, ctx, StdinSource::Terminal)
+    }
+
+    fn evaluate_execution_policy_with_stdin(
+        cmd: &str,
+        ctx: &AgentNormalizationContext<'_>,
+        stdin_source: StdinSource,
+    ) -> AgentPolicyEvaluation {
         const AGENT_CMD_MAX_LEN: usize = 4096;
 
         if cmd.bytes().any(|b| b < 0x20 || b == 0x7f) {
@@ -773,10 +781,12 @@ impl CommandPolicy {
             }
         };
 
-        // 8. Command-specific argv schema validation (Step 6.3)
-        if let Err((reason, pat)) =
-            validate_command_argv_schema(&norm_exec.command_name, &argv[1..])
-        {
+        // 8. Command-specific argv schema validation (Step 6.3 + stdin-filter pipe context)
+        if let Err((reason, pat)) = validate_command_argv_schema_with_stdin(
+            &norm_exec.command_name,
+            &argv[1..],
+            stdin_source,
+        ) {
             if let Some(block_eval) = check_d_p0_08_block_on_args(&argv[1..], ctx) {
                 return block_eval;
             }
@@ -2339,7 +2349,12 @@ impl CommandPolicy {
         let mut composition_failures = Vec::new();
 
         for (idx, seg) in trimmed_segments.iter().enumerate() {
-            let eval = Self::evaluate_execution_policy(seg, ctx);
+            let stdin_source = if idx >= 1 {
+                StdinSource::Pipe
+            } else {
+                StdinSource::Terminal
+            };
+            let eval = Self::evaluate_execution_policy_with_stdin(seg, ctx, stdin_source);
             if eval.action == AgentPolicyAction::AgentBlock && first_blocked_segment.is_none() {
                 first_blocked_segment = Some((
                     idx,
@@ -3528,8 +3543,9 @@ mod tests {
         assert!(all_safe.safe_command().is_some());
         assert_eq!(all_safe.composed_command, "ls -la | cat Cargo.toml");
 
-        // 4. Preset typical examples under unchanged strict segment rules (Option A):
-        // grep without file operand / wc without file operand / ps,sort,awk outside allowlist -> AgentReview
+        // 4. Preset typical examples with stdin-filter pipe context (idx >= 1):
+        // - cat | grep | wc -> AgentSafe with PipelineSafeCommand witness
+        // - ps | sort | awk | head -> AgentReview (ps/sort/awk remain outside allowlist)
         let cat_grep_wc = CommandPolicy::evaluate_pipeline_policy(
             &[
                 "cat Cargo.toml".to_string(),
@@ -3539,10 +3555,12 @@ mod tests {
             &ctx,
         )
         .unwrap();
-        assert_eq!(cat_grep_wc.action, AgentPolicyAction::AgentReview);
-        assert!(cat_grep_wc.safe_command().is_none());
-        assert!(cat_grep_wc.reason.contains("segment #2"));
-        assert!(cat_grep_wc.reason.contains("segment #3"));
+        assert_eq!(cat_grep_wc.action, AgentPolicyAction::AgentSafe);
+        assert!(cat_grep_wc.safe_command().is_some());
+        assert_eq!(
+            cat_grep_wc.to_policy_decision().action,
+            AgentPolicyAction::AgentSafe
+        );
 
         let ps_sort_awk_head = CommandPolicy::evaluate_pipeline_policy(
             &[
@@ -3558,9 +3576,9 @@ mod tests {
         assert!(ps_sort_awk_head.safe_command().is_none());
         assert!(ps_sort_awk_head.reason.contains("segment #1"));
 
-        // 5. Any AgentReview segment -> overall Review
+        // 5. Any AgentReview segment -> overall Review (awk is permanently Review per decision #3)
         let review_seg = CommandPolicy::evaluate_pipeline_policy(
-            &["ls -la".to_string(), "head -n 5".to_string()],
+            &["ls -la".to_string(), "awk '{print $1}'".to_string()],
             &ctx,
         )
         .unwrap();
@@ -3619,5 +3637,121 @@ mod tests {
         .unwrap();
         assert_ne!(input_redir.action, AgentPolicyAction::AgentSafe);
         assert!(input_redir.safe_command().is_none());
+    }
+
+    #[test]
+    fn test_stdin_filter_schema_extension_pipe_context_only() {
+        let cwd = std::env::current_dir().unwrap();
+        let ctx =
+            AgentNormalizationContext::with_workspace_and_cwd_paths(Some(&cwd), Some(&cwd), false);
+
+        // 1. Filter forms at segment idx >= 1 -> Safe with typed witness
+        for safe_pipe in [
+            vec!["cat Cargo.toml".to_string(), "wc -l".to_string()],
+            vec!["ls".to_string(), "head -n 5".to_string()],
+            vec!["cat Cargo.toml".to_string(), "tail -n 5".to_string()],
+            vec!["ls".to_string(), "cat".to_string()],
+            vec!["cat Cargo.toml".to_string(), "grep -i name".to_string()],
+            vec!["cat Cargo.toml".to_string(), "grep -e name".to_string()],
+            vec![
+                "cat Cargo.toml".to_string(),
+                "grep --regexp name".to_string(),
+            ],
+        ] {
+            let eval = CommandPolicy::evaluate_pipeline_policy(&safe_pipe, &ctx).unwrap();
+            assert_eq!(
+                eval.action,
+                AgentPolicyAction::AgentSafe,
+                "Expected pipe filter {:?} to be AgentSafe, got {:?}",
+                safe_pipe,
+                eval
+            );
+            assert!(eval.safe_command().is_some());
+        }
+
+        // 2. Same filter forms standalone or at pipeline head (idx == 0) -> Review
+        for review_pipe in [
+            vec!["wc -l".to_string()],
+            vec!["grep -i name".to_string()],
+            vec!["cat".to_string()],
+            vec!["head -n 5".to_string()],
+            vec!["tail -n 5".to_string()],
+            vec!["wc -l".to_string(), "cat".to_string()],
+        ] {
+            let eval = CommandPolicy::evaluate_pipeline_policy(&review_pipe, &ctx).unwrap();
+            assert_eq!(
+                eval.action,
+                AgentPolicyAction::AgentReview,
+                "Expected terminal/head filter {:?} to remain AgentReview, got {:?}",
+                review_pipe,
+                eval
+            );
+            assert!(eval.safe_command().is_none());
+        }
+        // Verify segment-level provenance for `wc -l | cat`: idx 0 is Review, idx 1 is Safe.
+        let wc_cat = CommandPolicy::evaluate_pipeline_policy(
+            &["wc -l".to_string(), "cat".to_string()],
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!(wc_cat.segments[0].action, AgentPolicyAction::AgentReview);
+        assert_eq!(wc_cat.segments[1].action, AgentPolicyAction::AgentSafe);
+
+        // 3. Agent entry point invariant (evaluate_execution_policy always uses Terminal context)
+        for agent_cmd in ["wc -l", "grep pattern", "cat"] {
+            let eval = CommandPolicy::evaluate_execution_policy(agent_cmd, &ctx);
+            assert_eq!(
+                eval.action,
+                AgentPolicyAction::AgentReview,
+                "Agent entry point '{}' must stay AgentReview, got {:?}",
+                agent_cmd,
+                eval
+            );
+        }
+
+        // 4. Existing rejections remain Review even in pipe context (idx >= 1)
+        for rejected_pipe in [
+            vec!["cat Cargo.toml".to_string(), "tail -f".to_string()],
+            vec![
+                "cat Cargo.toml".to_string(),
+                "grep -f patterns.txt".to_string(),
+            ],
+            vec![
+                "cat Cargo.toml".to_string(),
+                "wc --files0-from=list".to_string(),
+            ],
+            vec!["cat Cargo.toml".to_string(), "cat -".to_string()],
+            vec!["cat Cargo.toml".to_string(), "grep -r".to_string()],
+            vec!["cat Cargo.toml".to_string(), "grep -r -e name".to_string()],
+        ] {
+            let eval = CommandPolicy::evaluate_pipeline_policy(&rejected_pipe, &ctx).unwrap();
+            assert_eq!(
+                eval.action,
+                AgentPolicyAction::AgentReview,
+                "Expected rejected flag/operand {:?} to remain AgentReview in pipe context, got {:?}",
+                rejected_pipe,
+                eval
+            );
+            assert!(eval.safe_command().is_none());
+        }
+
+        // 5. Preset example 2 stays overall Review (ps/sort/awk out of scope),
+        //    while its trailing `head -n 10` segment is individually Safe.
+        let ps_sort_awk_head = CommandPolicy::evaluate_pipeline_policy(
+            &[
+                "ps aux".to_string(),
+                "sort -rk 4".to_string(),
+                "awk '{print $2, $4, $11}'".to_string(),
+                "head -n 10".to_string(),
+            ],
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!(ps_sort_awk_head.action, AgentPolicyAction::AgentReview);
+        assert!(ps_sort_awk_head.safe_command().is_none());
+        assert_eq!(
+            ps_sort_awk_head.segments[3].action,
+            AgentPolicyAction::AgentSafe
+        );
     }
 }
