@@ -1627,9 +1627,10 @@ mod step9_4_pipeline_tests {
         }
     }
 
-    async fn setup_bash_pty(ws: &TempDir) -> (PtyManager, String, ProcessSupervisor) {
+    async fn setup_bash_pty(ws: &TempDir, label: &str) -> (PtyManager, String, ProcessSupervisor) {
         let pty = PtyManager::new();
         let si_mgr = ShellIntegrationManager::with_base_dir(ws.0.join("shell-integration"));
+        let spawn_started = std::time::Instant::now();
         let info = pty
             .create_pty_internal(
                 None,
@@ -1644,19 +1645,80 @@ mod step9_4_pipeline_tests {
             )
             .await
             .unwrap();
+        let spawn_elapsed = spawn_started.elapsed();
+        let bash_script = si_mgr.bash_script_path();
+        if info.shell_integration.state != shell_integration::ShellIntegrationState::Active {
+            panic!(
+                "[diag:{label}] shell integration not Active: state={:?}, status={:?}, \
+                 spawn_ms={}, script_exists={}, pid={}",
+                info.shell_integration.state,
+                info.shell_integration,
+                spawn_elapsed.as_millis(),
+                bash_script.exists(),
+                info.pid
+            );
+        }
+
+        // Independent observer to capture bytes received during wait_for_shell_prompt
+        // without changing product code.
+        let mut diag_rx = pty.subscribe_output(&info.id).await.unwrap();
         let supervisor =
             ProcessSupervisor::with_timeouts(Duration::from_secs(10), Duration::from_secs(3));
-        supervisor
+        let wait_started = std::time::Instant::now();
+        let wait_res = supervisor
             .wait_for_shell_prompt(&pty, &info.id, Duration::from_secs(5))
-            .await
-            .unwrap();
+            .await;
+        let wait_elapsed = wait_started.elapsed();
+        let total_elapsed = spawn_started.elapsed();
+
+        if let Err(err) = wait_res {
+            let mut captured = String::new();
+            let mut chunk_count = 0usize;
+            let mut total_bytes = 0usize;
+            while let Ok(chunk) = diag_rx.try_recv() {
+                chunk_count += 1;
+                total_bytes += chunk.len();
+                if captured.len() < 1024 {
+                    let rem = 1024 - captured.len();
+                    let take = chunk
+                        .char_indices()
+                        .take_while(|(i, c)| i + c.len_utf8() <= rem)
+                        .last()
+                        .map(|(i, c)| i + c.len_utf8())
+                        .unwrap_or(0);
+                    captured.push_str(&chunk[..take]);
+                }
+            }
+            let alive = pty.is_session_alive(&info.id).await;
+            let script_exists = bash_script.exists();
+            let _ = pty.close(&info.id).await;
+            panic!(
+                "[diag:{label}] wait_for_shell_prompt failed: err={err:?}, \
+                 si_state={:?}, pid={pid}, alive={alive}, script_exists={script_exists}, \
+                 spawn_ms={spawn_ms}, wait_ms={wait_ms}, total_ms={total_ms}, \
+                 chunks={chunk_count}, total_bytes={total_bytes}, preview={captured:?}",
+                info.shell_integration.state,
+                pid = info.pid,
+                spawn_ms = spawn_elapsed.as_millis(),
+                wait_ms = wait_elapsed.as_millis(),
+                total_ms = total_elapsed.as_millis(),
+            );
+        }
+        eprintln!(
+            "[diag:{label}] ok: si_state={:?}, pid={}, spawn_ms={}, wait_ms={}, total_ms={}",
+            info.shell_integration.state,
+            info.pid,
+            spawn_elapsed.as_millis(),
+            wait_elapsed.as_millis(),
+            total_elapsed.as_millis(),
+        );
         (pty, info.id, supervisor)
     }
 
     #[tokio::test]
     async fn pipeline_safe_executes_without_approval_and_writes_auto_audit() {
         let ws = TempDir::new("safe");
-        let (pty, session_id, supervisor) = setup_bash_pty(&ws).await;
+        let (pty, session_id, supervisor) = setup_bash_pty(&ws, "safe").await;
         let store = HistoryStore::open_in_memory().unwrap();
         let segments = vec!["pwd".to_string()];
 
@@ -1722,7 +1784,7 @@ mod step9_4_pipeline_tests {
     async fn pipeline_review_requires_approval_consumes_ticket_once_and_blocks_double_run() {
         let ws = TempDir::new("review");
         std::fs::write(ws.0.join("app.log"), "ok\nerror one\nerror two\n").unwrap();
-        let (pty, session_id, supervisor) = setup_bash_pty(&ws).await;
+        let (pty, session_id, supervisor) = setup_bash_pty(&ws, "review").await;
         let store = HistoryStore::open_in_memory().unwrap();
         let registry = tokio::sync::Mutex::new(ApprovalRegistry::new());
         let segments = vec![
@@ -1877,7 +1939,7 @@ mod step9_4_pipeline_tests {
     #[tokio::test]
     async fn pipeline_safe_adapter_rejects_mismatched_command_request() {
         let ws = TempDir::new("safe_mismatch");
-        let (pty, session_id, supervisor) = setup_bash_pty(&ws).await;
+        let (pty, session_id, supervisor) = setup_bash_pty(&ws, "safe_mismatch").await;
         let cwd_str = ws.0.to_string_lossy().into_owned();
         let cwd_path = ws.0.as_path();
         let ctx = AgentNormalizationContext::with_workspace_and_cwd_paths(
