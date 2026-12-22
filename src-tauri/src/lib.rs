@@ -1627,6 +1627,106 @@ mod step9_4_pipeline_tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn collect_proc_diagnostics(pid: u32) -> String {
+        let stat_raw = std::fs::read_to_string(format!("/proc/{pid}/stat"));
+        let stat_summary = match stat_raw {
+            Ok(ref s) => {
+                if let (Some(lp), Some(rp)) = (s.find('('), s.rfind(')')) {
+                    let comm = &s[lp + 1..rp];
+                    let fields: Vec<&str> = s[rp + 2..].split_whitespace().collect();
+                    let state = fields.first().copied().unwrap_or("?");
+                    let ppid = fields.get(1).copied().unwrap_or("?");
+                    let pgrp = fields.get(2).copied().unwrap_or("?");
+                    let session = fields.get(3).copied().unwrap_or("?");
+                    let tty_nr = fields.get(4).copied().unwrap_or("?");
+                    let tpgid = fields.get(5).copied().unwrap_or("?");
+                    let fg_match = if pgrp != "?" && tpgid != "?" {
+                        (pgrp == tpgid).to_string()
+                    } else {
+                        "unknown".to_string()
+                    };
+                    format!(
+                        "comm={comm} state={state} ppid={ppid} pgrp={pgrp} session={session} tty_nr={tty_nr} tpgid={tpgid} fg_match={fg_match}"
+                    )
+                } else {
+                    format!("unparseable_stat={s:?}")
+                }
+            }
+            Err(e) => format!("stat_err={e}"),
+        };
+
+        let status_summary = match std::fs::read_to_string(format!("/proc/{pid}/status")) {
+            Ok(status) => status
+                .lines()
+                .filter(|line| {
+                    matches!(
+                        line.split(':').next(),
+                        Some(
+                            "State"
+                                | "SigPnd"
+                                | "ShdPnd"
+                                | "SigBlk"
+                                | "SigIgn"
+                                | "SigCgt"
+                                | "TracerPid"
+                        )
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" | "),
+            Err(e) => format!("status_err={e}"),
+        };
+
+        let wchan = match std::fs::read_to_string(format!("/proc/{pid}/wchan")) {
+            Ok(w) => w.trim().to_string(),
+            Err(e) => format!("unavailable({e})"),
+        };
+
+        // Scan /proc/*/stat for direct children (works even without CONFIG_PROC_CHILDREN).
+        let mut children = Vec::new();
+        if let Ok(entries) = std::fs::read_dir("/proc") {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Ok(cpid) = name.to_string_lossy().parse::<u32>() else {
+                    continue;
+                };
+                if cpid == pid {
+                    continue;
+                }
+                let Ok(cs) = std::fs::read_to_string(format!("/proc/{cpid}/stat")) else {
+                    continue;
+                };
+                if let (Some(lp), Some(rp)) = (cs.find('('), cs.rfind(')')) {
+                    let ccomm = &cs[lp + 1..rp];
+                    let fields: Vec<&str> = cs[rp + 2..].split_whitespace().collect();
+                    let cstate = fields.first().copied().unwrap_or("?");
+                    let cppid = fields.get(1).and_then(|v| v.parse::<u32>().ok());
+                    if cppid == Some(pid) {
+                        let cwchan = std::fs::read_to_string(format!("/proc/{cpid}/wchan"))
+                            .map(|w| w.trim().to_string())
+                            .unwrap_or_else(|e| format!("err({e})"));
+                        children.push(format!("{cpid}:{cstate}:{ccomm}:wchan={cwchan}"));
+                    }
+                }
+            }
+        }
+        let children_summary = if children.is_empty() {
+            "none".to_string()
+        } else {
+            children.join(", ")
+        };
+
+        format!(
+            "proc=[{stat_summary}] status=[{status_summary}] wchan=[{wchan}] children=[{children_summary}]"
+        )
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn collect_proc_diagnostics(_pid: u32) -> String {
+        "proc_diagnostics=unsupported_non_linux".to_string()
+    }
+
     async fn setup_bash_pty(ws: &TempDir, label: &str) -> (PtyManager, String, ProcessSupervisor) {
         let pty = PtyManager::new();
         let si_mgr = ShellIntegrationManager::with_base_dir(ws.0.join("shell-integration"));
@@ -1665,8 +1765,8 @@ mod step9_4_pipeline_tests {
         let supervisor =
             ProcessSupervisor::with_timeouts(Duration::from_secs(10), Duration::from_secs(3));
         let wait_started = std::time::Instant::now();
-        // Diagnostic run #2 (Step 9.4 CI PromptTimeout investigation): extend wait to 60s
-        // to distinguish CI burst delay (>5s) from a permanently stalled shell.
+        // Diagnostic run #3 (Step 9.4 CI PromptTimeout investigation): keep 60s wait for
+        // comparability and collect /proc state + children + observer channel state before closing.
         let wait_res = supervisor
             .wait_for_shell_prompt(&pty, &info.id, Duration::from_secs(60))
             .await;
@@ -1691,14 +1791,20 @@ mod step9_4_pipeline_tests {
                     captured.push_str(&chunk[..take]);
                 }
             }
+            let rx_closed = diag_rx.is_closed();
+            let rx_empty = diag_rx.is_empty();
             let alive = pty.is_session_alive(&info.id).await;
+            let lock_holder = pty.session_lock_holder(&info.id).await.ok().flatten();
             let script_exists = bash_script.exists();
+            // Collect /proc diagnostics BEFORE closing the PTY session.
+            let proc_diag = collect_proc_diagnostics(info.pid);
             let _ = pty.close(&info.id).await;
             panic!(
                 "[diag:{label}] wait_for_shell_prompt failed: err={err:?}, \
-                 si_state={:?}, pid={pid}, alive={alive}, script_exists={script_exists}, \
+                 si_state={:?}, pid={pid}, alive={alive}, lock_holder={lock_holder:?}, \
+                 rx_closed={rx_closed}, rx_empty={rx_empty}, script_exists={script_exists}, \
                  spawn_ms={spawn_ms}, wait_ms={wait_ms}, total_ms={total_ms}, \
-                 chunks={chunk_count}, total_bytes={total_bytes}, preview={captured:?}",
+                 chunks={chunk_count}, total_bytes={total_bytes}, preview={captured:?}, {proc_diag}",
                 info.shell_integration.state,
                 pid = info.pid,
                 spawn_ms = spawn_elapsed.as_millis(),
