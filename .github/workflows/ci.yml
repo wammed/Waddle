@@ -99,6 +99,13 @@ jobs:
         working-directory: src-tauri
         run: cargo fmt --all -- --check
 
+      - name: Install kitty-terminfo (TEMP diagnostic)
+        # TEMP diagnostic (Step 9.4 CI PromptTimeout round 7): evaluate xterm-kitty terminfo vs cols=80
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y kitty-terminfo
+          infocmp xterm-kitty
+
       - name: Run Rust tests
         working-directory: src-tauri
         # TEMP diagnostic (Step 9.4 CI PromptTimeout round 6): revert to `cargo test --all-targets` in final fix
