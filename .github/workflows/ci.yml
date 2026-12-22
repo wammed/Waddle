@@ -101,7 +101,8 @@ jobs:
 
       - name: Run Rust tests
         working-directory: src-tauri
-        run: cargo test --all-targets
+        # TEMP diagnostic (Step 9.4 CI PromptTimeout round 6): revert to `cargo test --all-targets` in final fix
+        run: cargo test --lib step9_4_pipeline_tests
 
       - name: Run Clippy
         working-directory: src-tauri
