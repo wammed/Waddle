@@ -11,7 +11,7 @@
 //! | `request_id` | 必須 | 必須 | 必須 | 要求単位の一意 ID |
 //! | `source` | `user` | `pipeline` | `agent` | `ExecutionSource` |
 //! | `session_id` | 必須 | 必須 | 必須 | PTY セッション ID |
-//! | `pane_id` | 必須 | 必須 | 必須 | 実行対象ペイン ID |
+//! | `pane_id` | 必須 | 必須 | `None` 可（Step 9.3 決定1） | 実行対象ペイン ID（Agent 専用 PTY には実値がないため `None`） |
 //! | `run_id` | `None` | `None` | 必須 | Agent Run に属する場合のみ設定 |
 //! | `step_index` | `None` | `None` | 必須 | Agent Run のステップ番号 |
 //! | `raw_command` | 必須 | 必須（合成後） | 必須 | 実行対象の生コマンド文字列 |
@@ -47,12 +47,12 @@
 //! | `TerminationReason` (wire) | 監査語彙 8 値 (`AuditApprovalVocabulary`) | `RunTransitionReason` / 既存状態 | 備考 |
 //! | --- | --- | --- | --- |
 //! | `None`（`status = completed`） | `auto` / `approved` | `NormalCompletion` | 通常完了時は省略 |
-//! | `approval_denied` | `denied` | `ApprovalDenied` | 承認拒否（未実行） |
-//! | `approval_expired` | `timeout` | `Timeout(ApprovalExpired)` | 承認期限切れ（未実行） |
-//! | `blocked_by_policy` | `blocked` | `BlockedByPolicy` | `AgentBlock` 遮断（未実行） |
+//! | `approval_denied` | `denied` | `ApprovalDenied` | 承認拒否（未実行・アダプター未到達。Step 9.4/9.5 担当） |
+//! | `approval_expired` | `timeout` | `Timeout(ApprovalExpired)` | 承認期限切れ（未実行・アダプター未到達。Step 9.4/9.5 担当） |
+//! | `blocked_by_policy` | `blocked` | `BlockedByPolicy` | `AgentBlock` 遮断（未実行・アダプター未到達。Step 9.4/9.5 担当） |
 //! | `cancelled_by_user` | `denied`（※） | `UserCancelled` / `StoppedUserCancelled` | ※ `from_aggregated_outcome` と整合 |
-//! | `step_timeout` | `timeout` | `Timeout(StepExecution)` / `StoppedStepTimeout` | 実行タイムアウト |
-//! | `limit_reached` | `limit_stopped` | `LimitReached` | ステップ上限・リプラン上限到達 |
+//! | `step_timeout` | `timeout` | `Timeout(StepExecution)` / `StoppedStepTimeout` | 実行タイムアウト（grace 超過で終了コード未着時も原因ベースで本値。Step 9.3 決定4） |
+//! | `limit_reached` | `limit_stopped` | `LimitReached` | ステップ上限・リプラン上限到達（未実行・アダプター未到達。Step 9.4/9.5 担当） |
 //! | `shell_exited_unexpectedly` | `approved` / `auto`（実行結果） | `ShellExitedUnexpectedly` | 実行中の予期せぬシェル終了 |
 //! | `non_zero_exit` | `approved` / `auto`（実行結果） | `StepFailed`（`CommandState::Failed`） | 非ゼロ終了コード |
 //! | `execution_error` | —（監査行は別記録） | `ExecutionError` / `InternalInconsistency` | 基盤・IPC・内部不整合エラー |
@@ -67,6 +67,18 @@
 //! | --- | --- | --- | --- | --- |
 //! | 厳格評価（共通実行ポリシー） | `CommandPolicy::evaluate_execution_policy(cmd, ctx)` | `AgentPolicyEvaluation`（`to_policy_decision()` で `PolicyDecision` へ射影） | Agent（Step 9.5）・Pipeline（Step 9.4） | `evaluate_for_agent*` は本入口への後方互換委譲。正規化・TOCTOU ピン留め込み |
 //! | 軽量評価 | `CommandPolicy::evaluate(cmd)` | `CommandPolicyEvaluation`（`PolicyAction`） | PTY 書き込みガード・History パネル再実行確認 | 対話入力向け。厳格評価の最低防御線としても内部利用 |
+//!
+//! ## 5. 実行アダプター配線範囲（Step 9.3）
+//!
+//! | 経路 | 入口（`execution_adapter::ExecutionAdapter`） | 権限の正本 | 状態 |
+//! | --- | --- | --- | --- |
+//! | Agent（Safe） | `execute_agent_safe_request` | `&AgentSafeCommand`（Step 1.8 / 9.2 検証済み証人） | 配線済み（Step 9.3） |
+//! | Agent（承認済み） | `execute_approved_step_request` | 承認チケット消費＋`Phase7ApprovedExecutionPermit` | 配線済み（Step 9.3） |
+//! | Pipeline | — | — | 未配線（Step 9.4 予定。9.3 ではフロントエンドの要求構築関数のみ） |
+//! | User | — | — | 対象外（対話 PTY 書き込み） |
+//!
+//! どちらの入口でも `CommandRequest` は記録・対応付け専用であり、権限判断の根拠にしない。
+//! `CommandRequest` 単体で実行できる入口は設けない。
 
 use crate::command_policy::AgentPolicyAction;
 use serde::{Deserialize, Serialize};
@@ -189,7 +201,9 @@ pub struct CommandRequest {
     pub request_id: String,
     pub source: ExecutionSource,
     pub session_id: String,
-    pub pane_id: String,
+    /// 実行対象ペイン ID。Agent 経路は専用 PTY に `pane_id` が存在しないため `None`（Step 9.3 決定1）。
+    #[serde(default)]
+    pub pane_id: Option<String>,
     pub run_id: Option<String>,
     pub step_index: Option<u32>,
     pub raw_command: String,
@@ -463,7 +477,7 @@ mod tests {
             request_id: "req-1".to_string(),
             source: ExecutionSource::Agent,
             session_id: "sess-1".to_string(),
-            pane_id: "pane-1".to_string(),
+            pane_id: Some("pane-1".to_string()),
             run_id: Some("run-1".to_string()),
             step_index: Some(0),
             raw_command: "/usr/bin/ls -la".to_string(),
@@ -519,7 +533,7 @@ mod tests {
             request_id: "req-p9-1".to_string(),
             source: ExecutionSource::Pipeline,
             session_id: "sess-p9".to_string(),
-            pane_id: "pane-p9".to_string(),
+            pane_id: Some("pane-p9".to_string()),
             run_id: None,
             step_index: None,
             raw_command: "cat a.txt | grep foo".to_string(),
@@ -575,6 +589,21 @@ mod tests {
         assert_eq!(legacy_req.policy_decision, None);
         assert_eq!(legacy_req.approval_request_id, None);
         assert_eq!(legacy_req.pipeline_segments, None);
+        assert_eq!(legacy_req.pane_id.as_deref(), Some("pane-1"));
+
+        // 2b. Agent JSON with omitted or null pane_id deserializes cleanly to None (Step 9.3 Decision 1)
+        let no_pane_req_json = r#"{
+            "request_id": "req-agent-no-pane",
+            "source": "agent",
+            "session_id": "sess-1",
+            "run_id": "run-1",
+            "step_index": 0,
+            "raw_command": "/usr/bin/pwd",
+            "cwd": "/tmp",
+            "approval_ticket_id": null
+        }"#;
+        let no_pane_req: CommandRequest = serde_json::from_str(no_pane_req_json).unwrap();
+        assert_eq!(no_pane_req.pane_id, None);
 
         let legacy_res_json = r#"{
             "request_id": "req-legacy",

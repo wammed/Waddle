@@ -29,6 +29,10 @@ use crate::agent::run_state::{AgentRun, AgentRunState, RunStateError, RunTransit
 use crate::agent::types::AgentSafeCommand;
 use crate::agent_review::approval::ApprovalRegistry;
 use crate::agent_review::normalization::AgentNormalizationContext;
+use crate::execution_adapter::{
+    build_agent_safe_command_request, build_approved_command_request, resolve_safe_cwd,
+    ExecutionAdapter,
+};
 use crate::execution_types::{CommandResult, CommandState, MeasurementProvenance};
 use crate::history_store::HistoryStore;
 use crate::pty::{PtyCreateOptions, PtyManager, PtySessionInfo, SessionLockError};
@@ -717,8 +721,8 @@ impl ExecutionContextRegistry {
         Ok(result)
     }
 
-    /// Guarded approved-step execution: verifies dedicated context binding BEFORE consuming
-    /// the single-use Phase 6 approval ticket.
+    /// Guarded approved-step execution: verifies dedicated context binding BEFORE constructing
+    /// `CommandRequest` and consuming the single-use Phase 6 approval ticket.
     #[allow(clippy::too_many_arguments)]
     pub async fn execute_approved_in_bound_context(
         &self,
@@ -734,8 +738,10 @@ impl ExecutionContextRegistry {
     ) -> Result<CommandResult, ExecutionContextError> {
         let session_id = run.session_id().to_string();
         self.verify_execution_target(run.run_id(), &session_id)?;
+        let request =
+            build_approved_command_request(run, approval_gate, registry, step_index).await?;
         Ok(supervisor
-            .execute_approved_step(
+            .execute_approved_step_request(
                 pty,
                 run,
                 approval_gate,
@@ -743,6 +749,7 @@ impl ExecutionContextRegistry {
                 history_store,
                 ctx,
                 step_index,
+                &request,
                 now_ms,
             )
             .await?)
@@ -785,16 +792,20 @@ impl AgentSafeCommandExecutor for BoundAgentSafeExecutor {
                 .lock()
                 .verify_execution_target(run_id, session_id)
                 .map_err(|e| e.to_string())?;
+            let resolved_cwd = resolve_safe_cwd(&self.pty, session_id, cwd)
+                .await
+                .map_err(|e| e.to_string())?;
             let request_id = format!("{}:{}:safe", run_id, step_index);
+            let request = build_agent_safe_command_request(
+                request_id,
+                command,
+                session_id,
+                run_id,
+                step_index,
+                resolved_cwd,
+            );
             self.supervisor
-                .execute_in_session(
-                    &self.pty,
-                    session_id,
-                    run_id,
-                    &request_id,
-                    command.normalized_as_str(),
-                    cwd,
-                )
+                .execute_agent_safe_request(&self.pty, command, &request, cwd)
                 .await
                 .map_err(|e| e.to_string())
         })

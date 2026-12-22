@@ -396,7 +396,7 @@ export interface CommandRequest {
   request_id: string;
   source: ExecutionSource;
   session_id: string;
-  pane_id: string;
+  pane_id?: string | null;
   run_id?: string | null;
   step_index?: number | null;
   raw_command: string;

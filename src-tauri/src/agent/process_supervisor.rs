@@ -31,7 +31,14 @@ use crate::agent_review::approval::{
     ApprovalModelError, ApprovalRegistry, Phase7ApprovedExecutionPermit,
 };
 use crate::agent_review::normalization::AgentNormalizationContext;
-use crate::execution_types::{CommandResult, CommandState, MeasurementProvenance, TrustLevel};
+use crate::execution_adapter::{
+    build_agent_safe_command_request, build_approved_command_request, resolve_safe_cwd,
+    validate_agent_safe_request, validate_approved_request, ExecutionAdapter,
+};
+use crate::execution_types::{
+    CommandRequest, CommandResult, CommandState, MeasurementProvenance, TerminationReason,
+    TrustLevel,
+};
 use crate::history_store::HistoryStore;
 use crate::pty::{PtyManager, SessionLockError};
 use crate::secret_masker::{sanitize_output_for_history, HISTORY_OUTPUT_MAX_BYTES};
@@ -245,6 +252,8 @@ pub enum SupervisorError {
     ExecutionResultRecord(ApprovalModelError),
     /// Updating `AgentRun` step state failed.
     RunState(RunStateError),
+    /// `CommandRequest` failed closed against the typed proof (Step 9.3).
+    RequestMismatch { detail: String },
 }
 
 impl From<SessionLockError> for SupervisorError {
@@ -306,6 +315,9 @@ impl fmt::Display for SupervisorError {
                 write!(f, "approved execution result record failed: {:?}", err)
             }
             Self::RunState(err) => write!(f, "{}", err),
+            Self::RequestMismatch { detail } => {
+                write!(f, "execution request mismatch (fail-closed): {}", detail)
+            }
         }
     }
 }
@@ -531,7 +543,11 @@ impl ProcessSupervisor {
             .await
             .map_err(SupervisorError::Pty)?;
 
+        // Measurement window starts immediately before injecting `command + "\n"` and ends
+        // immediately before building `CommandResult`. Wall-clock end is clamped to >= start
+        // so NTP slew cannot invert `started_at_ms <= finished_at_ms`.
         let started = Instant::now();
+        let started_at_ms = current_epoch_ms();
         let payload = format!("{command}\n");
         pty.write_for_agent(session_id, run_id, &payload).await?;
 
@@ -567,6 +583,26 @@ impl ProcessSupervisor {
                                     } else {
                                         TrustLevel::Unknown
                                     };
+                                    let termination_reason = match status {
+                                        CommandState::Completed => None,
+                                        CommandState::Failed => {
+                                            Some(TerminationReason::NonZeroExit)
+                                        }
+                                        CommandState::Interrupted => {
+                                            if timed_out_and_interrupted {
+                                                Some(TerminationReason::StepTimeout)
+                                            } else {
+                                                Some(TerminationReason::CancelledByUser)
+                                            }
+                                        }
+                                        CommandState::Unknown => {
+                                            Some(TerminationReason::MeasurementUnknown)
+                                        }
+                                        CommandState::Pending | CommandState::Running => {
+                                            Some(TerminationReason::ExecutionError)
+                                        }
+                                    };
+                                    let finished_at_ms = current_epoch_ms().max(started_at_ms);
                                     return Ok(build_command_result(
                                         request_id,
                                         status,
@@ -576,6 +612,9 @@ impl ProcessSupervisor {
                                         &raw_output,
                                         capture_truncated,
                                         started.elapsed(),
+                                        started_at_ms,
+                                        finished_at_ms,
+                                        termination_reason,
                                     ));
                                 }
                             }
@@ -594,6 +633,7 @@ impl ProcessSupervisor {
                 }
                 Ok(None) => {
                     // Channel closed unexpectedly (shell exited before D, §22 Step 7.4).
+                    let finished_at_ms = current_epoch_ms().max(started_at_ms);
                     return Ok(build_command_result(
                         request_id,
                         CommandState::Interrupted,
@@ -603,6 +643,9 @@ impl ProcessSupervisor {
                         &raw_output,
                         capture_truncated,
                         started.elapsed(),
+                        started_at_ms,
+                        finished_at_ms,
+                        Some(TerminationReason::ShellExitedUnexpectedly),
                     ));
                 }
                 Err(_) => {
@@ -613,7 +656,9 @@ impl ProcessSupervisor {
                         let _ = pty.write_for_agent(session_id, run_id, "\x03").await;
                         deadline = tokio::time::Instant::now() + self.interrupt_grace;
                     } else {
-                        // D did not arrive within grace window after interrupt -> Unknown, keep shell alive.
+                        // D did not arrive within grace window after timeout interrupt -> Unknown,
+                        // keep shell alive. Root-cause termination reason is StepTimeout (Decision 4).
+                        let finished_at_ms = current_epoch_ms().max(started_at_ms);
                         return Ok(build_command_result(
                             request_id,
                             CommandState::Unknown,
@@ -623,6 +668,9 @@ impl ProcessSupervisor {
                             &raw_output,
                             capture_truncated,
                             started.elapsed(),
+                            started_at_ms,
+                            finished_at_ms,
+                            Some(TerminationReason::StepTimeout),
                         ));
                     }
                 }
@@ -633,6 +681,8 @@ impl ProcessSupervisor {
     /// Consumes a Phase 6 single-use approval ticket via `consume_issued_ticket_for_phase7_with_audit`
     /// immediately before execution, then executes `permit.raw_command()` verbatim in `permit.cwd()`
     /// through the unified Supervisor path and updates `run` (`CommandState`).
+    ///
+    /// Step 9.3: constructs `CommandRequest` and delegates to `ExecutionAdapter::execute_approved_step_request`.
     #[allow(clippy::too_many_arguments)]
     pub async fn execute_approved_step(
         &self,
@@ -656,88 +706,182 @@ impl ProcessSupervisor {
                 session_id: run.session_id().to_string(),
             });
         }
+        let request =
+            build_approved_command_request(run, approval_gate, registry, step_index).await?;
+        self.execute_approved_step_request(
+            pty,
+            run,
+            approval_gate,
+            registry,
+            history_store,
+            ctx,
+            step_index,
+            &request,
+            now_ms,
+        )
+        .await
+    }
+}
 
-        let binding = approval_gate
-            .find_binding(run.run_id(), run.plan_revision(), step_index)
-            .ok_or_else(|| SupervisorError::MissingApprovalBinding {
-                run_id: run.run_id().to_string(),
-                plan_revision: run.plan_revision(),
-                step_index,
-            })?;
-        let approval_id = binding.approval_id.clone();
-
-        // Single-use ticket consumption happens once under a short lock, released before awaiting PTY execution.
-        let permit: Phase7ApprovedExecutionPermit = {
-            let mut reg_guard = registry.lock().await;
-            let expected_raw_command = reg_guard
-                .get(&approval_id)
-                .ok_or_else(|| ApprovalModelError::UnknownApprovalId {
-                    approval_id: approval_id.clone(),
-                })?
-                .raw_command
-                .clone();
-            reg_guard.consume_issued_ticket_for_phase7_with_audit(
-                &approval_id,
-                run.run_id(),
-                step_index,
-                &expected_raw_command,
-                now_ms,
-                ctx,
-                Some(history_store),
-            )?
-        };
-
-        let request_id = format!("{}:{}:approved:{}", run.run_id(), step_index, approval_id);
-        let result = self
-            .execute_in_session(
+impl ExecutionAdapter for ProcessSupervisor {
+    fn execute_agent_safe_request<'a>(
+        &'a self,
+        pty: &'a PtyManager,
+        command: &'a AgentSafeCommand,
+        request: &'a CommandRequest,
+        expected_cwd: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<CommandResult, SupervisorError>> {
+        Box::pin(async move {
+            validate_agent_safe_request(command, request, expected_cwd)?;
+            let run_id =
+                request
+                    .run_id
+                    .as_deref()
+                    .ok_or_else(|| SupervisorError::RequestMismatch {
+                        detail: "Agent Safe CommandRequest.run_id is missing".to_string(),
+                    })?;
+            // Execute the verified, absolute-path-normalized command verbatim (D-P0-06).
+            self.execute_in_session(
                 pty,
-                run.session_id(),
-                run.run_id(),
-                &request_id,
-                permit.raw_command(),
-                Some(permit.cwd()),
+                &request.session_id,
+                run_id,
+                &request.request_id,
+                command.normalized_as_str(),
+                expected_cwd,
             )
-            .await?;
+            .await
+        })
+    }
 
-        apply_command_result_to_run(run, step_index, &result)?;
-        // §9.3: if the shell process itself exited unexpectedly during step execution,
-        // stop the run as Failed(ShellExitedUnexpectedly) with the step recorded Interrupted.
-        if result.status == CommandState::Interrupted
-            && result.provenance == MeasurementProvenance::OsExit
-            && !run.state().is_terminal()
-        {
-            run.transition(
-                AgentRunState::Failed,
-                RunTransitionReason::ShellExitedUnexpectedly {
-                    active_step_index: Some(step_index),
-                    step_state: Some(CommandState::Interrupted),
-                    exit_status: result.exit_code,
-                },
-                now_ms,
-            )?;
-        }
-        {
-            let mut reg_guard = registry.lock().await;
-            reg_guard
-                .record_approved_execution_result_with_audit(
+    fn execute_approved_step_request<'a>(
+        &'a self,
+        pty: &'a PtyManager,
+        run: &'a mut AgentRun,
+        approval_gate: &'a ApprovalGate,
+        registry: &'a tokio::sync::Mutex<ApprovalRegistry>,
+        history_store: &'a HistoryStore,
+        ctx: &'a AgentNormalizationContext<'a>,
+        step_index: u32,
+        request: &'a CommandRequest,
+        now_ms: i64,
+    ) -> BoxFuture<'a, Result<CommandResult, SupervisorError>> {
+        Box::pin(async move {
+            if run.state() != AgentRunState::Running {
+                return Err(SupervisorError::RunNotRunning {
+                    current: run.state(),
+                });
+            }
+            // Fail before burning a single-use ticket if the session is already busy.
+            if self.is_session_busy(run.session_id()).await {
+                return Err(SupervisorError::SessionBusy {
+                    session_id: run.session_id().to_string(),
+                });
+            }
+
+            let binding = approval_gate
+                .find_binding(run.run_id(), run.plan_revision(), step_index)
+                .ok_or_else(|| SupervisorError::MissingApprovalBinding {
+                    run_id: run.run_id().to_string(),
+                    plan_revision: run.plan_revision(),
+                    step_index,
+                })?;
+            let approval_id = binding.approval_id.clone();
+
+            // Validate CommandRequest against stored ApprovalRequest BEFORE consuming the ticket
+            // so a mismatch fails closed without burning a single-use approval.
+            let permit: Phase7ApprovedExecutionPermit = {
+                let mut reg_guard = registry.lock().await;
+                let (expected_raw_command, expected_cwd) = {
+                    let approval_req = reg_guard.get(&approval_id).ok_or_else(|| {
+                        ApprovalModelError::UnknownApprovalId {
+                            approval_id: approval_id.clone(),
+                        }
+                    })?;
+                    (approval_req.raw_command.clone(), approval_req.cwd.clone())
+                };
+                validate_approved_request(
+                    run.run_id(),
+                    run.session_id(),
+                    step_index,
+                    &approval_id,
+                    &expected_raw_command,
+                    &expected_cwd,
+                    request,
+                )?;
+                reg_guard.consume_issued_ticket_for_phase7_with_audit(
                     &approval_id,
                     run.run_id(),
                     step_index,
-                    result.status,
-                    result.exit_code,
-                    result.provenance,
+                    &expected_raw_command,
                     now_ms,
+                    ctx,
                     Some(history_store),
+                )?
+            };
+
+            // Second fail-closed verification against the consumed permit itself.
+            validate_approved_request(
+                run.run_id(),
+                run.session_id(),
+                step_index,
+                &approval_id,
+                permit.raw_command(),
+                permit.cwd(),
+                request,
+            )?;
+
+            let result = self
+                .execute_in_session(
+                    pty,
+                    run.session_id(),
+                    run.run_id(),
+                    &request.request_id,
+                    permit.raw_command(),
+                    Some(permit.cwd()),
                 )
-                .map_err(SupervisorError::ExecutionResultRecord)?;
-        }
-        Ok(result)
+                .await?;
+
+            apply_command_result_to_run(run, step_index, &result)?;
+            // §9.3: if the shell process itself exited unexpectedly during step execution,
+            // stop the run as Failed(ShellExitedUnexpectedly) with the step recorded Interrupted.
+            if result.status == CommandState::Interrupted
+                && result.provenance == MeasurementProvenance::OsExit
+                && !run.state().is_terminal()
+            {
+                run.transition(
+                    AgentRunState::Failed,
+                    RunTransitionReason::ShellExitedUnexpectedly {
+                        active_step_index: Some(step_index),
+                        step_state: Some(CommandState::Interrupted),
+                        exit_status: result.exit_code,
+                    },
+                    now_ms,
+                )?;
+            }
+            {
+                let mut reg_guard = registry.lock().await;
+                reg_guard
+                    .record_approved_execution_result_with_audit(
+                        &approval_id,
+                        run.run_id(),
+                        step_index,
+                        result.status,
+                        result.exit_code,
+                        result.provenance,
+                        now_ms,
+                        Some(history_store),
+                    )
+                    .map_err(SupervisorError::ExecutionResultRecord)?;
+            }
+            Ok(result)
+        })
     }
 }
 
 /// Phase 4 `AgentSafeCommandExecutor` adapter backed by `ProcessSupervisor` (`D-P7-02`).
 ///
 /// Accepts strictly `&AgentSafeCommand` (no raw-string execution path exists).
+/// Step 9.3: builds `CommandRequest` and delegates to `ExecutionAdapter::execute_agent_safe_request`.
 pub struct SupervisorAgentSafeExecutor {
     supervisor: Arc<ProcessSupervisor>,
     pty: Arc<PtyManager>,
@@ -759,21 +903,31 @@ impl AgentSafeCommandExecutor for SupervisorAgentSafeExecutor {
         cwd: Option<&'a str>,
     ) -> BoxFuture<'a, Result<CommandResult, String>> {
         Box::pin(async move {
+            let resolved_cwd = resolve_safe_cwd(&self.pty, session_id, cwd)
+                .await
+                .map_err(|e| e.to_string())?;
             let request_id = format!("{}:{}:safe", run_id, step_index);
-            // Execute the verified, absolute-path-normalized command verbatim (D-P0-06).
+            let request = build_agent_safe_command_request(
+                request_id,
+                command,
+                session_id,
+                run_id,
+                step_index,
+                resolved_cwd,
+            );
             self.supervisor
-                .execute_in_session(
-                    &self.pty,
-                    session_id,
-                    run_id,
-                    &request_id,
-                    command.normalized_as_str(),
-                    cwd,
-                )
+                .execute_agent_safe_request(&self.pty, command, &request, cwd)
                 .await
                 .map_err(|e| e.to_string())
         })
     }
+}
+
+fn current_epoch_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -786,6 +940,9 @@ fn build_command_result(
     raw_output: &str,
     capture_truncated: bool,
     elapsed: Duration,
+    started_at_ms: i64,
+    finished_at_ms: i64,
+    termination_reason: Option<TerminationReason>,
 ) -> CommandResult {
     let sanitized = sanitize_output_for_history(raw_output);
     let duration_ms = u64::try_from(elapsed.as_millis()).ok();
@@ -798,9 +955,9 @@ fn build_command_result(
         output_masked: sanitized.text,
         output_truncated: sanitized.truncated || capture_truncated,
         duration_ms,
-        started_at_ms: None,
-        finished_at_ms: None,
-        termination_reason: None,
+        started_at_ms: Some(started_at_ms),
+        finished_at_ms: Some(finished_at_ms),
+        termination_reason,
     }
 }
 
@@ -1233,6 +1390,508 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, SupervisorError::ApprovalConsume(_)));
+
+        let _ = pty.close(&info.id).await;
+    }
+
+    fn assert_timestamp_contract(res: &CommandResult) {
+        let start = res
+            .started_at_ms
+            .expect("started_at_ms must be populated on executed result");
+        let finish = res
+            .finished_at_ms
+            .expect("finished_at_ms must be populated on executed result");
+        let duration = res
+            .duration_ms
+            .expect("duration_ms must be populated on executed result");
+        assert!(
+            start <= finish,
+            "expected started_at_ms ({start}) <= finished_at_ms ({finish})"
+        );
+        let wall_diff = (finish - start) as u64;
+        let delta = wall_diff.abs_diff(duration);
+        assert!(
+            delta <= 100,
+            "wall diff ({wall_diff}ms) diverged too far from duration_ms ({duration}ms)"
+        );
+    }
+
+    #[tokio::test]
+    async fn adapter_contract_safe_and_approved_request_id_timestamps_and_policy_decision() {
+        let ws = TempWorkspace::new("step93_contract");
+        let ctx = AgentNormalizationContext::from_workspace_path_opt(Some(ws.path()), true);
+        let pty = Arc::new(PtyManager::new());
+        let si_mgr = crate::shell_integration::ShellIntegrationManager::with_base_dir(
+            ws.path().join("shell-integration"),
+        );
+        let info = pty
+            .create_pty_internal(
+                None,
+                crate::pty::PtyCreateOptions {
+                    rows: 24,
+                    cols: 80,
+                    cwd: Some(ws.path_str()),
+                    shell: Some("/bin/bash".to_string()),
+                },
+                &si_mgr,
+                crate::shell_integration::ShellIntegrationMode::Auto,
+            )
+            .await
+            .unwrap();
+        let supervisor =
+            ProcessSupervisor::with_timeouts(Duration::from_secs(10), Duration::from_secs(3));
+        supervisor
+            .wait_for_shell_prompt(&pty, &info.id, Duration::from_secs(5))
+            .await
+            .unwrap();
+
+        let mut run = AgentRun::new_default("run-93-contract", &info.id).unwrap();
+        run.transition(
+            AgentRunState::Planning,
+            RunTransitionReason::PlanningStarted,
+            10,
+        )
+        .unwrap();
+        let mut mgr = ManagedTaskPlan::new();
+        mgr.adopt_plan(
+            &run,
+            make_plan(vec![make_step(
+                1,
+                PlannedStepGate::RequiresApprovalNotExecuted,
+            )]),
+        )
+        .unwrap();
+        mgr.apply_planning_transition(&mut run, 20).unwrap();
+
+        let mut registry = ApprovalRegistry::new();
+        let store = HistoryStore::open_in_memory().unwrap();
+        let mut gate = ApprovalGate::new();
+        gate.submit_step_approval(
+            &run,
+            &mgr,
+            &mut registry,
+            &store,
+            &ctx,
+            ApprovalSubmissionSpec {
+                step_index: 1,
+                approval_id: "apr-93-ok".to_string(),
+                pane_id: None,
+                workspace_root: Some(ws.path_str()),
+                cwd: ws.path_str(),
+                raw_command: "printf APPROVED_CONTRACT".to_string(),
+                timeout_ms: Some(60_000),
+            },
+            1_000,
+        )
+        .unwrap();
+        registry
+            .approve_single_step_display_with_audit("apr-93-ok", 1_100, None, &ctx, Some(&store))
+            .unwrap();
+        gate.apply_approval_outcome(&mut run, &mgr, &registry, 1_200)
+            .unwrap();
+        pty.lock_session_for_run(&info.id, run.run_id())
+            .await
+            .unwrap();
+
+        // 1. Safe route via ExecutionAdapter with cwd=None (Decision 2: live cwd resolved)
+        let safe_cmd = AgentSafeCommand::try_new("pwd", Some(ws.path())).unwrap();
+        let resolved_cwd = resolve_safe_cwd(&pty, &info.id, None).await.unwrap();
+        assert!(paths_match(&ws.path_str(), &resolved_cwd));
+        let safe_req = build_agent_safe_command_request(
+            "req-93-safe-1".to_string(),
+            &safe_cmd,
+            &info.id,
+            run.run_id(),
+            0,
+            resolved_cwd,
+        );
+        assert_eq!(
+            safe_req.source,
+            crate::execution_types::ExecutionSource::Agent
+        );
+        assert_eq!(safe_req.pane_id, None);
+        assert_eq!(safe_req.approval_request_id, None);
+        assert_eq!(safe_req.approval_ticket_id, None);
+        assert_eq!(safe_req.pipeline_segments, None);
+        assert_eq!(
+            safe_req.policy_decision.as_ref().map(|d| d.action),
+            Some(crate::command_policy::AgentPolicyAction::AgentSafe)
+        );
+        let safe_res = supervisor
+            .execute_agent_safe_request(&pty, &safe_cmd, &safe_req, None)
+            .await
+            .unwrap();
+        assert_eq!(safe_res.request_id, safe_req.request_id);
+        assert_eq!(safe_res.status, CommandState::Completed);
+        assert_eq!(safe_res.termination_reason, None);
+        assert_timestamp_contract(&safe_res);
+
+        // 2. Approved route via ExecutionAdapter
+        let registry = tokio::sync::Mutex::new(registry);
+        let approved_req = build_approved_command_request(&run, &gate, &registry, 1)
+            .await
+            .unwrap();
+        assert_eq!(
+            approved_req.source,
+            crate::execution_types::ExecutionSource::Agent
+        );
+        assert_eq!(approved_req.pane_id, None);
+        assert_eq!(
+            approved_req.approval_request_id.as_deref(),
+            Some("apr-93-ok")
+        );
+        assert_eq!(approved_req.approval_ticket_id, None);
+        assert_eq!(approved_req.pipeline_segments, None);
+        assert_eq!(approved_req.raw_command, "printf APPROVED_CONTRACT");
+        assert_eq!(
+            approved_req.policy_decision.as_ref().map(|d| d.action),
+            Some(crate::command_policy::AgentPolicyAction::AgentReview)
+        );
+        let approved_res = supervisor
+            .execute_approved_step_request(
+                &pty,
+                &mut run,
+                &gate,
+                &registry,
+                &store,
+                &ctx,
+                1,
+                &approved_req,
+                1_300,
+            )
+            .await
+            .unwrap();
+        assert_eq!(approved_res.request_id, approved_req.request_id);
+        assert_eq!(approved_res.status, CommandState::Completed);
+        assert_eq!(approved_res.termination_reason, None);
+        assert_timestamp_contract(&approved_res);
+        assert!(approved_res.output_masked.contains("APPROVED_CONTRACT"));
+
+        let _ = pty.close(&info.id).await;
+    }
+
+    #[tokio::test]
+    async fn adapter_contract_termination_reasons_cover_nonzero_cancel_timeout_grace_and_shell_exit(
+    ) {
+        let ws = TempWorkspace::new("step93_reasons");
+        let pty = Arc::new(PtyManager::new());
+        let si_mgr = crate::shell_integration::ShellIntegrationManager::with_base_dir(
+            ws.path().join("shell-integration"),
+        );
+        let info = pty
+            .create_pty_internal(
+                None,
+                crate::pty::PtyCreateOptions {
+                    rows: 24,
+                    cols: 80,
+                    cwd: Some(ws.path_str()),
+                    shell: Some("/bin/bash".to_string()),
+                },
+                &si_mgr,
+                crate::shell_integration::ShellIntegrationMode::Auto,
+            )
+            .await
+            .unwrap();
+        let supervisor = Arc::new(ProcessSupervisor::with_timeouts(
+            Duration::from_secs(10),
+            Duration::from_secs(3),
+        ));
+        supervisor
+            .wait_for_shell_prompt(&pty, &info.id, Duration::from_secs(5))
+            .await
+            .unwrap();
+        pty.lock_session_for_run(&info.id, "run-93-reasons")
+            .await
+            .unwrap();
+
+        // 1. Non-zero exit -> NonZeroExit
+        let res_nz = supervisor
+            .execute_in_session(&pty, &info.id, "run-93-reasons", "req-nz", "false", None)
+            .await
+            .unwrap();
+        assert_eq!(res_nz.request_id, "req-nz");
+        assert_eq!(res_nz.status, CommandState::Failed);
+        assert_eq!(
+            res_nz.termination_reason,
+            Some(TerminationReason::NonZeroExit)
+        );
+        assert_timestamp_contract(&res_nz);
+
+        // 2. External interrupt (user stop) -> CancelledByUser
+        let pty_cancel = Arc::clone(&pty);
+        let sup_cancel = Arc::clone(&supervisor);
+        let sid_cancel = info.id.clone();
+        let cancel_task = tokio::spawn(async move {
+            sup_cancel
+                .execute_in_session(
+                    &pty_cancel,
+                    &sid_cancel,
+                    "run-93-reasons",
+                    "req-cancel",
+                    "sleep 10",
+                    None,
+                )
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(supervisor
+            .request_interrupt(&pty, &info.id, "run-93-reasons")
+            .await
+            .unwrap());
+        let res_cancel = cancel_task.await.unwrap().unwrap();
+        assert_eq!(res_cancel.request_id, "req-cancel");
+        assert_eq!(res_cancel.status, CommandState::Interrupted);
+        assert_eq!(
+            res_cancel.termination_reason,
+            Some(TerminationReason::CancelledByUser)
+        );
+        assert_timestamp_contract(&res_cancel);
+
+        // 3. Step timeout with D;130 -> StepTimeout
+        let sup_to =
+            ProcessSupervisor::with_timeouts(Duration::from_millis(350), Duration::from_secs(3));
+        let res_to = sup_to
+            .execute_in_session(&pty, &info.id, "run-93-reasons", "req-to", "sleep 10", None)
+            .await
+            .unwrap();
+        assert_eq!(res_to.request_id, "req-to");
+        assert_eq!(res_to.status, CommandState::Interrupted);
+        assert_eq!(res_to.exit_code, Some(130));
+        assert_eq!(
+            res_to.termination_reason,
+            Some(TerminationReason::StepTimeout)
+        );
+        assert_timestamp_contract(&res_to);
+
+        // 4. Grace-window expiry (SIGINT ignored, D never arrives -> Unknown + StepTimeout, Decision 4)
+        let sup_grace = ProcessSupervisor::with_timeouts(
+            Duration::from_millis(250),
+            Duration::from_millis(300),
+        );
+        let res_grace = sup_grace
+            .execute_in_session(
+                &pty,
+                &info.id,
+                "run-93-reasons",
+                "req-grace",
+                "trap '' INT; sleep 3",
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_grace.request_id, "req-grace");
+        assert_eq!(res_grace.status, CommandState::Unknown);
+        assert_eq!(res_grace.exit_code, None);
+        assert_eq!(
+            res_grace.termination_reason,
+            Some(TerminationReason::StepTimeout)
+        );
+        assert_timestamp_contract(&res_grace);
+
+        // 5. Unexpected shell exit -> ShellExitedUnexpectedly
+        let _ = pty.close(&info.id).await;
+        let info2 = pty
+            .create_pty_internal(
+                None,
+                crate::pty::PtyCreateOptions {
+                    rows: 24,
+                    cols: 80,
+                    cwd: Some(ws.path_str()),
+                    shell: Some("/bin/bash".to_string()),
+                },
+                &si_mgr,
+                crate::shell_integration::ShellIntegrationMode::Auto,
+            )
+            .await
+            .unwrap();
+        supervisor
+            .wait_for_shell_prompt(&pty, &info2.id, Duration::from_secs(5))
+            .await
+            .unwrap();
+        pty.lock_session_for_run(&info2.id, "run-93-exit")
+            .await
+            .unwrap();
+        let res_exit = supervisor
+            .execute_in_session(
+                &pty,
+                &info2.id,
+                "run-93-exit",
+                "req-exit",
+                "kill -9 $$",
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_exit.request_id, "req-exit");
+        assert_eq!(res_exit.status, CommandState::Interrupted);
+        assert_eq!(res_exit.provenance, MeasurementProvenance::OsExit);
+        assert_eq!(
+            res_exit.termination_reason,
+            Some(TerminationReason::ShellExitedUnexpectedly)
+        );
+        assert_timestamp_contract(&res_exit);
+
+        let _ = pty.close(&info2.id).await;
+    }
+
+    #[tokio::test]
+    async fn adapter_fail_closed_rejects_mismatched_raw_command_without_executing_or_burning_ticket(
+    ) {
+        let ws = TempWorkspace::new("step93_fail_closed");
+        let ctx = AgentNormalizationContext::from_workspace_path_opt(Some(ws.path()), true);
+        let pty = Arc::new(PtyManager::new());
+        let si_mgr = crate::shell_integration::ShellIntegrationManager::with_base_dir(
+            ws.path().join("shell-integration"),
+        );
+        let info = pty
+            .create_pty_internal(
+                None,
+                crate::pty::PtyCreateOptions {
+                    rows: 24,
+                    cols: 80,
+                    cwd: Some(ws.path_str()),
+                    shell: Some("/bin/bash".to_string()),
+                },
+                &si_mgr,
+                crate::shell_integration::ShellIntegrationMode::Auto,
+            )
+            .await
+            .unwrap();
+        let supervisor =
+            ProcessSupervisor::with_timeouts(Duration::from_secs(10), Duration::from_secs(3));
+        supervisor
+            .wait_for_shell_prompt(&pty, &info.id, Duration::from_secs(5))
+            .await
+            .unwrap();
+
+        let mut run = AgentRun::new_default("run-93-fc", &info.id).unwrap();
+        run.transition(
+            AgentRunState::Planning,
+            RunTransitionReason::PlanningStarted,
+            10,
+        )
+        .unwrap();
+        let mut mgr = ManagedTaskPlan::new();
+        mgr.adopt_plan(
+            &run,
+            make_plan(vec![make_step(
+                1,
+                PlannedStepGate::RequiresApprovalNotExecuted,
+            )]),
+        )
+        .unwrap();
+        mgr.apply_planning_transition(&mut run, 20).unwrap();
+
+        let mut registry = ApprovalRegistry::new();
+        let store = HistoryStore::open_in_memory().unwrap();
+        let mut gate = ApprovalGate::new();
+        let approved_cmd = "printf APPROVED_FC_OK".to_string();
+        gate.submit_step_approval(
+            &run,
+            &mgr,
+            &mut registry,
+            &store,
+            &ctx,
+            ApprovalSubmissionSpec {
+                step_index: 1,
+                approval_id: "apr-93-fc".to_string(),
+                pane_id: None,
+                workspace_root: Some(ws.path_str()),
+                cwd: ws.path_str(),
+                raw_command: approved_cmd,
+                timeout_ms: Some(60_000),
+            },
+            1_000,
+        )
+        .unwrap();
+        registry
+            .approve_single_step_display_with_audit("apr-93-fc", 1_100, None, &ctx, Some(&store))
+            .unwrap();
+        gate.apply_approval_outcome(&mut run, &mgr, &registry, 1_200)
+            .unwrap();
+        pty.lock_session_for_run(&info.id, run.run_id())
+            .await
+            .unwrap();
+
+        // 1. Safe empty cwd fails closed
+        let empty_cwd_err = resolve_safe_cwd(&pty, &info.id, Some("   "))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            empty_cwd_err,
+            SupervisorError::RequestMismatch { .. }
+        ));
+
+        // 2. Safe raw_command mismatch fails closed without executing
+        let safe_cmd = AgentSafeCommand::try_new("pwd", Some(ws.path())).unwrap();
+        let mut tampered_safe_req = build_agent_safe_command_request(
+            "req-93-safe-tampered".to_string(),
+            &safe_cmd,
+            &info.id,
+            run.run_id(),
+            0,
+            ws.path_str(),
+        );
+        tampered_safe_req.raw_command = "echo TAMPERED_SAFE".to_string();
+        let safe_err = supervisor
+            .execute_agent_safe_request(&pty, &safe_cmd, &tampered_safe_req, Some(&ws.path_str()))
+            .await
+            .unwrap_err();
+        assert!(matches!(safe_err, SupervisorError::RequestMismatch { .. }));
+
+        // 3. Approved raw_command mismatch fails closed WITHOUT burning single-use ticket
+        let registry = tokio::sync::Mutex::new(registry);
+        let valid_approved_req = build_approved_command_request(&run, &gate, &registry, 1)
+            .await
+            .unwrap();
+        let mut tampered_approved_req = valid_approved_req.clone();
+        tampered_approved_req.raw_command = "echo TAMPERED".to_string();
+        let approved_err = supervisor
+            .execute_approved_step_request(
+                &pty,
+                &mut run,
+                &gate,
+                &registry,
+                &store,
+                &ctx,
+                1,
+                &tampered_approved_req,
+                1_300,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            approved_err,
+            SupervisorError::RequestMismatch { .. }
+        ));
+        assert_eq!(
+            registry.lock().await.get("apr-93-fc").unwrap().state,
+            ApprovalState::ApprovedNotExecuted,
+            "mismatched CommandRequest must NOT consume single-use approval ticket"
+        );
+
+        // 4. Subsequent valid request still succeeds once (proving ticket was unburned)
+        let ok_res = supervisor
+            .execute_approved_step_request(
+                &pty,
+                &mut run,
+                &gate,
+                &registry,
+                &store,
+                &ctx,
+                1,
+                &valid_approved_req,
+                1_400,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_res.request_id, valid_approved_req.request_id);
+        assert_eq!(ok_res.status, CommandState::Completed);
+        assert!(ok_res.output_masked.contains("APPROVED_FC_OK"));
+        assert_eq!(
+            registry.lock().await.get("apr-93-fc").unwrap().state,
+            ApprovalState::Consumed
+        );
 
         let _ = pty.close(&info.id).await;
     }

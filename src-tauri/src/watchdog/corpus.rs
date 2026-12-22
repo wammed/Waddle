@@ -147,7 +147,7 @@ fn engine_event(
         request_id: format!("req_{id}"),
         source: ExecutionSource::Agent,
         session_id: "sess-corpus".to_string(),
-        pane_id: "pane-corpus".to_string(),
+        pane_id: Some("pane-corpus".to_string()),
         run_id: Some("run-corpus".to_string()),
         step_index: Some(1),
         raw_command: command.to_string(),

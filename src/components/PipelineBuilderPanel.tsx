@@ -11,6 +11,7 @@ import {
   ChevronDown,
 } from 'lucide-react';
 import { useI18n } from '../i18n';
+import type { CommandRequest } from '../types';
 
 export interface PipelineStage {
   id: string;
@@ -129,6 +130,45 @@ export function executePipelineCommand(
   if (!composed) return null;
   onExecute(composed);
   return composed;
+}
+
+/**
+ * Step 9.3 preparation for Step 9.4 Pipeline integration: builds a `CommandRequest`
+ * matching the Rust contract without switching `executePipelineCommand` execution.
+ */
+export interface PipelineCommandRequestInput {
+  requestId: string;
+  segments: string[];
+  composedCommand: string;
+  cwd: string;
+  sessionId: string;
+  paneId: string;
+}
+
+export function buildPipelineCommandRequest(
+  input: PipelineCommandRequestInput
+): CommandRequest | null {
+  const normalizedSegments = input.segments
+    .map((segment) => segment.trim())
+    .filter((segment) => segment.length > 0);
+  const composed = input.composedCommand.trim();
+  if (!composed || normalizedSegments.length === 0) {
+    return null;
+  }
+  return {
+    request_id: input.requestId,
+    source: 'pipeline',
+    session_id: input.sessionId,
+    pane_id: input.paneId,
+    run_id: null,
+    step_index: null,
+    raw_command: composed,
+    cwd: input.cwd,
+    approval_ticket_id: null,
+    policy_decision: null,
+    approval_request_id: null,
+    pipeline_segments: normalizedSegments,
+  };
 }
 
 export function addPipelineStage(stages: PipelineStage[], cmd: string = ''): PipelineStage[] {

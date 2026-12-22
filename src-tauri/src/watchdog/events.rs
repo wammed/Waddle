@@ -240,11 +240,14 @@ impl WatchdogCommandEvent {
             result.trust
         };
 
+        // Step 9.3 Decision 1: CommandRequest.pane_id is Option<String> (None on Agent path).
+        // Step 9.6 will align WatchdogCommandEvent.pane_id optionality; never substitute session_id.
+        let pane_id = request.pane_id.clone().unwrap_or_default();
         Self {
             event_id: format!("wd_eng_{}", request.request_id),
             session_id: request.session_id.clone(),
-            pane_id: request.pane_id.clone(),
-            terminal_id: request.pane_id.clone(),
+            pane_id: pane_id.clone(),
+            terminal_id: pane_id,
             command_id: None,
             request_id: Some(request.request_id.clone()),
             run_id: request.run_id.clone(),
@@ -574,7 +577,7 @@ mod tests {
             request_id: "req-99".to_string(),
             source: ExecutionSource::Agent,
             session_id: "sess-1".to_string(),
-            pane_id: "pane-1".to_string(),
+            pane_id: Some("pane-1".to_string()),
             run_id: Some("run-7".to_string()),
             step_index: Some(2),
             raw_command: format!("OPENAI_API_KEY={} cargo test", fake_api_key),

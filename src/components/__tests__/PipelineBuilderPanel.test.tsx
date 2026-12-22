@@ -7,6 +7,7 @@ import {
   PipelineBuilderPanel,
   addPipelineStage,
   applyPipelinePreset,
+  buildPipelineCommandRequest,
   composePipelineCommand,
   executePipelineCommand,
   movePipelineStage,
@@ -153,5 +154,52 @@ describe('Phase 8 Step 8.5/8.8: PipelineBuilderPanel', () => {
     );
     expect(uncontrolledHtml).toContain('echo hi | cat');
     expect(uncontrolledHtml).not.toContain('ls -la | grep Cargo');
+  });
+
+  it('builds a Pipeline CommandRequest shape without changing executePipelineCommand (Step 9.3)', () => {
+    const req = buildPipelineCommandRequest({
+      requestId: 'req-pipe-1',
+      segments: ['  cat app.log ', '  ', 'grep error'],
+      composedCommand: 'cat app.log | grep error',
+      cwd: '/workspace',
+      sessionId: 'sess-1',
+      paneId: 'pane-1',
+    });
+    expect(req).toEqual({
+      request_id: 'req-pipe-1',
+      source: 'pipeline',
+      session_id: 'sess-1',
+      pane_id: 'pane-1',
+      run_id: null,
+      step_index: null,
+      raw_command: 'cat app.log | grep error',
+      cwd: '/workspace',
+      approval_ticket_id: null,
+      policy_decision: null,
+      approval_request_id: null,
+      pipeline_segments: ['cat app.log', 'grep error'],
+    });
+
+    // Empty segments or composed command returns null
+    expect(
+      buildPipelineCommandRequest({
+        requestId: 'req-empty',
+        segments: ['  '],
+        composedCommand: 'cat app.log',
+        cwd: '/workspace',
+        sessionId: 'sess-1',
+        paneId: 'pane-1',
+      })
+    ).toBeNull();
+    expect(
+      buildPipelineCommandRequest({
+        requestId: 'req-empty-cmd',
+        segments: ['cat app.log'],
+        composedCommand: '   ',
+        cwd: '/workspace',
+        sessionId: 'sess-1',
+        paneId: 'pane-1',
+      })
+    ).toBeNull();
   });
 });

@@ -3,6 +3,7 @@ use crate::agent_review::normalization::{
 };
 use crate::ai_backend::BackendKind;
 use crate::command_policy::{AgentPolicyAction, AgentPolicyEvaluation, CommandPolicy};
+use crate::execution_types::PolicyDecision;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -175,6 +176,8 @@ pub struct AgentSafeCommand {
     workspace_anchor: Option<WorkspaceAnchor>,
     cwd_anchor: Option<CwdAnchor>,
     verified_paths: Vec<VerifiedPathRecord>,
+    /// Policy decision projected once during verification (Step 9.3 Decision 3; avoids re-evaluation).
+    policy_decision: PolicyDecision,
 }
 
 impl AgentSafeCommand {
@@ -241,6 +244,10 @@ impl AgentSafeCommand {
     pub fn verified_paths(&self) -> &[VerifiedPathRecord] {
         &self.verified_paths
     }
+
+    pub fn policy_decision(&self) -> &PolicyDecision {
+        &self.policy_decision
+    }
 }
 
 /// Command candidate paired with its Step 1.8 `AgentPolicyEvaluation` and Phase 4 gate outcome.
@@ -276,6 +283,7 @@ impl EvaluatedAgentCommand {
         if re_evaluated.action != AgentPolicyAction::AgentSafe {
             return None;
         }
+        let policy_decision = re_evaluated.to_policy_decision();
         let parsed_argv = re_evaluated.parsed_argv?;
         if parsed_argv.is_empty() {
             return None;
@@ -291,6 +299,7 @@ impl EvaluatedAgentCommand {
             workspace_anchor: re_evaluated.workspace_anchor,
             cwd_anchor: re_evaluated.cwd_anchor,
             verified_paths: re_evaluated.verified_paths,
+            policy_decision,
         })
     }
 

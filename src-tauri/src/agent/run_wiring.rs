@@ -36,6 +36,7 @@ use crate::agent::types::AgentSafeCommand;
 use crate::agent_review::approval::ApprovalRegistry;
 use crate::agent_review::normalization::AgentNormalizationContext;
 use crate::ai_backend::error::AiBackendError;
+use crate::execution_adapter::{build_approved_command_request, ExecutionAdapter};
 use crate::execution_types::{CommandResult, CommandState};
 use crate::history_store::HistoryStore;
 use crate::pty::{PtyManager, SessionLockError};
@@ -625,20 +626,31 @@ pub async fn resume_wired_run_after_approvals_with_cancel(
                     .verify_execution_target(run.run_id(), run.session_id())
                     .map(|_| ());
                 let cmd_res = match binding_check {
-                    Ok(()) => handles
-                        .supervisor
-                        .execute_approved_step(
-                            &handles.pty,
-                            run,
-                            handles.approval_gate,
-                            handles.registry,
-                            handles.history_store,
-                            handles.norm_ctx,
-                            step.step_index,
-                            now_ms,
-                        )
-                        .await
-                        .map_err(ExecutionContextError::from),
+                    Ok(()) => match build_approved_command_request(
+                        run,
+                        handles.approval_gate,
+                        handles.registry,
+                        step.step_index,
+                    )
+                    .await
+                    {
+                        Ok(request) => handles
+                            .supervisor
+                            .execute_approved_step_request(
+                                &handles.pty,
+                                run,
+                                handles.approval_gate,
+                                handles.registry,
+                                handles.history_store,
+                                handles.norm_ctx,
+                                step.step_index,
+                                &request,
+                                now_ms,
+                            )
+                            .await
+                            .map_err(ExecutionContextError::from),
+                        Err(err) => Err(ExecutionContextError::from(err)),
+                    },
                     Err(err) => Err(err),
                 };
                 match cmd_res {
