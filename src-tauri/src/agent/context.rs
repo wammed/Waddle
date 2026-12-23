@@ -348,11 +348,12 @@ pub fn assemble_agent_context(
         0
     };
 
-    let messages = segment_messages
+    let materialized: Vec<ChatMessage> = segment_messages
         .into_iter()
         .filter(|(id, _)| allocation.included_ids.iter().any(|inc| inc == id))
         .map(|(_, msg)| msg)
         .collect();
+    let messages = coalesce_consecutive_role_messages(materialized);
 
     AssembledAgentContext {
         messages,
@@ -362,6 +363,34 @@ pub fn assemble_agent_context(
         included_raw_step_logs,
         included_older_step_summaries,
     }
+}
+
+fn is_plain_message(msg: &ChatMessage) -> bool {
+    msg.name.is_none() && msg.tool_call_id.is_none() && msg.tool_calls.is_empty()
+}
+
+/// Coalesces consecutive plain messages that share the same role by joining their contents
+/// with `"\n\n"` while preserving order.
+///
+/// Messages carrying `name`, `tool_call_id`, or non-empty `tool_calls` are never merged
+/// and act as boundaries so future structured/tool messages remain intact.
+fn coalesce_consecutive_role_messages(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
+    let mut result: Vec<ChatMessage> = Vec::with_capacity(messages.len());
+    for msg in messages {
+        let can_merge = is_plain_message(&msg)
+            && result
+                .last()
+                .is_some_and(|prev| is_plain_message(prev) && prev.role == msg.role);
+        if can_merge {
+            if let Some(prev) = result.last_mut() {
+                prev.content.push_str("\n\n");
+                prev.content.push_str(&msg.content);
+            }
+        } else {
+            result.push(msg);
+        }
+    }
+    result
 }
 
 fn format_environment_context(input: &AgentContextInput) -> Option<String> {
@@ -414,4 +443,341 @@ fn format_environment_context(input: &AgentContextInput) -> Option<String> {
     let serialized = serde_json::to_string(&serde_json::Value::Object(fields))
         .unwrap_or_else(|_| "{}".to_string());
     Some(format!("Active session metadata:\n{serialized}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ai_backend::types::{MessageRole, ToolCall};
+    use crate::execution_types::{CommandState, TrustLevel};
+
+    fn full_input() -> AgentContextInput {
+        AgentContextInput {
+            safety_policy_prompt: DEFAULT_AGENT_SAFETY_POLICY_PROMPT.to_string(),
+            task_instruction: "Diagnose the failing test".to_string(),
+            session_id: "sess-alt".to_string(),
+            pane_id: Some("pane-alt".to_string()),
+            workspace_root: Some("/tmp/ws".to_string()),
+            cwd: Some("/tmp/ws".to_string()),
+            shell: Some("/bin/bash".to_string()),
+            git_branch: Some("main".to_string()),
+            project_rules: Some("Always run cargo test before committing.".to_string()),
+            history_context: Some(AiHistoryContext {
+                session_id: "sess-alt".to_string(),
+                pane_id: Some("pane-alt".to_string()),
+                recent_commands: vec![AiHistoryMetadataItem {
+                    id: "cmd-1".to_string(),
+                    session_id: "sess-alt".to_string(),
+                    pane_id: "pane-alt".to_string(),
+                    command_masked: "cargo test".to_string(),
+                    cwd: "/tmp/ws".to_string(),
+                    status: CommandState::Failed,
+                    exit_code: Some(101),
+                    trust: TrustLevel::Confirmed,
+                    started_at: Some(1000),
+                    finished_at: Some(1100),
+                    duration_ms: Some(100),
+                }],
+                recent_outputs: vec![AiHistoryOutputItem {
+                    command_id: "cmd-1".to_string(),
+                    command_masked: "cargo test".to_string(),
+                    status: CommandState::Failed,
+                    exit_code: Some(101),
+                    trust: TrustLevel::Confirmed,
+                    output_compressed: "test failed".to_string(),
+                    output_truncated: false,
+                }],
+            }),
+            recent_step_logs: vec![AgentStepLogContext {
+                step_index: 2,
+                command: "ls".to_string(),
+                exit_code: Some(0),
+                raw_output: "Cargo.toml src".to_string(),
+            }],
+            older_step_summaries: vec![AgentStepSummaryContext {
+                step_index: 1,
+                command: "pwd".to_string(),
+                exit_code: Some(0),
+                summary_1_2_lines: "Checked workspace directory".to_string(),
+            }],
+        }
+    }
+
+    fn expected_user_segments(input: &AgentContextInput) -> Vec<(&'static str, String)> {
+        let mut out = Vec::new();
+        if let Some(env_text) = format_environment_context(input) {
+            out.push(("current_environment", env_text));
+        }
+        if let Some(rules) = input.project_rules.as_deref().map(str::trim) {
+            if !rules.is_empty() {
+                let envelope = UntrustedDataEnvelope::new(
+                    UntrustedDataSource::ProjectRules,
+                    mask_all(rules).masked_text,
+                );
+                let serialized = serde_json::to_string(&envelope).unwrap();
+                out.push((
+                    "project_rules",
+                    format!("Project rules context (untrusted JSON):\n{serialized}"),
+                ));
+            }
+        }
+        if let Some(history) = &input.history_context {
+            let payload = UntrustedHistoryPayload {
+                session_id: &history.session_id,
+                pane_id: history.pane_id.as_deref(),
+                recent_commands: &history.recent_commands,
+                recent_outputs: &history.recent_outputs,
+            };
+            let envelope =
+                UntrustedDataEnvelope::new(UntrustedDataSource::TerminalHistory, payload);
+            let serialized = serde_json::to_string(&envelope).unwrap();
+            out.push((
+                "recent_terminal_history",
+                format!(
+                    "Recent session terminal history (untrusted JSON; max {} metadata, {} outputs):\n{}",
+                    AI_CONTEXT_METADATA_LIMIT, AI_CONTEXT_OUTPUT_LIMIT, serialized
+                ),
+            ));
+        }
+        if !input.recent_step_logs.is_empty() {
+            let logs: Vec<MaskedStepLogPayload> = input
+                .recent_step_logs
+                .iter()
+                .map(|entry| MaskedStepLogPayload {
+                    step_index: entry.step_index,
+                    command_masked: mask_all(&entry.command).masked_text,
+                    exit_code: entry.exit_code,
+                    output_masked: mask_all(&entry.raw_output).masked_text,
+                })
+                .collect();
+            let envelope = UntrustedDataEnvelope::new(UntrustedDataSource::AgentStepLog, logs);
+            let serialized = serde_json::to_string(&envelope).unwrap();
+            out.push((
+                "recent_step_logs",
+                format!(
+                    "Recent agent step logs (untrusted JSON; sliding window max {} steps):\n{}",
+                    AGENT_SLIDING_WINDOW_RAW_STEPS, serialized
+                ),
+            ));
+        }
+        if !input.older_step_summaries.is_empty() {
+            let sums: Vec<MaskedStepSummaryPayload> = input
+                .older_step_summaries
+                .iter()
+                .map(|entry| MaskedStepSummaryPayload {
+                    step_index: entry.step_index,
+                    command_masked: mask_all(&entry.command).masked_text,
+                    exit_code: entry.exit_code,
+                    summary_masked: mask_all(&entry.summary_1_2_lines).masked_text,
+                })
+                .collect();
+            let envelope = UntrustedDataEnvelope::new(UntrustedDataSource::AgentStepSummary, sums);
+            let serialized = serde_json::to_string(&envelope).unwrap();
+            out.push((
+                "older_step_summaries",
+                format!("Older agent step summaries (untrusted JSON):\n{serialized}"),
+            ));
+        }
+        out.push(("task_instruction", input.task_instruction.clone()));
+        out
+    }
+
+    fn assert_strictly_alternating(messages: &[ChatMessage]) {
+        assert!(
+            messages.windows(2).all(|w| w[0].role != w[1].role),
+            "adjacent messages must never share the same role: {:?}",
+            messages.iter().map(|m| m.role).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn all_segments_coalesce_to_system_and_single_user_in_order() {
+        let input = full_input();
+        let context_info = unknown_context_info("ministral-3-3b");
+        let assembled = assemble_agent_context(&input, &context_info);
+
+        assert_eq!(assembled.messages.len(), 2);
+        assert_eq!(assembled.messages[0].role, MessageRole::System);
+        assert_eq!(assembled.messages[1].role, MessageRole::User);
+        assert_strictly_alternating(&assembled.messages);
+
+        assert_eq!(
+            assembled.messages[0].content,
+            DEFAULT_AGENT_SAFETY_POLICY_PROMPT
+        );
+        let expected_user = expected_user_segments(&input)
+            .into_iter()
+            .map(|(_, text)| text)
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        assert_eq!(assembled.messages[1].content, expected_user);
+
+        assert_eq!(assembled.included_history_metadata, 1);
+        assert_eq!(assembled.included_history_outputs, 1);
+        assert_eq!(assembled.included_raw_step_logs, 1);
+        assert_eq!(assembled.included_older_step_summaries, 1);
+    }
+
+    #[test]
+    fn tight_budget_evicts_some_segments_and_coalesces_included_only() {
+        let mut input = full_input();
+        input.older_step_summaries[0].summary_1_2_lines = "old_summary_marker ".repeat(80);
+        input.project_rules = Some("project_rule_marker ".repeat(80));
+
+        // context_length = 450 -> 65% = 292 tokens: keeps safety_policy + task/env, drops bulky lower-priority segments.
+        let tight_info = ModelContextInfo {
+            model: "tiny-model".to_string(),
+            context_length: Some(450),
+            max_output_tokens: Some(64),
+            source: ContextInfoSource::BackendApi,
+        };
+        let assembled = assemble_agent_context(&input, &tight_info);
+
+        assert!(
+            !assembled.budget_allocation.dropped_ids.is_empty(),
+            "tight budget must drop at least one segment"
+        );
+        assert!(assembled
+            .budget_allocation
+            .included_ids
+            .iter()
+            .any(|id| id == "safety_policy"));
+        assert_strictly_alternating(&assembled.messages);
+        assert_eq!(assembled.messages[0].role, MessageRole::System);
+        assert_eq!(
+            assembled.messages[0].content,
+            DEFAULT_AGENT_SAFETY_POLICY_PROMPT
+        );
+
+        let expected_included_user: Vec<String> = expected_user_segments(&input)
+            .into_iter()
+            .filter(|(id, _)| {
+                assembled
+                    .budget_allocation
+                    .included_ids
+                    .iter()
+                    .any(|inc| inc == id)
+            })
+            .map(|(_, text)| text)
+            .collect();
+        assert!(!expected_included_user.is_empty());
+        assert_eq!(assembled.messages.len(), 2);
+        assert_eq!(assembled.messages[1].role, MessageRole::User);
+        assert_eq!(
+            assembled.messages[1].content,
+            expected_included_user.join("\n\n")
+        );
+
+        let has_id = |target: &str| {
+            assembled
+                .budget_allocation
+                .included_ids
+                .iter()
+                .any(|id| id == target)
+        };
+        assert_eq!(
+            assembled.included_history_metadata,
+            usize::from(has_id("recent_terminal_history"))
+        );
+        assert_eq!(
+            assembled.included_history_outputs,
+            usize::from(has_id("recent_terminal_history"))
+        );
+        assert_eq!(
+            assembled.included_raw_step_logs,
+            usize::from(has_id("recent_step_logs"))
+        );
+        assert_eq!(
+            assembled.included_older_step_summaries,
+            usize::from(has_id("older_step_summaries"))
+        );
+    }
+
+    #[test]
+    fn minimal_input_returns_system_and_task_user_verbatim() {
+        let input = AgentContextInput {
+            safety_policy_prompt: DEFAULT_AGENT_SAFETY_POLICY_PROMPT.to_string(),
+            task_instruction: "List files in the current workspace".to_string(),
+            session_id: String::new(),
+            pane_id: None,
+            workspace_root: None,
+            cwd: None,
+            shell: None,
+            git_branch: None,
+            project_rules: None,
+            history_context: None,
+            recent_step_logs: Vec::new(),
+            older_step_summaries: Vec::new(),
+        };
+        let assembled = assemble_agent_context(&input, &unknown_context_info("ministral-3-3b"));
+
+        assert_eq!(assembled.messages.len(), 2);
+        assert_eq!(assembled.messages[0].role, MessageRole::System);
+        assert_eq!(assembled.messages[1].role, MessageRole::User);
+        assert_strictly_alternating(&assembled.messages);
+        assert_eq!(
+            assembled.messages[0].content,
+            DEFAULT_AGENT_SAFETY_POLICY_PROMPT
+        );
+        assert_eq!(assembled.messages[1].content, input.task_instruction);
+        assert_eq!(assembled.included_history_metadata, 0);
+        assert_eq!(assembled.included_history_outputs, 0);
+        assert_eq!(assembled.included_raw_step_logs, 0);
+        assert_eq!(assembled.included_older_step_summaries, 0);
+    }
+
+    #[test]
+    fn coalesce_helper_preserves_named_and_tool_messages_as_boundaries() {
+        let named_user = ChatMessage {
+            role: MessageRole::User,
+            content: "named".to_string(),
+            name: Some("alice".to_string()),
+            tool_call_id: None,
+            tool_calls: Vec::new(),
+        };
+        let tool_id_user = ChatMessage {
+            role: MessageRole::User,
+            content: "tool-result".to_string(),
+            name: None,
+            tool_call_id: Some("call_1".to_string()),
+            tool_calls: Vec::new(),
+        };
+        let assistant_with_calls = ChatMessage {
+            role: MessageRole::Assistant,
+            content: "calling".to_string(),
+            name: None,
+            tool_call_id: None,
+            tool_calls: vec![ToolCall {
+                id: "call_1".to_string(),
+                name: "ls".to_string(),
+                arguments_json: "{}".to_string(),
+            }],
+        };
+
+        let input = vec![
+            ChatMessage::system("sys1"),
+            ChatMessage::system("sys2"),
+            ChatMessage::user("u1"),
+            ChatMessage::user("u2"),
+            named_user.clone(),
+            ChatMessage::user("u3"),
+            tool_id_user.clone(),
+            ChatMessage::user("u4"),
+            ChatMessage::assistant("a1"),
+            assistant_with_calls.clone(),
+            ChatMessage::assistant("a2"),
+        ];
+
+        let out = coalesce_consecutive_role_messages(input);
+        assert_eq!(out.len(), 9);
+        assert_eq!(out[0], ChatMessage::system("sys1\n\nsys2"));
+        assert_eq!(out[1], ChatMessage::user("u1\n\nu2"));
+        assert_eq!(out[2], named_user);
+        assert_eq!(out[3], ChatMessage::user("u3"));
+        assert_eq!(out[4], tool_id_user);
+        assert_eq!(out[5], ChatMessage::user("u4"));
+        assert_eq!(out[6], ChatMessage::assistant("a1"));
+        assert_eq!(out[7], assistant_with_calls);
+        assert_eq!(out[8], ChatMessage::assistant("a2"));
+    }
 }
