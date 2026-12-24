@@ -2393,4 +2393,130 @@ mod tests {
 
         let _ = pty.close(&sid).await;
     }
+
+    #[tokio::test]
+    async fn step9_8_agent_approved_resume_triad() {
+        use crate::execution_adapter::ExecutionEventSink;
+        use crate::execution_types::ExecutionSource;
+        use crate::history_store::HistoryQuery;
+        use crate::watchdog::{WatchdogExecutionEventSink, WatchdogService};
+
+        let ws = TempWorkspace::new("step9_8_agent_triad");
+        let pty = Arc::new(PtyManager::new());
+        let approvals = Arc::new(tokio::sync::Mutex::new(ApprovalRegistry::new()));
+        let store = Arc::new(HistoryStore::open_in_memory().unwrap());
+        let wd_service = Arc::new(WatchdogService::new());
+        let wd_sink: Arc<dyn ExecutionEventSink> = Arc::new(WatchdogExecutionEventSink::new(
+            Arc::clone(&wd_service),
+            Arc::clone(&store),
+            Arc::new(|| true),
+        ));
+        let supervisor = Arc::new(
+            ProcessSupervisor::with_timeouts(Duration::from_secs(10), Duration::from_secs(3))
+                .with_history_store(Arc::clone(&store))
+                .with_event_sink(wd_sink),
+        );
+        let registry = AgentRunRegistry::with_components(
+            supervisor,
+            Arc::new(Mutex::new(ExecutionContextRegistry::new())),
+        );
+
+        let sid = provision_bash(&registry, &pty, &ws, "run-98-agent").await;
+        let plan = make_plan(vec![review_step(1, "printf STEP98_AGENT_OK", ws.path())]);
+        let specs = AgentRunRegistry::build_approval_specs(
+            "run-98-agent",
+            &plan,
+            Some(&ws.path_str()),
+            &ws.path_str(),
+        );
+        let approval_id = specs[0].approval_id.clone();
+
+        let start = registry
+            .start_registered_run(
+                "run-98-agent".to_string(),
+                sid.clone(),
+                sample_analysis(),
+                plan,
+                "step 9.8 agent triad".to_string(),
+                Some(ws.path_str()),
+                Some(ws.path_str()),
+                Some("/bin/bash".to_string()),
+                specs,
+                DelegationConfig::default(),
+                RunDriverSource::MockDriver(Arc::new(ScriptedDriver { fail_message: None })),
+                Arc::clone(&pty),
+                Arc::clone(&approvals),
+                Arc::clone(&store),
+                None,
+                5_000,
+            )
+            .await
+            .unwrap();
+        assert_eq!(start.snapshot.state, AgentRunState::AwaitingApproval);
+
+        {
+            let norm_ctx =
+                AgentNormalizationContext::from_workspace_path_opt(Some(ws.path()), true);
+            approvals
+                .lock()
+                .await
+                .approve_single_step_display_with_audit(
+                    &approval_id,
+                    5_100,
+                    None,
+                    &norm_ctx,
+                    Some(store.as_ref()),
+                )
+                .unwrap();
+        }
+
+        registry
+            .resume_run(
+                "run-98-agent",
+                RunDriverSource::MockDriver(Arc::new(ScriptedDriver { fail_message: None })),
+                Arc::clone(&pty),
+                Arc::clone(&approvals),
+                Arc::clone(&store),
+                None,
+                5_200,
+            )
+            .await
+            .unwrap();
+
+        let final_snap =
+            poll_until_terminal(&registry, "run-98-agent", Duration::from_secs(5)).await;
+        assert_eq!(final_snap.state, AgentRunState::Completed);
+
+        // (1) agent_audit_log
+        let audit = store
+            .query_audit_entries(Some("run-98-agent"), None)
+            .unwrap();
+        assert!(audit
+            .iter()
+            .any(|e| e.approval_status == "awaiting_approval"));
+        assert!(audit
+            .iter()
+            .any(|e| e.approval_status == "approved" && e.exit_code == Some(0)));
+
+        // (2) command_history: exactly 1 agent row with agent_run_id
+        let rows = store
+            .query_records(&HistoryQuery {
+                session_id: Some(sid.clone()),
+                limit: Some(50),
+                ..Default::default()
+            })
+            .unwrap()
+            .records;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].source, ExecutionSource::Agent);
+        assert_eq!(rows[0].agent_run_id.as_deref(), Some("run-98-agent"));
+        assert_eq!(rows[0].pane_id, "");
+        assert!(rows[0].osc133);
+        assert_eq!(rows[0].exit_code, Some(0));
+
+        // (3) Watchdog: exactly 1 Engine event
+        assert_eq!(wd_service.metrics().total_events, 1);
+
+        let _ = pty.close(&sid).await;
+    }
 }

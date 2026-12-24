@@ -1996,4 +1996,191 @@ mod step9_4_pipeline_tests {
         assert_eq!(pty.session_lock_holder(&session_id).await.unwrap(), None);
         let _ = pty.close(&session_id).await;
     }
+
+    #[tokio::test]
+    async fn step9_8_pipeline_review_full_triad_and_watchdog_disabled() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let ws = TempDir::new("step9_8_pipe_triad");
+        std::fs::write(ws.0.join("app.log"), "ok\nerror one\nerror two\n").unwrap();
+        let (pty, session_id, base_supervisor) = setup_bash_pty(&ws).await;
+        let store = Arc::new(HistoryStore::open_in_memory().unwrap());
+        let wd_service = Arc::new(WatchdogService::new());
+        let wd_enabled = Arc::new(AtomicBool::new(true));
+        let wd_enabled_cb = Arc::clone(&wd_enabled);
+        let wd_sink: Arc<dyn ExecutionEventSink> = Arc::new(WatchdogExecutionEventSink::new(
+            Arc::clone(&wd_service),
+            Arc::clone(&store),
+            Arc::new(move || wd_enabled_cb.load(Ordering::SeqCst)),
+        ));
+        let supervisor = base_supervisor
+            .with_history_store(Arc::clone(&store))
+            .with_event_sink(wd_sink);
+        let registry = tokio::sync::Mutex::new(ApprovalRegistry::new());
+        let segments = vec![
+            "cat app.log".to_string(),
+            "awk '/error/'".to_string(),
+            "wc -l".to_string(),
+        ];
+
+        let query_session_history = |sid: &str| {
+            store
+                .query_records(&HistoryQuery {
+                    session_id: Some(sid.to_string()),
+                    limit: Some(50),
+                    ..Default::default()
+                })
+                .unwrap()
+                .records
+        };
+
+        // Part 1: watchdog_enabled = true -> audit + 1 pipeline history row + 1 Watchdog event
+        let eval = pipeline_evaluate_impl(&pty, &session_id, &segments)
+            .await
+            .unwrap();
+        assert_eq!(eval.action, AgentPolicyAction::AgentReview);
+
+        let submit1 = pipeline_submit_approval_impl(
+            &pty,
+            &registry,
+            store.as_ref(),
+            &session_id,
+            Some("pane-98-p".to_string()),
+            &segments,
+            3_000,
+        )
+        .await
+        .unwrap();
+        assert!(submit1.submitted);
+        let run_id_1 = submit1.pipeline_run_id.unwrap();
+        let approval_id_1 = submit1.approval_id.unwrap();
+        {
+            let cwd_path = ws.0.as_path();
+            let ctx = AgentNormalizationContext::with_workspace_and_cwd_paths(
+                Some(cwd_path),
+                Some(cwd_path),
+                false,
+            );
+            registry
+                .lock()
+                .await
+                .approve_single_step_display_with_audit(
+                    &approval_id_1,
+                    3_100,
+                    None,
+                    &ctx,
+                    Some(store.as_ref()),
+                )
+                .unwrap();
+        }
+        let res1 = pipeline_execute_approved_impl(
+            &pty,
+            &supervisor,
+            &registry,
+            store.as_ref(),
+            PipelineApprovedExecParams {
+                session_id: &session_id,
+                pane_id: Some("pane-98-p".to_string()),
+                pipeline_run_id: &run_id_1,
+                segments: segments.clone(),
+                now_ms: 3_200,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(res1.status, CommandState::Completed);
+
+        // (1) agent_audit_log
+        let audit1 = store.query_audit_entries(Some(&run_id_1), None).unwrap();
+        assert!(audit1
+            .iter()
+            .any(|e| e.approval_status == "awaiting_approval"));
+        assert!(audit1
+            .iter()
+            .any(|e| e.approval_status == "approved" && e.exit_code == Some(0)));
+        // (2) command_history: exactly 1 pipeline row
+        let rows1 = query_session_history(&session_id);
+        assert_eq!(rows1.len(), 1);
+        assert_eq!(
+            rows1[0].id,
+            format!("eng_{run_id_1}:0:approved:{approval_id_1}")
+        );
+        assert_eq!(rows1[0].source, execution_types::ExecutionSource::Pipeline);
+        assert_eq!(rows1[0].agent_run_id, None);
+        assert_eq!(rows1[0].pane_id, "pane-98-p");
+        // (3) Watchdog: exactly 1 Engine event
+        assert_eq!(wd_service.metrics().total_events, 1);
+
+        // Part 2: watchdog_enabled = false -> audit + 1 new pipeline history row, 0 new Watchdog events
+        wd_enabled.store(false, Ordering::SeqCst);
+        let submit2 = pipeline_submit_approval_impl(
+            &pty,
+            &registry,
+            store.as_ref(),
+            &session_id,
+            Some("pane-98-p".to_string()),
+            &segments,
+            4_000,
+        )
+        .await
+        .unwrap();
+        assert!(submit2.submitted);
+        let run_id_2 = submit2.pipeline_run_id.unwrap();
+        let approval_id_2 = submit2.approval_id.unwrap();
+        {
+            let cwd_path = ws.0.as_path();
+            let ctx = AgentNormalizationContext::with_workspace_and_cwd_paths(
+                Some(cwd_path),
+                Some(cwd_path),
+                false,
+            );
+            registry
+                .lock()
+                .await
+                .approve_single_step_display_with_audit(
+                    &approval_id_2,
+                    4_100,
+                    None,
+                    &ctx,
+                    Some(store.as_ref()),
+                )
+                .unwrap();
+        }
+        let res2 = pipeline_execute_approved_impl(
+            &pty,
+            &supervisor,
+            &registry,
+            store.as_ref(),
+            PipelineApprovedExecParams {
+                session_id: &session_id,
+                pane_id: Some("pane-98-p".to_string()),
+                pipeline_run_id: &run_id_2,
+                segments,
+                now_ms: 4_200,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(res2.status, CommandState::Completed);
+
+        let audit2 = store.query_audit_entries(Some(&run_id_2), None).unwrap();
+        assert!(audit2
+            .iter()
+            .any(|e| e.approval_status == "awaiting_approval"));
+        assert!(audit2
+            .iter()
+            .any(|e| e.approval_status == "approved" && e.exit_code == Some(0)));
+        let rows2 = query_session_history(&session_id);
+        assert_eq!(rows2.len(), 2);
+        let row2 = rows2
+            .iter()
+            .find(|r| r.id == format!("eng_{run_id_2}:0:approved:{approval_id_2}"))
+            .expect("second pipeline execution must still be written to command_history");
+        assert_eq!(row2.source, execution_types::ExecutionSource::Pipeline);
+        assert_eq!(row2.agent_run_id, None);
+        // Watchdog count MUST remain unchanged when watchdog_enabled = false
+        assert_eq!(wd_service.metrics().total_events, 1);
+
+        let _ = pty.close(&session_id).await;
+    }
 }
