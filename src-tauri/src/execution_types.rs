@@ -11,20 +11,20 @@
 //! | `request_id` | 必須 | 必須 | 必須 | 要求単位の一意 ID |
 //! | `source` | `user` | `pipeline` | `agent` | `ExecutionSource` |
 //! | `session_id` | 必須 | 必須 | 必須 | PTY セッション ID |
-//! | `pane_id` | 必須 | 必須 | `None` 可（Step 9.3 決定1） | 実行対象ペイン ID（Agent 専用 PTY には実値がないため `None`） |
-//! | `run_id` | `None` | `None` | 必須 | Agent Run に属する場合のみ設定 |
-//! | `step_index` | `None` | `None` | 必須 | Agent Run のステップ番号 |
+//! | `pane_id` | 必須 | 任意（`Some(pane_id)` / 未指定時 `None`） | `None` 可（Step 9.3 決定1） | 実行対象ペイン ID（Pipeline は呼び出し側指定時のみ設定、Agent 専用 PTY は実値がないため `None`） |
+//! | `run_id` | `None` | 必須（Pipeline 実行 ID、`pipe_` 接頭辞） | 必須 | Agent Run ID または Pipeline 実行 ID（Step 9.4 実装） |
+//! | `step_index` | `None` | 必須（固定 `0`） | 必須 | Agent Run のステップ番号（Pipeline は Step 9.4 実装で固定 `0`） |
 //! | `raw_command` | 必須 | 必須（合成後） | 必須 | 実行対象の生コマンド文字列 |
 //! | `cwd` | 必須 | 必須 | 必須 | 実行ディレクトリ |
 //! | `policy_decision` | 任意（`None` 可） | 必須（Step 9.4 全体評価後） | 必須（Step 9.2 評価後） | `AgentPolicyAction`（3値）＋理由 |
 //! | `approval_request_id` | `None` | `AgentReview` 時必須 | `AgentReview` 時必須 | 承認リクエスト自体の ID（`ApprovalRequest::approval_id`） |
-//! | `approval_ticket_id` | `None` | 承認済み実行時必須 | 承認済み実行時必須 | 承認後に Rust が発行する単回実行チケット ID |
+//! | `approval_ticket_id` | `None` | 現行は常に `None` | 現行は常に `None` | 予約フィールド（将来チケットに独立 ID が生まれた場合の置き場） |
 //! | `pipeline_segments` | `None` | 必須 | `None` | 合成前の segment 文字列列 |
 //!
 //! **`approval_request_id` と `approval_ticket_id` の役割差**:
-//! - `approval_request_id`: 承認待ち・拒否・期限切れを含む承認ライフサイクル全体の識別子。
-//! - `approval_ticket_id`: 承認完了後に単回ハンドオフを許可する消費チケットの識別子。
-//!   未承認・拒否・期限切れ・`AgentSafe` 実行では `None`。
+//! - `approval_request_id`: 現行の承認ライフサイクル識別子一本（承認待ち・拒否・期限切れ・承認済み実行のすべてで使用）。
+//! - `approval_ticket_id`: 現行実装では Agent / Pipeline とも常に `None`（独立したチケット ID は型に存在しない）。
+//!   将来チケットに独立 ID が導入された場合の予約フィールドとして後方互換のため残している。
 //!
 //! ## 2. `CommandResult` フィールド充足規則（経路 × フィールド）
 //!
@@ -44,19 +44,25 @@
 //!
 //! ## 3. `TerminationReason` と既存語彙の対応表
 //!
-//! | `TerminationReason` (wire) | 監査語彙 8 値 (`AuditApprovalVocabulary`) | `RunTransitionReason` / 既存状態 | 備考 |
-//! | --- | --- | --- | --- |
-//! | `None`（`status = completed`） | `auto` / `approved` | `NormalCompletion` | 通常完了時は省略 |
-//! | `approval_denied` | `denied` | `ApprovalDenied` | 承認拒否（未実行・アダプター未到達。Step 9.4/9.5 担当） |
-//! | `approval_expired` | `timeout` | `Timeout(ApprovalExpired)` | 承認期限切れ（未実行・アダプター未到達。Step 9.4/9.5 担当） |
-//! | `blocked_by_policy` | `blocked` | `BlockedByPolicy` | `AgentBlock` 遮断（未実行・アダプター未到達。Step 9.4/9.5 担当） |
-//! | `cancelled_by_user` | `denied`（※） | `UserCancelled` / `StoppedUserCancelled` | ※ `from_aggregated_outcome` と整合 |
-//! | `step_timeout` | `timeout` | `Timeout(StepExecution)` / `StoppedStepTimeout` | 実行タイムアウト（grace 超過で終了コード未着時も原因ベースで本値。Step 9.3 決定4） |
-//! | `limit_reached` | `limit_stopped` | `LimitReached` | ステップ上限・リプラン上限到達（未実行・アダプター未到達。Step 9.4/9.5 担当） |
-//! | `shell_exited_unexpectedly` | `approved` / `auto`（実行結果） | `ShellExitedUnexpectedly` | 実行中の予期せぬシェル終了 |
-//! | `non_zero_exit` | `approved` / `auto`（実行結果） | `StepFailed`（`CommandState::Failed`） | 非ゼロ終了コード |
-//! | `execution_error` | —（監査行は別記録） | `ExecutionError` / `InternalInconsistency` | 基盤・IPC・内部不整合エラー |
-//! | `measurement_unknown` | `approved` / `auto`（実行結果） | `CommandState::Unknown` | 計測不整合または終了コード未取得 |
+//! | `TerminationReason` (wire) | 監査語彙 8 値 (`AuditApprovalVocabulary`) | `RunTransitionReason` / 既存状態 | `CommandState`（未実行時） | 備考 |
+//! | --- | --- | --- | --- | --- |
+//! | `None`（`status = completed`） | `auto` / `approved` | `NormalCompletion` | `completed` | 通常完了時は省略 |
+//! | `approval_denied` | `denied` | `ApprovalDenied` | `unknown` | 承認拒否（未実行・アダプター未到達。Agent: Step 9.5 実装済み／Pipeline: 本 Step では未生成） |
+//! | `approval_expired` | `timeout` | `Timeout(ApprovalExpired)` | `unknown` | 承認期限切れ（未実行・アダプター未到達。Agent: Step 9.5 実装済み／Pipeline: 本 Step では未生成） |
+//! | `blocked_by_policy` | `blocked` | `BlockedByPolicy` | `unknown` | `AgentBlock` 遮断（未実行・アダプター未到達。Agent: Step 9.5 実装済み／Pipeline: 本 Step では未生成） |
+//! | `cancelled_by_user` | `denied`（※） | `UserCancelled` / `StoppedUserCancelled` | `interrupted` | ※ `from_aggregated_outcome` と整合。Agent 未実行結末: Step 9.5 実装済み（実行中キャンセルは supervisor 生成で対象外）／Pipeline: 本 Step では未生成 |
+//! | `step_timeout` | `timeout` | `Timeout(StepExecution)` / `StoppedStepTimeout` | `interrupted` / `unknown` | 実行タイムアウト（grace 超過で終了コード未着時も原因ベースで本値。Step 9.3 決定4） |
+//! | `limit_reached` | `limit_stopped` | `LimitReached` | `unknown` | ステップ上限・リプラン上限到達（未実行・アダプター未到達。Agent: Step 9.5 実装済み、ステップ不特定の上限到達は結果を生成しない／Pipeline: 本 Step では未生成） |
+//! | `shell_exited_unexpectedly` | `approved` / `auto`（実行結果） | `ShellExitedUnexpectedly` | `interrupted` | 実行中の予期せぬシェル終了 |
+//! | `non_zero_exit` | `approved` / `auto`（実行結果） | `StepFailed`（`CommandState::Failed`） | `failed` | 非ゼロ終了コード |
+//! | `execution_error` | —（監査行は別記録） | `ExecutionError` / `InternalInconsistency` | — | 基盤・IPC・内部不整合エラー |
+//! | `measurement_unknown` | `approved` / `auto`（実行結果） | `CommandState::Unknown` | `unknown` | 計測不整合または終了コード未取得 |
+//!
+//! 未実行結末（Step 9.5）の共通規則（Agent 経路・アダプター外 `run_wiring::build_non_executed_step_outcome`）：
+//! - `exit_code` / `started_at_ms` / `finished_at_ms` / `duration_ms` は常に `None`、`trust = unknown`、`provenance = manual`、`output_masked = ""`、`output_truncated = false`。
+//! - `LimitReached` や run 全体のキャンセルのように対象ステップを特定できない結末では `CommandResult` を生成しない。
+//! - run 全体の停止に伴って未確定のまま残る後続ステップには `CommandResult` を生成しない。
+//! - Pipeline の未実行結末は Step 9.5 の範囲外であり、現時点では生成しない。
 //!
 //! 監査語彙の残り 2 値（`awaiting_approval` / `deferred`）は終端結果ではなく進行中／委譲前の状態を表すため、
 //! `TerminationReason` には対応 variant を設けない。
@@ -210,11 +216,13 @@ pub struct CommandRequest {
     pub step_index: Option<u32>,
     pub raw_command: String,
     pub cwd: String,
+    /// 予約フィールド（現行は Agent / Pipeline とも常に `None`。識別子は `approval_request_id` 一本）。
+    /// 将来チケットに独立 ID が導入された場合の置き場として後方互換のため保持する。
     pub approval_ticket_id: Option<String>,
     /// ポリシー評価結果（区分＋理由）。後方互換のため既定 `None`。
     #[serde(default)]
     pub policy_decision: Option<PolicyDecision>,
-    /// 承認リクエスト自体の ID（`ApprovalRequest::approval_id`）。`approval_ticket_id` とは別概念。
+    /// 承認リクエスト自体の ID（`ApprovalRequest::approval_id`）。現行の承認識別子一本。
     #[serde(default)]
     pub approval_request_id: Option<String>,
     /// Pipeline 経路における合成前の segment 文字列列。Pipeline 経路以外では `None`。

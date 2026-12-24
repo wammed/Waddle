@@ -98,8 +98,9 @@ pub use run_state::{
     RunTimeoutKind, RunTransitionReason, RunTransitionRecord,
 };
 pub use run_wiring::{
-    cancel_wired_run, handoff_wired_run, offset_replan_step_indices,
-    resume_wired_run_after_approvals, start_wired_run, RunExecutionOutcome, RunRuntimeHandles,
+    build_non_executed_step_outcome, cancel_wired_run, handoff_wired_run,
+    offset_replan_step_indices, resume_wired_run_after_approvals, start_wired_run,
+    NonExecutedCommandOutcome, NonExecutedStepInput, RunExecutionOutcome, RunRuntimeHandles,
     RunStartOutcome, RunWiringError,
 };
 pub use task_planner::{

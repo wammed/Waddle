@@ -36,8 +36,12 @@ use crate::agent::types::AgentSafeCommand;
 use crate::agent_review::approval::ApprovalRegistry;
 use crate::agent_review::normalization::AgentNormalizationContext;
 use crate::ai_backend::error::AiBackendError;
+use crate::command_policy::AgentPolicyAction;
 use crate::execution_adapter::{build_approved_command_request, ExecutionAdapter};
-use crate::execution_types::{CommandResult, CommandState};
+use crate::execution_types::{
+    CommandRequest, CommandResult, CommandState, ExecutionSource, MeasurementProvenance,
+    PolicyDecision, TerminationReason, TrustLevel,
+};
 use crate::history_store::HistoryStore;
 use crate::pty::{PtyManager, SessionLockError};
 use futures_util::future::BoxFuture;
@@ -224,6 +228,243 @@ pub fn offset_replan_step_indices(mut plan: TaskPlan, last_terminal_step_index: 
     plan
 }
 
+/// Input context for assembling a non-executed Agent step `CommandRequest` / `CommandResult`
+/// (Step 9.5). Always constructed outside `execution_adapter` and `ProcessSupervisor`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NonExecutedStepInput {
+    pub run_id: String,
+    pub session_id: String,
+    pub step_index: u32,
+    pub raw_command: String,
+    pub cwd: String,
+    pub policy_decision: Option<PolicyDecision>,
+    pub approval_request_id: Option<String>,
+}
+
+/// Paired `CommandRequest` and `CommandResult` produced for a non-executed Agent step outcome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NonExecutedCommandOutcome {
+    pub request: CommandRequest,
+    pub result: CommandResult,
+}
+
+fn termination_reason_wire(reason: TerminationReason) -> &'static str {
+    match reason {
+        TerminationReason::ApprovalDenied => "approval_denied",
+        TerminationReason::ApprovalExpired => "approval_expired",
+        TerminationReason::BlockedByPolicy => "blocked_by_policy",
+        TerminationReason::CancelledByUser => "cancelled_by_user",
+        TerminationReason::StepTimeout => "step_timeout",
+        TerminationReason::LimitReached => "limit_reached",
+        TerminationReason::ShellExitedUnexpectedly => "shell_exited_unexpectedly",
+        TerminationReason::NonZeroExit => "non_zero_exit",
+        TerminationReason::ExecutionError => "execution_error",
+        TerminationReason::MeasurementUnknown => "measurement_unknown",
+    }
+}
+
+/// Single authoritative builder for non-executed Agent step outcomes (Step 9.5).
+///
+/// Maps `RunTransitionReason` to `(TerminationReason, CommandState)` per `execution_types.rs` §3:
+/// - `ApprovalDenied` -> `(approval_denied, Unknown)`
+/// - `Timeout(ApprovalExpired)` -> `(approval_expired, Unknown)`
+/// - `BlockedByPolicy` -> `(blocked_by_policy, Unknown)`
+/// - `LimitReached` -> `(limit_reached, Unknown)` (only when a specific step is supplied)
+/// - `UserCancelled` -> `(cancelled_by_user, Interrupted)`
+///
+/// Never fabricates execution measurements (`exit_code`, `started_at_ms`, `finished_at_ms`,
+/// `duration_ms` are always `None`; `trust` is `Unknown`; `provenance` is `Manual`; output is
+/// empty). Always sets `pane_id`, `approval_ticket_id`, and `pipeline_segments` to `None`.
+///
+/// Returns `None` when the reason is not a non-executed outcome, when no step is identified
+/// (e.g. run-level step/replan limit), or when `step.step_index` disagrees with a step-scoped
+/// reason.
+pub fn build_non_executed_step_outcome(
+    reason: &RunTransitionReason,
+    step: Option<NonExecutedStepInput>,
+) -> Option<NonExecutedCommandOutcome> {
+    use crate::agent::run_state::RunTimeoutKind;
+
+    let (termination_reason, status, reason_step_index, reason_approval_id) = match reason {
+        RunTransitionReason::ApprovalDenied {
+            approval_id,
+            step_index,
+        } => (
+            TerminationReason::ApprovalDenied,
+            CommandState::Unknown,
+            Some(*step_index),
+            approval_id.clone(),
+        ),
+        RunTransitionReason::Timeout {
+            kind:
+                RunTimeoutKind::ApprovalExpired {
+                    approval_id,
+                    step_index,
+                },
+        } => (
+            TerminationReason::ApprovalExpired,
+            CommandState::Unknown,
+            Some(*step_index),
+            Some(approval_id.clone()),
+        ),
+        RunTransitionReason::BlockedByPolicy { step_index, .. } => (
+            TerminationReason::BlockedByPolicy,
+            CommandState::Unknown,
+            Some(*step_index),
+            None,
+        ),
+        RunTransitionReason::LimitReached { .. } => (
+            TerminationReason::LimitReached,
+            CommandState::Unknown,
+            None,
+            None,
+        ),
+        RunTransitionReason::UserCancelled => (
+            TerminationReason::CancelledByUser,
+            CommandState::Interrupted,
+            None,
+            None,
+        ),
+        _ => return None,
+    };
+
+    let input = step?;
+    if let Some(expected_idx) = reason_step_index {
+        if input.step_index != expected_idx {
+            return None;
+        }
+    }
+
+    let request_id = format!(
+        "{}:{}:non_executed:{}",
+        input.run_id,
+        input.step_index,
+        termination_reason_wire(termination_reason)
+    );
+    let approval_request_id = reason_approval_id.or(input.approval_request_id);
+
+    let request = CommandRequest {
+        request_id: request_id.clone(),
+        source: ExecutionSource::Agent,
+        session_id: input.session_id,
+        pane_id: None,
+        run_id: Some(input.run_id),
+        step_index: Some(input.step_index),
+        raw_command: input.raw_command,
+        cwd: input.cwd,
+        approval_ticket_id: None,
+        policy_decision: input.policy_decision,
+        approval_request_id,
+        pipeline_segments: None,
+    };
+    let result = CommandResult {
+        request_id,
+        status,
+        exit_code: None,
+        trust: TrustLevel::Unknown,
+        provenance: MeasurementProvenance::Manual,
+        output_masked: String::new(),
+        output_truncated: false,
+        duration_ms: None,
+        started_at_ms: None,
+        finished_at_ms: None,
+        termination_reason: Some(termination_reason),
+    };
+
+    Some(NonExecutedCommandOutcome { request, result })
+}
+
+pub(crate) fn non_executed_step_index_for_reason(reason: &RunTransitionReason) -> Option<u32> {
+    use crate::agent::run_state::RunTimeoutKind;
+
+    match reason {
+        RunTransitionReason::ApprovalDenied { step_index, .. }
+        | RunTransitionReason::Timeout {
+            kind: RunTimeoutKind::ApprovalExpired { step_index, .. },
+        }
+        | RunTransitionReason::BlockedByPolicy { step_index, .. } => Some(*step_index),
+        _ => None,
+    }
+}
+
+pub(crate) fn build_non_executed_input_from_plan(
+    run: &AgentRun,
+    plan: Option<&TaskPlan>,
+    step_index: u32,
+    fallback_cwd: Option<&str>,
+    approval_request_id: Option<String>,
+) -> Option<NonExecutedStepInput> {
+    let step = plan.and_then(|p| p.steps.iter().find(|s| s.step_index == step_index))?;
+    let selected_eval = step
+        .evaluated_commands
+        .iter()
+        .find(|e| e.evaluation.action == AgentPolicyAction::AgentBlock)
+        .or_else(|| step.evaluated_commands.first());
+    Some(NonExecutedStepInput {
+        run_id: run.run_id().to_string(),
+        session_id: run.session_id().to_string(),
+        step_index,
+        raw_command: selected_eval
+            .map(|e| e.raw_command.clone())
+            .unwrap_or_default(),
+        cwd: fallback_cwd.unwrap_or_default().to_string(),
+        policy_decision: selected_eval.map(|e| e.evaluation.to_policy_decision()),
+        approval_request_id,
+    })
+}
+
+pub(crate) fn build_non_executed_outcome_from_registry_or_plan(
+    reason: &RunTransitionReason,
+    run: &AgentRun,
+    registry: Option<&ApprovalRegistry>,
+    plan: Option<&TaskPlan>,
+    fallback_cwd: Option<&str>,
+) -> Option<(u32, CommandResult)> {
+    use crate::agent::run_state::RunTimeoutKind;
+
+    let step_index = non_executed_step_index_for_reason(reason)?;
+    let approval_id_opt = match reason {
+        RunTransitionReason::ApprovalDenied { approval_id, .. } => approval_id.as_deref(),
+        RunTransitionReason::Timeout {
+            kind: RunTimeoutKind::ApprovalExpired { approval_id, .. },
+        } => Some(approval_id.as_str()),
+        _ => None,
+    };
+
+    let input = if let (Some(reg), Some(approval_id)) = (registry, approval_id_opt) {
+        reg.get(approval_id)
+            .map(|req| NonExecutedStepInput {
+                run_id: run.run_id().to_string(),
+                session_id: run.session_id().to_string(),
+                step_index,
+                raw_command: req.raw_command.clone(),
+                cwd: req.cwd.clone(),
+                policy_decision: Some(req.evaluation.to_policy_decision()),
+                approval_request_id: Some(req.approval_id.clone()),
+            })
+            .or_else(|| {
+                build_non_executed_input_from_plan(
+                    run,
+                    plan,
+                    step_index,
+                    fallback_cwd,
+                    Some(approval_id.to_string()),
+                )
+            })
+    } else {
+        build_non_executed_input_from_plan(
+            run,
+            plan,
+            step_index,
+            fallback_cwd,
+            approval_id_opt.map(ToString::to_string),
+        )
+    };
+
+    let outcome = build_non_executed_step_outcome(reason, input)?;
+    Some((step_index, outcome.result))
+}
+
 /// Starts a wired Agent run on an already-provisioned dedicated PTY session (`D-B3`).
 ///
 /// - Adopts and validates the initial plan via Step 7.2 `ManagedTaskPlan`.
@@ -360,13 +601,23 @@ pub async fn start_wired_run_with_cancel(
             AgentRunState::Planning,
             delegation_input.initial_plan.stop_reason.as_ref(),
         );
+        let mut executed_results = Vec::new();
+        if let Some(entry) = build_non_executed_outcome_from_registry_or_plan(
+            &reason,
+            run,
+            None,
+            Some(&delegation_input.initial_plan),
+            delegation_input.cwd.as_deref(),
+        ) {
+            executed_results.push(entry);
+        }
         run.transition(target_state, reason, now_ms)?;
         return Ok(RunStartOutcome::Finished(RunExecutionOutcome {
             run_id: run.run_id().to_string(),
             session_id: session_id.to_string(),
             final_state: run.state(),
             terminal_reason: run.terminal_reason().cloned(),
-            executed_results: Vec::new(),
+            executed_results,
             lock_released: true,
             had_execution_deferred: false,
         }));
@@ -463,6 +714,7 @@ pub async fn start_wired_run_with_cancel(
     let mut input = delegation_input;
     input.run_id = run.run_id().to_string();
     input.session_id = session_id.to_string();
+    let fallback_cwd = input.cwd.clone();
 
     let delegation_res = run_delegation(driver, Some(&recorder), config, input).await;
     let recorded = recorder.take_recorded();
@@ -476,6 +728,7 @@ pub async fn start_wired_run_with_cancel(
                 &handles.pty,
                 &result,
                 recorded,
+                fallback_cwd.as_deref(),
                 now_ms,
                 cancel_requested,
             )
@@ -555,27 +808,42 @@ pub async fn resume_wired_run_after_approvals_with_cancel(
 
     // Sweep expired requests with timeout audit rows before evaluating Step 7.3 outcome
     // (never holds the registry lock across async execution or drives delegation on Denied/TimedOut/NotReady).
-    let outcome_transition = {
+    let (outcome_transition, terminal_non_executed) = {
         let mut reg_guard = handles.registry.lock().await;
         reg_guard
             .sweep_timeouts_with_audit(now_ms, Some(handles.history_store))
             .map_err(ApprovalGateError::from)?;
-        handles.approval_gate.apply_approval_outcome(
+        let transition = handles.approval_gate.apply_approval_outcome(
             run,
             handles.plan_manager,
             &reg_guard,
             now_ms,
-        )?
+        )?;
+        let non_exec = if run.state().is_terminal() {
+            run.terminal_reason().and_then(|reason| {
+                build_non_executed_outcome_from_registry_or_plan(
+                    reason,
+                    run,
+                    Some(&reg_guard),
+                    handles.plan_manager.active_plan(),
+                    base_input.cwd.as_deref(),
+                )
+            })
+        } else {
+            None
+        };
+        (transition, non_exec)
     };
 
     if run.state().is_terminal() {
+        let executed_results = terminal_non_executed.into_iter().collect();
         let lock_released = unlock_if_held(&handles.pty, session_id, run.run_id()).await?;
         return Ok(RunExecutionOutcome {
             run_id: run.run_id().to_string(),
             session_id: session_id.to_string(),
             final_state: outcome_transition.to,
             terminal_reason: run.terminal_reason().cloned(),
-            executed_results: Vec::new(),
+            executed_results,
             lock_released,
             had_execution_deferred: false,
         });
@@ -591,11 +859,28 @@ pub async fn resume_wired_run_after_approvals_with_cancel(
     let mut executed_results: Vec<(u32, CommandResult)> = Vec::new();
     let mut had_deferred = false;
 
+    let active_plan_snapshot = handles.plan_manager.active_plan().cloned();
     for step in steps {
         if run.state().is_terminal() {
             break;
         }
         if cancel_requested.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+            let approval_request_id = handles
+                .approval_gate
+                .find_binding(run.run_id(), plan_revision, step.step_index)
+                .map(|b| b.approval_id.clone());
+            let step_input = build_non_executed_input_from_plan(
+                run,
+                active_plan_snapshot.as_ref(),
+                step.step_index,
+                base_input.cwd.as_deref(),
+                approval_request_id,
+            );
+            if let Some(outcome) =
+                build_non_executed_step_outcome(&RunTransitionReason::UserCancelled, step_input)
+            {
+                executed_results.push((step.step_index, outcome.result));
+            }
             run.transition(
                 AgentRunState::Cancelled,
                 RunTransitionReason::UserCancelled,
@@ -608,14 +893,20 @@ pub async fn resume_wired_run_after_approvals_with_cancel(
                 let detail = step.gate_note.clone().unwrap_or_else(|| {
                     format!("step {} is blocked by AgentBlock policy", step.step_index)
                 });
-                run.transition(
-                    AgentRunState::Failed,
-                    RunTransitionReason::BlockedByPolicy {
-                        step_index: step.step_index,
-                        detail,
-                    },
-                    now_ms,
-                )?;
+                let reason = RunTransitionReason::BlockedByPolicy {
+                    step_index: step.step_index,
+                    detail,
+                };
+                if let Some(entry) = build_non_executed_outcome_from_registry_or_plan(
+                    &reason,
+                    run,
+                    None,
+                    active_plan_snapshot.as_ref(),
+                    base_input.cwd.as_deref(),
+                ) {
+                    executed_results.push(entry);
+                }
+                run.transition(AgentRunState::Failed, reason, now_ms)?;
                 break;
             }
             PlannedStepGate::RequiresApprovalNotExecuted => {
@@ -837,7 +1128,8 @@ async fn finalize_delegation_outcome(
     plan_manager: &mut ManagedTaskPlan,
     pty: &PtyManager,
     result: &DelegationResult,
-    recorded: Vec<(u32, CommandResult)>,
+    mut recorded: Vec<(u32, CommandResult)>,
+    fallback_cwd: Option<&str>,
     now_ms: i64,
     cancel_requested: Option<&AtomicBool>,
 ) -> Result<RunExecutionOutcome, RunWiringError> {
@@ -846,7 +1138,14 @@ async fn finalize_delegation_outcome(
     apply_recorded_results(run, &recorded, now_ms)?;
 
     // Sync any replan revisions returned by Phase 4 into ManagedTaskPlan with index offsetting.
-    sync_replan_revisions(run, plan_manager, result, now_ms);
+    sync_replan_revisions(
+        run,
+        plan_manager,
+        result,
+        &mut recorded,
+        fallback_cwd,
+        now_ms,
+    );
 
     let had_execution_deferred = result.step_records.iter().any(|r| r.execution_deferred);
 
@@ -913,6 +1212,8 @@ fn sync_replan_revisions(
     run: &mut AgentRun,
     plan_manager: &mut ManagedTaskPlan,
     result: &DelegationResult,
+    recorded: &mut Vec<(u32, CommandResult)>,
+    fallback_cwd: Option<&str>,
     now_ms: i64,
 ) {
     if result.plan_revisions.len() <= 1 || run.state().is_terminal() {
@@ -935,11 +1236,20 @@ fn sync_replan_revisions(
         // Never overwrite a replan revision's status or stop_reason.
         if offset_plan.status == PlanStatus::Stopped {
             let stop_reason = offset_plan.stop_reason.clone();
-            plan_manager.archive_revision(offset_plan);
             if !run.state().is_terminal() {
                 let (target_state, reason) = map_stopped_plan(run.state(), stop_reason.as_ref());
+                if let Some(entry) = build_non_executed_outcome_from_registry_or_plan(
+                    &reason,
+                    run,
+                    None,
+                    Some(&offset_plan),
+                    fallback_cwd,
+                ) {
+                    recorded.push(entry);
+                }
                 let _ = run.transition(target_state, reason, now_ms);
             }
+            plan_manager.archive_revision(offset_plan);
             break;
         }
 
@@ -1622,7 +1932,19 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(outcome.final_state, AgentRunState::Cancelled);
-        assert!(outcome.executed_results.is_empty());
+        assert_eq!(outcome.executed_results.len(), 1);
+        assert_eq!(outcome.executed_results[0].0, 2);
+        let denied_res = &outcome.executed_results[0].1;
+        assert_eq!(denied_res.status, CommandState::Unknown);
+        assert_eq!(
+            denied_res.termination_reason,
+            Some(TerminationReason::ApprovalDenied)
+        );
+        assert_eq!(denied_res.exit_code, None);
+        assert_eq!(denied_res.started_at_ms, None);
+        assert_eq!(denied_res.finished_at_ms, None);
+        assert_eq!(denied_res.duration_ms, None);
+        assert_eq!(denied_res.output_masked, "");
         assert!(outcome.lock_released);
         assert_eq!(
             outcome.terminal_reason,
@@ -1818,7 +2140,16 @@ mod tests {
             older_step_summaries: Vec::new(),
         };
 
-        sync_replan_revisions(&mut run, &mut plan_manager, &result, 200);
+        let mut recorded = Vec::new();
+        sync_replan_revisions(
+            &mut run,
+            &mut plan_manager,
+            &result,
+            &mut recorded,
+            None,
+            200,
+        );
+        assert!(recorded.is_empty());
 
         // Stopped revision must never become active/executable.
         assert_eq!(plan_manager.active_plan().unwrap().revision, 1);
@@ -1890,7 +2221,16 @@ mod tests {
             older_step_summaries: Vec::new(),
         };
 
-        sync_replan_revisions(&mut run, &mut plan_manager, &result, 200);
+        let mut recorded = Vec::new();
+        sync_replan_revisions(
+            &mut run,
+            &mut plan_manager,
+            &result,
+            &mut recorded,
+            None,
+            200,
+        );
+        assert!(recorded.is_empty());
 
         assert_eq!(plan_manager.active_plan().unwrap().revision, 1);
         assert_eq!(run.state(), AgentRunState::Failed);
@@ -1982,7 +2322,19 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(outcome.final_state, AgentRunState::Failed);
-        assert!(outcome.executed_results.is_empty());
+        assert_eq!(outcome.executed_results.len(), 1);
+        assert_eq!(outcome.executed_results[0].0, 1);
+        let expired_res = &outcome.executed_results[0].1;
+        assert_eq!(expired_res.status, CommandState::Unknown);
+        assert_eq!(
+            expired_res.termination_reason,
+            Some(TerminationReason::ApprovalExpired)
+        );
+        assert_eq!(expired_res.exit_code, None);
+        assert_eq!(expired_res.started_at_ms, None);
+        assert_eq!(expired_res.finished_at_ms, None);
+        assert_eq!(expired_res.duration_ms, None);
+        assert_eq!(expired_res.output_masked, "");
         assert!(outcome.lock_released);
         assert_eq!(
             handles
@@ -2205,6 +2557,516 @@ mod tests {
             .1
             .output_masked
             .contains("REVIEW_PART"));
+
+        let _ = pty.close(&sid).await;
+    }
+
+    #[test]
+    fn step9_5_non_executed_outcome_contract_covers_all_reasons() {
+        use crate::agent::run_state::{RunLimitKind, RunTimeoutKind};
+
+        let decision = PolicyDecision {
+            action: AgentPolicyAction::AgentReview,
+            reason: "requires approval".to_string(),
+        };
+        let block_decision = PolicyDecision {
+            action: AgentPolicyAction::AgentBlock,
+            reason: "blocked by policy".to_string(),
+        };
+
+        let cases = vec![
+            (
+                RunTransitionReason::ApprovalDenied {
+                    approval_id: Some("apr-deny-1".to_string()),
+                    step_index: 2,
+                },
+                NonExecutedStepInput {
+                    run_id: "run-c".to_string(),
+                    session_id: "sess-c".to_string(),
+                    step_index: 2,
+                    raw_command: "printf NO".to_string(),
+                    cwd: "/tmp/ws".to_string(),
+                    policy_decision: Some(decision.clone()),
+                    approval_request_id: None,
+                },
+                TerminationReason::ApprovalDenied,
+                CommandState::Unknown,
+                Some("apr-deny-1".to_string()),
+            ),
+            (
+                RunTransitionReason::Timeout {
+                    kind: RunTimeoutKind::ApprovalExpired {
+                        approval_id: "apr-exp-1".to_string(),
+                        step_index: 3,
+                    },
+                },
+                NonExecutedStepInput {
+                    run_id: "run-c".to_string(),
+                    session_id: "sess-c".to_string(),
+                    step_index: 3,
+                    raw_command: "printf EXP".to_string(),
+                    cwd: "/tmp/ws".to_string(),
+                    policy_decision: Some(decision),
+                    approval_request_id: None,
+                },
+                TerminationReason::ApprovalExpired,
+                CommandState::Unknown,
+                Some("apr-exp-1".to_string()),
+            ),
+            (
+                RunTransitionReason::BlockedByPolicy {
+                    step_index: 4,
+                    detail: "destructive command".to_string(),
+                },
+                NonExecutedStepInput {
+                    run_id: "run-c".to_string(),
+                    session_id: "sess-c".to_string(),
+                    step_index: 4,
+                    raw_command: "rm -rf /".to_string(),
+                    cwd: "/tmp/ws".to_string(),
+                    policy_decision: Some(block_decision),
+                    approval_request_id: None,
+                },
+                TerminationReason::BlockedByPolicy,
+                CommandState::Unknown,
+                None,
+            ),
+            (
+                RunTransitionReason::LimitReached {
+                    kind: RunLimitKind::StepLimitExceeded {
+                        actual_steps: 21,
+                        max_steps: 20,
+                    },
+                },
+                NonExecutedStepInput {
+                    run_id: "run-c".to_string(),
+                    session_id: "sess-c".to_string(),
+                    step_index: 5,
+                    raw_command: "pwd".to_string(),
+                    cwd: "/tmp/ws".to_string(),
+                    policy_decision: None,
+                    approval_request_id: None,
+                },
+                TerminationReason::LimitReached,
+                CommandState::Unknown,
+                None,
+            ),
+            (
+                RunTransitionReason::UserCancelled,
+                NonExecutedStepInput {
+                    run_id: "run-c".to_string(),
+                    session_id: "sess-c".to_string(),
+                    step_index: 6,
+                    raw_command: "sleep 10".to_string(),
+                    cwd: "/tmp/ws".to_string(),
+                    policy_decision: None,
+                    approval_request_id: None,
+                },
+                TerminationReason::CancelledByUser,
+                CommandState::Interrupted,
+                None,
+            ),
+        ];
+
+        for (reason, input, expected_term, expected_state, expected_apr_id) in cases {
+            let expected_cmd = input.raw_command.clone();
+            let expected_cwd = input.cwd.clone();
+            let expected_step = input.step_index;
+            let expected_decision = input.policy_decision.clone();
+            let built = build_non_executed_step_outcome(&reason, Some(input))
+                .expect("expected non-executed outcome");
+
+            assert_eq!(built.request.request_id, built.result.request_id);
+            assert_eq!(built.request.source, ExecutionSource::Agent);
+            assert_eq!(built.request.session_id, "sess-c");
+            assert_eq!(built.request.pane_id, None);
+            assert_eq!(built.request.run_id.as_deref(), Some("run-c"));
+            assert_eq!(built.request.step_index, Some(expected_step));
+            assert_eq!(built.request.raw_command, expected_cmd);
+            assert_eq!(built.request.cwd, expected_cwd);
+            assert_eq!(built.request.policy_decision, expected_decision);
+            assert_eq!(built.request.approval_request_id, expected_apr_id);
+            assert_eq!(built.request.approval_ticket_id, None);
+            assert_eq!(built.request.pipeline_segments, None);
+
+            assert_eq!(built.result.status, expected_state);
+            assert_eq!(built.result.termination_reason, Some(expected_term));
+            assert_eq!(built.result.exit_code, None);
+            assert_eq!(built.result.started_at_ms, None);
+            assert_eq!(built.result.finished_at_ms, None);
+            assert_eq!(built.result.duration_ms, None);
+            assert_eq!(built.result.output_masked, "");
+            assert!(!built.result.output_truncated);
+            assert_eq!(built.result.trust, TrustLevel::Unknown);
+            assert_eq!(built.result.provenance, MeasurementProvenance::Manual);
+        }
+
+        // Unidentified step (e.g. run-level replan/step limit) must return None.
+        assert_eq!(
+            build_non_executed_step_outcome(
+                &RunTransitionReason::LimitReached {
+                    kind: RunLimitKind::ReplanLimitExceeded {
+                        replans: 2,
+                        max_replans: 2,
+                    },
+                },
+                None,
+            ),
+            None
+        );
+
+        // Non-target reasons must return None.
+        let dummy = NonExecutedStepInput {
+            run_id: "run-c".to_string(),
+            session_id: "sess-c".to_string(),
+            step_index: 1,
+            raw_command: "pwd".to_string(),
+            cwd: "/tmp".to_string(),
+            policy_decision: None,
+            approval_request_id: None,
+        };
+        assert_eq!(
+            build_non_executed_step_outcome(
+                &RunTransitionReason::NormalCompletion,
+                Some(dummy.clone())
+            ),
+            None
+        );
+        assert_eq!(
+            build_non_executed_step_outcome(
+                &RunTransitionReason::StepFailed {
+                    step_index: 1,
+                    command_state: CommandState::Failed,
+                    detail: "boom".to_string(),
+                },
+                Some(dummy.clone()),
+            ),
+            None
+        );
+        assert_eq!(
+            build_non_executed_step_outcome(
+                &RunTransitionReason::Timeout {
+                    kind: RunTimeoutKind::StepExecution {
+                        step_index: 1,
+                        timeout_secs: 120,
+                    },
+                },
+                Some(dummy.clone()),
+            ),
+            None
+        );
+        assert_eq!(
+            build_non_executed_step_outcome(
+                &RunTransitionReason::ShellExitedUnexpectedly {
+                    active_step_index: Some(1),
+                    step_state: Some(CommandState::Interrupted),
+                    exit_status: None,
+                },
+                Some(dummy.clone()),
+            ),
+            None
+        );
+        assert_eq!(
+            build_non_executed_step_outcome(
+                &RunTransitionReason::ExecutionError {
+                    detail: "err".to_string(),
+                },
+                Some(dummy.clone()),
+            ),
+            None
+        );
+
+        // Step index mismatch against a step-scoped reason must return None.
+        assert_eq!(
+            build_non_executed_step_outcome(
+                &RunTransitionReason::BlockedByPolicy {
+                    step_index: 9,
+                    detail: "mismatch".to_string(),
+                },
+                Some(dummy),
+            ),
+            None
+        );
+    }
+
+    fn blocked_exec_step(step_index: u32, cmd: &str, ws: &Path) -> PlannedStep {
+        let eval = evaluate_phase4_command_gate(cmd, Some(ws));
+        assert_eq!(eval.evaluation.action, AgentPolicyAction::AgentBlock);
+        PlannedStep {
+            step_index,
+            role: SubagentRole::Execution,
+            objective: format!("blocked {}", cmd),
+            inputs: Vec::new(),
+            expected_output: "never".to_string(),
+            evaluated_commands: vec![eval],
+            gate: PlannedStepGate::BlockedByPolicy,
+            status: PlanStepStatus::Pending,
+            gate_note: Some("blocked by AgentBlock".to_string()),
+        }
+    }
+
+    #[tokio::test]
+    async fn step9_5_wired_blocked_by_policy_on_arrival_records_only_blocked_step() {
+        let ws = TempWorkspace::new("blocked_arrival");
+        let init_run = AgentRun::new_default("run-95-blk", "init").unwrap();
+        let (pty, supervisor, contexts, sid) = setup_bash(&ws, &init_run).await;
+        let mut run = AgentRun::new_default("run-95-blk", &sid).unwrap();
+        let mut plan_manager = ManagedTaskPlan::new();
+        let mut approval_gate = ApprovalGate::new();
+        let registry = tokio::sync::Mutex::new(ApprovalRegistry::new());
+        let store = HistoryStore::open_in_memory().unwrap();
+        let norm_ctx = AgentNormalizationContext::from_workspace_path_opt(Some(ws.path()), true);
+
+        let plan = make_plan(vec![
+            review_exec_step(1, "printf BEFORE_BLOCK", ws.path()),
+            blocked_exec_step(2, "rm -rf /", ws.path()),
+            safe_exec_step(3, "pwd", ws.path()),
+        ]);
+        let input = make_delegation_input(&run, &sid, &ws, plan);
+        let driver = ScriptedDriver {
+            step_delay: Duration::ZERO,
+        };
+        let config = DelegationConfig::default();
+        let specs = vec![ApprovalSubmissionSpec {
+            step_index: 1,
+            approval_id: "apr-95-blk-1".to_string(),
+            pane_id: None,
+            workspace_root: Some(ws.path_str()),
+            cwd: ws.path_str(),
+            raw_command: "printf BEFORE_BLOCK".to_string(),
+            timeout_ms: Some(60_000),
+        }];
+        let mut handles = RunRuntimeHandles {
+            pty: Arc::clone(&pty),
+            supervisor,
+            contexts: Arc::clone(&contexts),
+            plan_manager: &mut plan_manager,
+            approval_gate: &mut approval_gate,
+            registry: &registry,
+            history_store: &store,
+            norm_ctx: &norm_ctx,
+        };
+
+        start_wired_run(
+            &mut run,
+            &sid,
+            &driver,
+            &config,
+            input.clone(),
+            specs,
+            &mut handles,
+            200,
+        )
+        .await
+        .unwrap();
+        handles
+            .registry
+            .lock()
+            .await
+            .approve_single_step_display_with_audit(
+                "apr-95-blk-1",
+                250,
+                None,
+                &norm_ctx,
+                Some(&store),
+            )
+            .unwrap();
+
+        let outcome = resume_wired_run_after_approvals(
+            &mut run,
+            &sid,
+            &driver,
+            &config,
+            input,
+            &mut handles,
+            300,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.final_state, AgentRunState::Failed);
+        assert!(matches!(
+            outcome.terminal_reason,
+            Some(RunTransitionReason::BlockedByPolicy { step_index: 2, .. })
+        ));
+        assert_eq!(outcome.executed_results.len(), 2);
+        assert_eq!(outcome.executed_results[0].0, 1);
+        assert_eq!(
+            outcome.executed_results[0].1.status,
+            CommandState::Completed
+        );
+        assert_eq!(outcome.executed_results[1].0, 2);
+        let blk = &outcome.executed_results[1].1;
+        assert_eq!(blk.status, CommandState::Unknown);
+        assert_eq!(
+            blk.termination_reason,
+            Some(TerminationReason::BlockedByPolicy)
+        );
+        assert_eq!(blk.exit_code, None);
+        assert_eq!(blk.started_at_ms, None);
+        assert_eq!(blk.finished_at_ms, None);
+        assert_eq!(blk.duration_ms, None);
+        assert_eq!(blk.output_masked, "");
+
+        let _ = pty.close(&sid).await;
+    }
+
+    #[tokio::test]
+    async fn step9_5_wired_stopped_initial_blocked_plan_records_blocked_step_only() {
+        let ws = TempWorkspace::new("blocked_initial");
+        let init_run = AgentRun::new_default("run-95-init-blk", "init").unwrap();
+        let (pty, supervisor, contexts, sid) = setup_bash(&ws, &init_run).await;
+        let mut run = AgentRun::new_default("run-95-init-blk", &sid).unwrap();
+        let mut plan_manager = ManagedTaskPlan::new();
+        let mut approval_gate = ApprovalGate::new();
+        let registry = tokio::sync::Mutex::new(ApprovalRegistry::new());
+        let store = HistoryStore::open_in_memory().unwrap();
+        let norm_ctx = AgentNormalizationContext::from_workspace_path_opt(Some(ws.path()), true);
+
+        let mut plan = make_plan(vec![
+            blocked_exec_step(1, "rm -rf /", ws.path()),
+            safe_exec_step(2, "pwd", ws.path()),
+        ]);
+        plan.mark_stopped(PlanStopReason::BlockedByPolicy {
+            step_index: 1,
+            reason: "AgentBlock on step 1".to_string(),
+        });
+        let input = make_delegation_input(&run, &sid, &ws, plan);
+        let driver = ScriptedDriver {
+            step_delay: Duration::ZERO,
+        };
+        let config = DelegationConfig::default();
+        let mut handles = RunRuntimeHandles {
+            pty: Arc::clone(&pty),
+            supervisor,
+            contexts: Arc::clone(&contexts),
+            plan_manager: &mut plan_manager,
+            approval_gate: &mut approval_gate,
+            registry: &registry,
+            history_store: &store,
+            norm_ctx: &norm_ctx,
+        };
+
+        let start = start_wired_run(
+            &mut run,
+            &sid,
+            &driver,
+            &config,
+            input,
+            Vec::new(),
+            &mut handles,
+            200,
+        )
+        .await
+        .unwrap();
+        let RunStartOutcome::Finished(outcome) = start else {
+            panic!("expected Finished outcome");
+        };
+        assert_eq!(outcome.final_state, AgentRunState::Failed);
+        assert_eq!(outcome.executed_results.len(), 1);
+        assert_eq!(outcome.executed_results[0].0, 1);
+        assert_eq!(outcome.executed_results[0].1.status, CommandState::Unknown);
+        assert_eq!(
+            outcome.executed_results[0].1.termination_reason,
+            Some(TerminationReason::BlockedByPolicy)
+        );
+        assert_eq!(outcome.executed_results[0].1.exit_code, None);
+
+        let _ = pty.close(&sid).await;
+    }
+
+    #[tokio::test]
+    async fn step9_5_wired_cancelled_before_step_records_only_arrived_step() {
+        let ws = TempWorkspace::new("cancel_before_step");
+        let init_run = AgentRun::new_default("run-95-cancel-pre", "init").unwrap();
+        let (pty, supervisor, contexts, sid) = setup_bash(&ws, &init_run).await;
+        let mut run = AgentRun::new_default("run-95-cancel-pre", &sid).unwrap();
+        let mut plan_manager = ManagedTaskPlan::new();
+        let mut approval_gate = ApprovalGate::new();
+        let registry = tokio::sync::Mutex::new(ApprovalRegistry::new());
+        let store = HistoryStore::open_in_memory().unwrap();
+        let norm_ctx = AgentNormalizationContext::from_workspace_path_opt(Some(ws.path()), true);
+
+        let plan = make_plan(vec![
+            review_exec_step(1, "printf NEVER_RUN", ws.path()),
+            safe_exec_step(2, "pwd", ws.path()),
+        ]);
+        let input = make_delegation_input(&run, &sid, &ws, plan);
+        let driver = ScriptedDriver {
+            step_delay: Duration::ZERO,
+        };
+        let config = DelegationConfig::default();
+        let specs = vec![ApprovalSubmissionSpec {
+            step_index: 1,
+            approval_id: "apr-95-cancel-1".to_string(),
+            pane_id: None,
+            workspace_root: Some(ws.path_str()),
+            cwd: ws.path_str(),
+            raw_command: "printf NEVER_RUN".to_string(),
+            timeout_ms: Some(60_000),
+        }];
+        let mut handles = RunRuntimeHandles {
+            pty: Arc::clone(&pty),
+            supervisor,
+            contexts: Arc::clone(&contexts),
+            plan_manager: &mut plan_manager,
+            approval_gate: &mut approval_gate,
+            registry: &registry,
+            history_store: &store,
+            norm_ctx: &norm_ctx,
+        };
+
+        start_wired_run(
+            &mut run,
+            &sid,
+            &driver,
+            &config,
+            input.clone(),
+            specs,
+            &mut handles,
+            200,
+        )
+        .await
+        .unwrap();
+        handles
+            .registry
+            .lock()
+            .await
+            .approve_single_step_display_with_audit(
+                "apr-95-cancel-1",
+                250,
+                None,
+                &norm_ctx,
+                Some(&store),
+            )
+            .unwrap();
+
+        let cancel_flag = AtomicBool::new(true);
+        let outcome = resume_wired_run_after_approvals_with_cancel(
+            &mut run,
+            &sid,
+            &driver,
+            &config,
+            input,
+            &mut handles,
+            300,
+            Some(&cancel_flag),
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.final_state, AgentRunState::Cancelled);
+        assert_eq!(outcome.executed_results.len(), 1);
+        assert_eq!(outcome.executed_results[0].0, 1);
+        let c = &outcome.executed_results[0].1;
+        assert_eq!(c.status, CommandState::Interrupted);
+        assert_eq!(
+            c.termination_reason,
+            Some(TerminationReason::CancelledByUser)
+        );
+        assert_eq!(c.exit_code, None);
+        assert_eq!(c.started_at_ms, None);
+        assert_eq!(c.finished_at_ms, None);
+        assert_eq!(c.duration_ms, None);
+        assert_eq!(c.output_masked, "");
 
         let _ = pty.close(&sid).await;
     }

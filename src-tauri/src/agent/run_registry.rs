@@ -40,9 +40,9 @@ use crate::agent::process_supervisor::ProcessSupervisor;
 use crate::agent::request_analysis::RequestAnalysisResult;
 use crate::agent::run_state::{AgentRun, AgentRunState, RunTransitionReason};
 use crate::agent::run_wiring::{
-    format_plan_stop_reason, resume_wired_run_after_approvals_with_cancel,
-    start_wired_run_with_cancel, RunExecutionOutcome, RunRuntimeHandles, RunStartOutcome,
-    RunWiringError,
+    build_non_executed_outcome_from_registry_or_plan, format_plan_stop_reason,
+    resume_wired_run_after_approvals_with_cancel, start_wired_run_with_cancel, RunExecutionOutcome,
+    RunRuntimeHandles, RunStartOutcome, RunWiringError,
 };
 use crate::agent::task_planner::{PlanStatus, PlannedStepGate, TaskPlan};
 use crate::agent::types::AgentModelRouting;
@@ -104,6 +104,9 @@ pub struct AgentRunStepSnapshot {
     pub command_state: CommandState,
     pub exit_code: Option<i32>,
     pub output_masked: Option<String>,
+    /// Recorded `CommandResult` for executed or non-executed terminal steps (Step 9.5).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<CommandResult>,
 }
 
 /// Pull-authoritative snapshot of an Agent run (`Serialize` only, never `Deserialize`).
@@ -255,18 +258,19 @@ impl AgentRunRecord {
                 .steps
                 .iter()
                 .map(|step| {
-                    let cmd_state = self
-                        .run
-                        .step_states()
-                        .get(&step.step_index)
-                        .copied()
-                        .unwrap_or(CommandState::Pending);
                     let recorded = self
                         .executed_results
                         .iter()
                         .rev()
                         .find(|(idx, _)| *idx == step.step_index)
                         .map(|(_, res)| res);
+                    let cmd_state = self
+                        .run
+                        .step_states()
+                        .get(&step.step_index)
+                        .copied()
+                        .or_else(|| recorded.map(|r| r.status))
+                        .unwrap_or(CommandState::Pending);
                     AgentRunStepSnapshot {
                         step_index: step.step_index,
                         objective: step.objective.clone(),
@@ -274,6 +278,7 @@ impl AgentRunRecord {
                         command_state: cmd_state,
                         exit_code: recorded.and_then(|r| r.exit_code),
                         output_masked: recorded.map(|r| r.output_masked.clone()),
+                        result: recorded.cloned(),
                     }
                 })
                 .collect(),
@@ -643,18 +648,37 @@ impl AgentRunRegistry {
                 }
                 ApprovalGateReadiness::Denied { .. } | ApprovalGateReadiness::TimedOut { .. } => {
                     let reg = approval_registry.lock().await;
-                    let outcome_res = {
+                    let (outcome_res, non_executed) = {
                         let AgentRunRecord {
                             approval_gate,
                             run,
                             plan_manager,
+                            base_input,
                             ..
                         } = &mut *rec;
-                        approval_gate.apply_approval_outcome(run, plan_manager, &reg, now_ms)
+                        let res =
+                            approval_gate.apply_approval_outcome(run, plan_manager, &reg, now_ms);
+                        let non_exec = if res.is_ok() {
+                            run.terminal_reason().and_then(|reason| {
+                                build_non_executed_outcome_from_registry_or_plan(
+                                    reason,
+                                    run,
+                                    Some(&reg),
+                                    plan_manager.active_plan(),
+                                    base_input.cwd.as_deref(),
+                                )
+                            })
+                        } else {
+                            None
+                        };
+                        (res, non_exec)
                     };
                     let _ = outcome_res.map_err(|e| RunRegistryError::WiringFailed {
                         detail: e.to_string(),
                     })?;
+                    if let Some(entry) = non_executed {
+                        rec.executed_results.push(entry);
+                    }
                     drop(reg);
                     if let Ok(Some(holder)) = pty.session_lock_holder(&handle.session_id).await {
                         if holder == handle.run_id {
@@ -1057,6 +1081,17 @@ async fn apply_start_outcome_to_record(
         }
         Err(err) => {
             rec.terminal_error = Some(err.to_string());
+            if let Some(reason) = rec.run.terminal_reason() {
+                if let Some(entry) = build_non_executed_outcome_from_registry_or_plan(
+                    reason,
+                    &rec.run,
+                    None,
+                    rec.plan_manager.active_plan(),
+                    rec.base_input.cwd.as_deref(),
+                ) {
+                    rec.executed_results.push(entry);
+                }
+            }
             if !rec.run.state().is_terminal()
                 && rec.run.state().can_transition_to(AgentRunState::Failed)
             {
@@ -1098,6 +1133,17 @@ async fn apply_exec_outcome_to_record(
         }
         Err(err) => {
             rec.terminal_error = Some(err.to_string());
+            if let Some(reason) = rec.run.terminal_reason() {
+                if let Some(entry) = build_non_executed_outcome_from_registry_or_plan(
+                    reason,
+                    &rec.run,
+                    None,
+                    rec.plan_manager.active_plan(),
+                    rec.base_input.cwd.as_deref(),
+                ) {
+                    rec.executed_results.push(entry);
+                }
+            }
             if !rec.run.state().is_terminal()
                 && rec.run.state().can_transition_to(AgentRunState::Failed)
             {
@@ -2150,6 +2196,201 @@ mod tests {
         );
 
         let _ = poll_until_terminal(&registry, "run-90-lock", Duration::from_secs(5)).await;
+        let _ = pty.close(&sid).await;
+    }
+
+    #[tokio::test]
+    async fn step9_5_snapshot_exposes_non_executed_result_for_denied_approval() {
+        let ws = TempWorkspace::new("snap_denied");
+        let pty = Arc::new(PtyManager::new());
+        let approvals = Arc::new(tokio::sync::Mutex::new(ApprovalRegistry::new()));
+        let store = Arc::new(HistoryStore::open_in_memory().unwrap());
+        let registry = make_registry();
+
+        let sid = provision_bash(&registry, &pty, &ws, "run-95-snap-deny").await;
+        let plan = make_plan(vec![
+            safe_step(1, "pwd", ws.path()),
+            review_step(2, "printf SHOULD_NOT_RUN", ws.path()),
+        ]);
+        let specs = AgentRunRegistry::build_approval_specs(
+            "run-95-snap-deny",
+            &plan,
+            Some(&ws.path_str()),
+            &ws.path_str(),
+        );
+        let approval_id = specs[0].approval_id.clone();
+
+        registry
+            .start_registered_run(
+                "run-95-snap-deny".to_string(),
+                sid.clone(),
+                sample_analysis(),
+                plan,
+                "deny snapshot".to_string(),
+                Some(ws.path_str()),
+                Some(ws.path_str()),
+                Some("/bin/bash".to_string()),
+                specs,
+                DelegationConfig::default(),
+                RunDriverSource::MockDriver(Arc::new(ScriptedDriver { fail_message: None })),
+                Arc::clone(&pty),
+                Arc::clone(&approvals),
+                Arc::clone(&store),
+                None,
+                200,
+            )
+            .await
+            .unwrap();
+
+        approvals
+            .lock()
+            .await
+            .deny_single_step(&approval_id, 210, Some("no".to_string()))
+            .unwrap();
+
+        let snap = registry
+            .resume_run(
+                "run-95-snap-deny",
+                RunDriverSource::MockDriver(Arc::new(ScriptedDriver { fail_message: None })),
+                Arc::clone(&pty),
+                Arc::clone(&approvals),
+                Arc::clone(&store),
+                None,
+                220,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(snap.state, AgentRunState::Cancelled);
+        assert_eq!(snap.total_steps_executed, 0);
+        assert_eq!(snap.steps[0].command_state, CommandState::Pending);
+        assert_eq!(snap.steps[0].result, None);
+        assert_eq!(snap.steps[1].command_state, CommandState::Unknown);
+        assert_eq!(snap.steps[1].exit_code, None);
+        let res = snap.steps[1]
+            .result
+            .as_ref()
+            .expect("denied step must carry non-executed CommandResult in snapshot");
+        assert_eq!(res.status, CommandState::Unknown);
+        assert_eq!(
+            res.termination_reason,
+            Some(crate::execution_types::TerminationReason::ApprovalDenied)
+        );
+        assert_eq!(res.exit_code, None);
+        assert_eq!(res.started_at_ms, None);
+        assert_eq!(res.finished_at_ms, None);
+        assert_eq!(res.duration_ms, None);
+        assert_eq!(res.output_masked, "");
+
+        let _ = pty.close(&sid).await;
+    }
+
+    #[tokio::test]
+    async fn step9_5_snapshot_exposes_non_executed_result_for_blocked_step_on_arrival() {
+        let ws = TempWorkspace::new("snap_blocked");
+        let pty = Arc::new(PtyManager::new());
+        let approvals = Arc::new(tokio::sync::Mutex::new(ApprovalRegistry::new()));
+        let store = Arc::new(HistoryStore::open_in_memory().unwrap());
+        let registry = make_registry();
+
+        let sid = provision_bash(&registry, &pty, &ws, "run-95-snap-blk").await;
+        let eval_blk = evaluate_phase4_command_gate("rm -rf /", Some(ws.path()));
+        let blocked = PlannedStep {
+            step_index: 2,
+            role: SubagentRole::Execution,
+            objective: "blocked step".to_string(),
+            inputs: Vec::new(),
+            expected_output: "never".to_string(),
+            evaluated_commands: vec![eval_blk],
+            gate: PlannedStepGate::BlockedByPolicy,
+            status: PlanStepStatus::Pending,
+            gate_note: Some("AgentBlock".to_string()),
+        };
+        let plan = make_plan(vec![
+            review_step(1, "printf STEP1_OK", ws.path()),
+            blocked,
+            safe_step(3, "pwd", ws.path()),
+        ]);
+        let specs = AgentRunRegistry::build_approval_specs(
+            "run-95-snap-blk",
+            &plan,
+            Some(&ws.path_str()),
+            &ws.path_str(),
+        );
+        let approval_id = specs[0].approval_id.clone();
+
+        registry
+            .start_registered_run(
+                "run-95-snap-blk".to_string(),
+                sid.clone(),
+                sample_analysis(),
+                plan,
+                "blocked snapshot".to_string(),
+                Some(ws.path_str()),
+                Some(ws.path_str()),
+                Some("/bin/bash".to_string()),
+                specs,
+                DelegationConfig::default(),
+                RunDriverSource::MockDriver(Arc::new(ScriptedDriver { fail_message: None })),
+                Arc::clone(&pty),
+                Arc::clone(&approvals),
+                Arc::clone(&store),
+                None,
+                200,
+            )
+            .await
+            .unwrap();
+
+        {
+            let norm_ctx =
+                AgentNormalizationContext::from_workspace_path_opt(Some(ws.path()), true);
+            approvals
+                .lock()
+                .await
+                .approve_single_step_display_with_audit(
+                    &approval_id,
+                    210,
+                    None,
+                    &norm_ctx,
+                    Some(&store),
+                )
+                .unwrap();
+        }
+
+        registry
+            .resume_run(
+                "run-95-snap-blk",
+                RunDriverSource::MockDriver(Arc::new(ScriptedDriver { fail_message: None })),
+                Arc::clone(&pty),
+                Arc::clone(&approvals),
+                Arc::clone(&store),
+                None,
+                220,
+            )
+            .await
+            .unwrap();
+
+        let snap = poll_until_terminal(&registry, "run-95-snap-blk", Duration::from_secs(5)).await;
+        assert_eq!(snap.state, AgentRunState::Failed);
+        assert_eq!(snap.steps[0].command_state, CommandState::Completed);
+        assert_eq!(snap.steps[1].command_state, CommandState::Unknown);
+        let res = snap.steps[1]
+            .result
+            .as_ref()
+            .expect("blocked step must carry non-executed CommandResult in snapshot");
+        assert_eq!(res.status, CommandState::Unknown);
+        assert_eq!(
+            res.termination_reason,
+            Some(crate::execution_types::TerminationReason::BlockedByPolicy)
+        );
+        assert_eq!(res.exit_code, None);
+        assert_eq!(res.started_at_ms, None);
+        assert_eq!(res.finished_at_ms, None);
+        assert_eq!(res.duration_ms, None);
+        assert_eq!(res.output_masked, "");
+        assert_eq!(snap.steps[2].command_state, CommandState::Pending);
+        assert_eq!(snap.steps[2].result, None);
+
         let _ = pty.close(&sid).await;
     }
 }

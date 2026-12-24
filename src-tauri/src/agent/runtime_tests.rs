@@ -905,7 +905,18 @@ async fn runtime_3_denial_cancels_without_executing_and_keeps_executed_false() {
             step_index: 2,
         })
     );
-    assert!(outcome.executed_results.is_empty());
+    assert_eq!(outcome.executed_results.len(), 1);
+    assert_eq!(outcome.executed_results[0].0, 2);
+    assert_eq!(outcome.executed_results[0].1.status, CommandState::Unknown);
+    assert_eq!(
+        outcome.executed_results[0].1.termination_reason,
+        Some(crate::execution_types::TerminationReason::ApprovalDenied)
+    );
+    assert_eq!(outcome.executed_results[0].1.exit_code, None);
+    assert_eq!(outcome.executed_results[0].1.started_at_ms, None);
+    assert_eq!(outcome.executed_results[0].1.finished_at_ms, None);
+    assert_eq!(outcome.executed_results[0].1.duration_ms, None);
+    assert_eq!(outcome.executed_results[0].1.output_masked, "");
     assert!(outcome.lock_released);
     assert!(!registry.lock().await.get("apr-710-deny").unwrap().executed);
 
