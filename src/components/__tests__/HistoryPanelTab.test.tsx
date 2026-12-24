@@ -669,9 +669,9 @@ describe('Phase 8 Step 8.4: Watchdog Audit sub-view & diagnosis cards', () => {
         record={agentRecord}
         isExpanded={true}
         onToggleExpand={vi.fn()}
-        onInsert={vi.fn()}
-        onCopy={vi.fn()}
-        onDelete={vi.fn()}
+        onInsertCommand={vi.fn()}
+        onCopyCommand={vi.fn()}
+        onDeleteRecord={vi.fn()}
         labels={defaultLabels}
       />
     );
@@ -683,9 +683,9 @@ describe('Phase 8 Step 8.4: Watchdog Audit sub-view & diagnosis cards', () => {
         record={pipelineRecord}
         isExpanded={true}
         onToggleExpand={vi.fn()}
-        onInsert={vi.fn()}
-        onCopy={vi.fn()}
-        onDelete={vi.fn()}
+        onInsertCommand={vi.fn()}
+        onCopyCommand={vi.fn()}
+        onDeleteRecord={vi.fn()}
         labels={defaultLabels}
       />
     );
