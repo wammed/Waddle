@@ -600,7 +600,7 @@ mod tests {
         WatchdogCommandEvent {
             event_id: "wd_test_1".to_string(),
             session_id: "sess-1".to_string(),
-            pane_id: "pane-1".to_string(),
+            pane_id: Some("pane-1".to_string()),
             terminal_id: "term-1".to_string(),
             command_id: Some("cmd-1".to_string()),
             request_id: None,

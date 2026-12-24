@@ -43,6 +43,21 @@ use crate::history_store::HistoryStore;
 use crate::pty::PtyManager;
 use futures_util::future::BoxFuture;
 
+/// 実行済み `(CommandRequest, CommandResult)` を下流観測者（Watchdog 等）へ渡す
+/// 非実行・片方向の通知境界（Step 9.6 / `D-C4`）。
+///
+/// - 本 trait の実装はコマンド実行・ファイル変更を行わない。
+/// - 通知・取り込みの失敗は実行結果・状態遷移・Agent 監査に影響させない（呼び出し側でログのみ残す）。
+/// - `execution_adapter` は Watchdog 本体に直接依存しない。
+pub trait ExecutionEventSink: Send + Sync {
+    fn on_command_executed(
+        &self,
+        request: &CommandRequest,
+        result: &CommandResult,
+        occurred_at_ms: i64,
+    ) -> Result<(), String>;
+}
+
 /// 共通実行アダプター境界（Agent 2 入口＋Pipeline 2 入口）。
 ///
 /// 封印ラッパー型は採らず、型付き証明または単回チケット消費を伴う 4 メソッドのみを公開する。

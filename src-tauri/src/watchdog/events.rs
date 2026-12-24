@@ -98,7 +98,9 @@ impl WatchdogTerminationKind {
 pub struct WatchdogCommandEvent {
     pub event_id: String,
     pub session_id: String,
-    pub pane_id: String,
+    /// Pane ID when a frontend pane exists (`None` on headless Agent paths; never substituted with `session_id`).
+    pub pane_id: Option<String>,
+    /// Frontend terminal ID (empty string when no frontend pane exists, e.g. Agent path; never substituted with `session_id`).
     pub terminal_id: String,
     pub command_id: Option<String>,
     pub request_id: Option<String>,
@@ -152,7 +154,7 @@ impl WatchdogCommandEvent {
         Self {
             event_id: format!("wd_rec_{}", record.id),
             session_id: record.session_id.clone(),
-            pane_id: record.pane_id.clone(),
+            pane_id: Some(record.pane_id.clone()),
             terminal_id: record.terminal_id.clone(),
             command_id: Some(record.id.clone()),
             request_id: None,
@@ -202,7 +204,7 @@ impl WatchdogCommandEvent {
         Some(Self {
             event_id: format!("wd_evt_{}", event.id),
             session_id: event.session_id.clone(),
-            pane_id: event.pane_id.clone(),
+            pane_id: Some(event.pane_id.clone()),
             terminal_id: event.terminal_id.clone(),
             command_id: event.command_id.clone(),
             request_id: None,
@@ -240,14 +242,16 @@ impl WatchdogCommandEvent {
             result.trust
         };
 
-        // Step 9.3 Decision 1: CommandRequest.pane_id is Option<String> (None on Agent path).
-        // Step 9.6 will align WatchdogCommandEvent.pane_id optionality; never substitute session_id.
-        let pane_id = request.pane_id.clone().unwrap_or_default();
+        // Step 9.3 Decision 1 / Step 9.6: preserve CommandRequest.pane_id as Option<String>
+        // (None stays None on Agent path; never substitute session_id). terminal_id stays empty
+        // string when pane_id is absent (no frontend terminal pane).
+        let pane_id = request.pane_id.clone();
+        let terminal_id = pane_id.clone().unwrap_or_default();
         Self {
             event_id: format!("wd_eng_{}", request.request_id),
             session_id: request.session_id.clone(),
-            pane_id: pane_id.clone(),
-            terminal_id: pane_id,
+            pane_id,
+            terminal_id,
             command_id: None,
             request_id: Some(request.request_id.clone()),
             run_id: request.run_id.clone(),
@@ -469,6 +473,7 @@ mod tests {
         });
 
         let event = WatchdogCommandEvent::from_execution_record(&record, 1250);
+        assert_eq!(event.pane_id.as_deref(), Some("pane-1"));
         assert_eq!(
             event.source_kind,
             WatchdogEventSourceKind::PtyCommandLifecycle
@@ -537,6 +542,7 @@ mod tests {
             detail: Some("completed".to_string()),
         };
         let mapped_end = WatchdogCommandEvent::from_terminal_event(&cmd_end).unwrap();
+        assert_eq!(mapped_end.pane_id.as_deref(), Some("pane-1"));
         assert_eq!(
             mapped_end.source_kind,
             WatchdogEventSourceKind::PtyCommandLifecycle
@@ -560,6 +566,7 @@ mod tests {
             detail: Some("pty_process_exit".to_string()),
         };
         let mapped_exit = WatchdogCommandEvent::from_terminal_event(&proc_exit).unwrap();
+        assert_eq!(mapped_exit.pane_id.as_deref(), Some("pane-1"));
         assert_eq!(
             mapped_exit.source_kind,
             WatchdogEventSourceKind::PtyProcessExit
@@ -602,6 +609,7 @@ mod tests {
         };
 
         let event = WatchdogCommandEvent::from_execution_engine(&req, &res, 5000);
+        assert_eq!(event.pane_id.as_deref(), Some("pane-1"));
         assert_eq!(event.source_kind, WatchdogEventSourceKind::ExecutionEngine);
         assert_eq!(event.request_id.as_deref(), Some("req-99"));
         assert_eq!(event.run_id.as_deref(), Some("run-7"));
@@ -664,5 +672,44 @@ mod tests {
         let json = serde_json::to_string(&slot).unwrap();
         let back: WatchdogExclusionConfigSlot = serde_json::from_str(&json).unwrap();
         assert_eq!(back, slot);
+    }
+
+    #[test]
+    fn test_step9_6_from_execution_engine_preserves_none_pane_id() {
+        let req = CommandRequest {
+            request_id: "req-no-pane".to_string(),
+            source: ExecutionSource::Agent,
+            session_id: "sess-agent-only".to_string(),
+            pane_id: None,
+            run_id: Some("run-96".to_string()),
+            step_index: Some(1),
+            raw_command: "pwd".to_string(),
+            cwd: "/tmp".to_string(),
+            approval_ticket_id: None,
+            policy_decision: None,
+            approval_request_id: None,
+            pipeline_segments: None,
+        };
+        let res = CommandResult {
+            request_id: "req-no-pane".to_string(),
+            status: CommandState::Completed,
+            exit_code: Some(0),
+            trust: TrustLevel::Confirmed,
+            provenance: MeasurementProvenance::Osc,
+            output_masked: "/tmp".to_string(),
+            output_truncated: false,
+            duration_ms: Some(10),
+            started_at_ms: Some(100),
+            finished_at_ms: Some(110),
+            termination_reason: None,
+        };
+
+        let event = WatchdogCommandEvent::from_execution_engine(&req, &res, 110);
+        assert_eq!(event.pane_id, None);
+        assert_eq!(event.terminal_id, "");
+        assert_eq!(event.session_id, "sess-agent-only");
+        assert_eq!(event.source_kind, WatchdogEventSourceKind::ExecutionEngine);
+        assert_eq!(event.execution_source, ExecutionSource::Agent);
+        assert_eq!(event.run_id.as_deref(), Some("run-96"));
     }
 }

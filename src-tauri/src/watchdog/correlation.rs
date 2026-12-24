@@ -108,7 +108,7 @@ pub struct WatchdogDedupGroup {
     pub key: WatchdogDedupKey,
     pub tier: WatchdogClassificationTier,
     pub fatal_pattern: Option<WatchdogFatalPattern>,
-    pub pane_id: String,
+    pub pane_id: Option<String>,
     pub run_id: Option<String>,
     pub first_seen_at_ms: i64,
     pub last_seen_at_ms: i64,
@@ -243,7 +243,8 @@ pub struct WatchdogPipeline {
     /// Tracks consecutive non-zero failure streak per `(session_id, normalized_command)`.
     command_failure_streaks: HashMap<(String, String), String>,
     /// Tracks whether the most recent event in `(session_id, pane_id)` was a non-normal failure.
-    pane_last_failure_cluster: HashMap<(String, String), String>,
+    /// `None` forms an independent bucket (never substituted with `session_id`, Step 9.6).
+    pane_last_failure_cluster: HashMap<(String, Option<String>), String>,
     metrics: WatchdogSuppressionMetrics,
 }
 
@@ -442,7 +443,7 @@ impl WatchdogPipeline {
                 let evidence = WatchdogCorrelationEvidence {
                     kind: WatchdogCorrelationKind::RepeatedIdenticalFailure,
                     session_id: event.session_id.clone(),
-                    pane_id: Some(event.pane_id.clone()),
+                    pane_id: event.pane_id.clone(),
                     run_id: event.run_id.clone(),
                     command_normalized: cmd_norm.clone(),
                     fatal_pattern: classification.fatal_pattern,
@@ -533,7 +534,7 @@ impl WatchdogPipeline {
         let standalone_evidence = WatchdogCorrelationEvidence {
             kind: WatchdogCorrelationKind::Standalone,
             session_id: event.session_id.clone(),
-            pane_id: Some(event.pane_id.clone()),
+            pane_id: event.pane_id.clone(),
             run_id: event.run_id.clone(),
             command_normalized: cmd_norm.clone(),
             fatal_pattern: classification.fatal_pattern,
@@ -551,7 +552,7 @@ impl WatchdogPipeline {
         let cluster = WatchdogCorrelationCluster {
             cluster_id: cluster_id.clone(),
             session_id: event.session_id.clone(),
-            primary_pane_id: event.pane_id.clone(),
+            primary_pane_id: event.pane_id.clone().unwrap_or_default(),
             run_id: event.run_id.clone(),
             highest_tier: classification.tier,
             primary_group_id: group.group_id.clone(),
@@ -620,7 +621,7 @@ impl WatchdogPipeline {
                     matched_evidences.push(WatchdogCorrelationEvidence {
                         kind: WatchdogCorrelationKind::RepeatedFatalPattern,
                         session_id: event.session_id.clone(),
-                        pane_id: Some(event.pane_id.clone()),
+                        pane_id: event.pane_id.clone(),
                         run_id: event.run_id.clone(),
                         command_normalized: cmd_norm.clone(),
                         fatal_pattern: Some(pattern),
@@ -641,7 +642,7 @@ impl WatchdogPipeline {
                 matched_evidences.push(WatchdogCorrelationEvidence {
                     kind: WatchdogCorrelationKind::SameCommandFailureStreak,
                     session_id: event.session_id.clone(),
-                    pane_id: Some(event.pane_id.clone()),
+                    pane_id: event.pane_id.clone(),
                     run_id: event.run_id.clone(),
                     command_normalized: cmd_norm.clone(),
                     fatal_pattern: classification.fatal_pattern,
@@ -661,7 +662,7 @@ impl WatchdogPipeline {
                     matched_evidences.push(WatchdogCorrelationEvidence {
                         kind: WatchdogCorrelationKind::SameRunFailureCascade,
                         session_id: event.session_id.clone(),
-                        pane_id: Some(event.pane_id.clone()),
+                        pane_id: event.pane_id.clone(),
                         run_id: Some(ev_run.clone()),
                         command_normalized: cmd_norm.clone(),
                         fatal_pattern: classification.fatal_pattern,
@@ -678,7 +679,7 @@ impl WatchdogPipeline {
                 matched_evidences.push(WatchdogCorrelationEvidence {
                     kind: WatchdogCorrelationKind::SamePaneFailureCascade,
                     session_id: event.session_id.clone(),
-                    pane_id: Some(event.pane_id.clone()),
+                    pane_id: event.pane_id.clone(),
                     run_id: event.run_id.clone(),
                     command_normalized: cmd_norm.clone(),
                     fatal_pattern: classification.fatal_pattern,
@@ -688,7 +689,8 @@ impl WatchdogPipeline {
                     linked_event_ids: merge_event_ids(&cluster.event_ids, &event.event_id),
                     summary: format!(
                         "Consecutive failures in pane {} within {}ms",
-                        event.pane_id, elapsed
+                        event.pane_id.as_deref().unwrap_or("<none>"),
+                        elapsed
                     ),
                 });
             }
@@ -864,7 +866,7 @@ mod tests {
         WatchdogCommandEvent {
             event_id: id.to_string(),
             session_id: session_id.to_string(),
-            pane_id: pane_id.to_string(),
+            pane_id: Some(pane_id.to_string()),
             terminal_id: format!("term-{pane_id}"),
             command_id: Some(format!("cmd-{id}")),
             request_id: None,
@@ -1473,5 +1475,78 @@ mod tests {
         assert_eq!(m.duplicate_fatal_notifications_leaked, 0);
         assert_eq!(m.duplicate_notification_rate(), 0.0);
         assert!((m.fatal_suppression_rate() - (40.0 / 60.0)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_step9_6_none_pane_id_uses_independent_correlation_bucket() {
+        let mut pipeline = WatchdogPipeline::default();
+        let ctx = WatchdogClassificationContext::default();
+        let t0 = 1_766_100_000_000;
+
+        let mut ev_none_1 = make_event(
+            "e-none-1",
+            "sess-96",
+            "ignored",
+            Some("cmd_alpha"),
+            WatchdogTerminationKind::NonZeroExit { code: 2 },
+            "alpha failed",
+            t0,
+        );
+        ev_none_1.pane_id = None;
+        ev_none_1.terminal_id = String::new();
+
+        let mut ev_pane_empty = make_event(
+            "e-empty",
+            "sess-96",
+            "",
+            Some("cmd_beta"),
+            WatchdogTerminationKind::NonZeroExit { code: 3 },
+            "beta failed",
+            t0 + 1_000,
+        );
+        ev_pane_empty.pane_id = Some(String::new());
+
+        let mut ev_pane_named = make_event(
+            "e-named",
+            "sess-96",
+            "pane-1",
+            Some("cmd_gamma"),
+            WatchdogTerminationKind::NonZeroExit { code: 4 },
+            "gamma failed",
+            t0 + 2_000,
+        );
+        ev_pane_named.pane_id = Some("pane-1".to_string());
+
+        let mut ev_none_2 = make_event(
+            "e-none-2",
+            "sess-96",
+            "ignored",
+            Some("cmd_delta"),
+            WatchdogTerminationKind::NonZeroExit { code: 5 },
+            "delta failed",
+            t0 + 3_000,
+        );
+        ev_none_2.pane_id = None;
+        ev_none_2.terminal_id = String::new();
+
+        let o1 = pipeline.process(&ev_none_1, &ctx);
+        let o_empty = pipeline.process(&ev_pane_empty, &ctx);
+        let o_named = pipeline.process(&ev_pane_named, &ctx);
+        let o2 = pipeline.process(&ev_none_2, &ctx);
+
+        let c1 = o1.correlation_cluster.unwrap();
+        let c_empty = o_empty.correlation_cluster.unwrap();
+        let c_named = o_named.correlation_cluster.unwrap();
+        let c2 = o2.correlation_cluster.unwrap();
+
+        // None, Some(""), and Some("pane-1") are strictly separate buckets.
+        assert_ne!(c_empty.cluster_id, c1.cluster_id);
+        assert_ne!(c_named.cluster_id, c1.cluster_id);
+        assert_ne!(c_named.cluster_id, c_empty.cluster_id);
+        // Second None event correlates with first None event via SamePaneFailureCascade.
+        assert_eq!(c2.cluster_id, c1.cluster_id);
+        assert!(c2.evidences.iter().any(|e| e.kind
+            == WatchdogCorrelationKind::SamePaneFailureCascade
+            && e.pane_id.is_none()));
     }
 }

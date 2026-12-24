@@ -67,7 +67,7 @@ fn direct_event(
     WatchdogCommandEvent {
         event_id: format!("corpus_{id}"),
         session_id: "sess-corpus".to_string(),
-        pane_id: "pane-corpus".to_string(),
+        pane_id: Some("pane-corpus".to_string()),
         terminal_id: "term-corpus".to_string(),
         command_id: Some(format!("cmd_{id}")),
         request_id: None,

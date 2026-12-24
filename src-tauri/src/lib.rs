@@ -41,6 +41,7 @@ use command_policy::{
 use config::ConfigManager;
 use execution_adapter::{
     build_pipeline_approved_command_request, build_pipeline_safe_command_request, ExecutionAdapter,
+    ExecutionEventSink,
 };
 use execution_types::{CommandResult, ExecutionRecord, TerminalEvent};
 use history_store::{
@@ -55,8 +56,8 @@ use tauri::{AppHandle, Emitter, State};
 use watchdog::{
     record_watchdog_diagnosis_failure_audit, WatchdogDiagnosisFailure,
     WatchdogDiagnosisRequestOptions, WatchdogDiagnosisResult, WatchdogDiagnosisTrigger,
-    WatchdogIngestResponse, WatchdogServerHealthEvidence, WatchdogService,
-    WatchdogSuppressionMetrics,
+    WatchdogExecutionEventSink, WatchdogIngestResponse, WatchdogServerHealthEvidence,
+    WatchdogService, WatchdogSuppressionMetrics,
 };
 
 pub use clipboard_ops::*;
@@ -76,7 +77,7 @@ pub struct AppState {
     pub ai_capability_registry: Arc<ai_backend::CapabilityRegistry>,
     pub shell_integration_manager: ShellIntegrationManager,
     pub history_store: Arc<HistoryStore>,
-    pub watchdog_service: WatchdogService,
+    pub watchdog_service: Arc<WatchdogService>,
     pub approval_registry: Arc<tokio::sync::Mutex<ApprovalRegistry>>,
     pub agent_run_registry: AgentRunRegistry,
 }
@@ -1412,9 +1413,21 @@ pub fn run() {
     let ai_capability_registry = Arc::new(ai_backend::CapabilityRegistry::new());
     let shell_integration_manager = ShellIntegrationManager::new();
     let history_store = Arc::new(HistoryStore::open_default());
-    let watchdog_service = WatchdogService::new();
+    let watchdog_service = Arc::new(WatchdogService::new());
     let approval_registry = Arc::new(tokio::sync::Mutex::new(ApprovalRegistry::new()));
-    let agent_run_registry = AgentRunRegistry::new();
+    let config_for_watchdog = config_manager.clone();
+    let watchdog_sink: Arc<dyn ExecutionEventSink> = Arc::new(WatchdogExecutionEventSink::new(
+        Arc::clone(&watchdog_service),
+        Arc::clone(&history_store),
+        Arc::new(move || config_for_watchdog.load().terminal.watchdog_enabled),
+    ));
+    let supervisor = Arc::new(agent::ProcessSupervisor::new().with_event_sink(watchdog_sink));
+    let agent_run_registry = AgentRunRegistry::with_components(
+        supervisor,
+        Arc::new(parking_lot::Mutex::new(
+            agent::ExecutionContextRegistry::new(),
+        )),
+    );
     let startup_cfg = config_manager.load();
     history_store.set_retention_policy((&startup_cfg.history).into());
     let _ = history_store.prune_expired_and_oversized();

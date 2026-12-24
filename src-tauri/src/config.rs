@@ -305,6 +305,7 @@ pub struct AppConfig {
     pub history: HistoryConfig,
 }
 
+#[derive(Clone)]
 pub struct ConfigManager {
     config_path: PathBuf,
     config_dir: PathBuf,

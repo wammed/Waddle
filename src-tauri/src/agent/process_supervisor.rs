@@ -35,7 +35,7 @@ use crate::command_policy::PipelineSafeCommand;
 use crate::execution_adapter::{
     build_agent_safe_command_request, build_approved_command_request, resolve_safe_cwd,
     validate_agent_safe_request, validate_approved_request, validate_pipeline_approved_request,
-    validate_pipeline_safe_request, ExecutionAdapter,
+    validate_pipeline_safe_request, ExecutionAdapter, ExecutionEventSink,
 };
 use crate::execution_types::{
     CommandRequest, CommandResult, CommandState, MeasurementProvenance, TerminationReason,
@@ -356,6 +356,7 @@ pub struct ProcessSupervisor {
     interrupt_grace: Duration,
     active_sessions: Arc<Mutex<HashSet<String>>>,
     active_interrupts: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    event_sink: Arc<Mutex<Option<Arc<dyn ExecutionEventSink>>>>,
 }
 
 impl Default for ProcessSupervisor {
@@ -379,6 +380,35 @@ impl ProcessSupervisor {
             interrupt_grace,
             active_sessions: Arc::new(Mutex::new(HashSet::new())),
             active_interrupts: Arc::new(Mutex::new(HashMap::new())),
+            event_sink: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Attaches a passive `ExecutionEventSink` (Step 9.6 / `D-C4`) shared by all 4 adapter entries.
+    pub fn with_event_sink(self, sink: Arc<dyn ExecutionEventSink>) -> Self {
+        *self.event_sink.lock() = Some(sink);
+        self
+    }
+
+    /// Replaces or clears the passive `ExecutionEventSink` on an existing supervisor.
+    pub fn set_event_sink(&self, sink: Option<Arc<dyn ExecutionEventSink>>) {
+        *self.event_sink.lock() = sink;
+    }
+
+    /// Single notification point invoked after any of the 4 `ExecutionAdapter` entries finishes
+    /// an actual execution. Failures are logged without altering the command result, run state,
+    /// or Agent audit (Step 9.6 / Decision 4).
+    fn notify_command_executed(&self, request: &CommandRequest, result: &CommandResult) {
+        let sink = self.event_sink.lock().clone();
+        let Some(sink) = sink else {
+            return;
+        };
+        let occurred_at_ms = result.finished_at_ms.unwrap_or_else(current_epoch_ms);
+        if let Err(err) = sink.on_command_executed(request, result, occurred_at_ms) {
+            eprintln!(
+                "[watchdog] failed to deliver execution event for request_id={}: {}",
+                request.request_id, err
+            );
         }
     }
 
@@ -743,15 +773,18 @@ impl ExecutionAdapter for ProcessSupervisor {
                         detail: "Agent Safe CommandRequest.run_id is missing".to_string(),
                     })?;
             // Execute the verified, absolute-path-normalized command verbatim (D-P0-06).
-            self.execute_in_session(
-                pty,
-                &request.session_id,
-                run_id,
-                &request.request_id,
-                command.normalized_as_str(),
-                expected_cwd,
-            )
-            .await
+            let result = self
+                .execute_in_session(
+                    pty,
+                    &request.session_id,
+                    run_id,
+                    &request.request_id,
+                    command.normalized_as_str(),
+                    expected_cwd,
+                )
+                .await?;
+            self.notify_command_executed(request, &result);
+            Ok(result)
         })
     }
 
@@ -875,6 +908,7 @@ impl ExecutionAdapter for ProcessSupervisor {
                     )
                     .map_err(SupervisorError::ExecutionResultRecord)?;
             }
+            self.notify_command_executed(request, &result);
             Ok(result)
         })
     }
@@ -914,7 +948,9 @@ impl ExecutionAdapter for ProcessSupervisor {
             let _ = pty
                 .unlock_session_for_run(&request.session_id, pipeline_run_id)
                 .await;
-            exec_res
+            let result = exec_res?;
+            self.notify_command_executed(request, &result);
+            Ok(result)
         })
     }
 
@@ -1006,6 +1042,7 @@ impl ExecutionAdapter for ProcessSupervisor {
                     )
                     .map_err(SupervisorError::ExecutionResultRecord)?;
             }
+            self.notify_command_executed(request, &result);
             Ok(result)
         })
     }
@@ -2025,6 +2062,327 @@ mod tests {
             registry.lock().await.get("apr-93-fc").unwrap().state,
             ApprovalState::Consumed
         );
+
+        let _ = pty.close(&info.id).await;
+    }
+
+    #[tokio::test]
+    async fn step9_6_adapter_notifies_watchdog_once_fatal_139_and_tolerates_sink_failure() {
+        use crate::agent_review::approval::ApprovalRequestParams;
+        use crate::command_policy::CommandPolicy;
+        use crate::execution_adapter::{
+            build_pipeline_approved_command_request, build_pipeline_safe_command_request,
+        };
+        use crate::execution_types::ExecutionSource;
+        use crate::pty::PtyCreateOptions;
+        use crate::shell_integration::{ShellIntegrationManager, ShellIntegrationMode};
+        use crate::watchdog::{
+            WatchdogCommandEvent, WatchdogEventSourceKind, WatchdogExecutionEventSink,
+            WatchdogService,
+        };
+
+        struct RecordingSink {
+            events: Arc<Mutex<Vec<WatchdogCommandEvent>>>,
+            fail_with: Option<String>,
+        }
+
+        impl ExecutionEventSink for RecordingSink {
+            fn on_command_executed(
+                &self,
+                request: &CommandRequest,
+                result: &CommandResult,
+                occurred_at_ms: i64,
+            ) -> Result<(), String> {
+                if let Some(err) = &self.fail_with {
+                    return Err(err.clone());
+                }
+                self.events
+                    .lock()
+                    .push(WatchdogCommandEvent::from_execution_engine(
+                        request,
+                        result,
+                        occurred_at_ms,
+                    ));
+                Ok(())
+            }
+        }
+
+        let ws = TempWorkspace::new("step9_6_wd");
+        let pty = PtyManager::new();
+        let si_mgr = ShellIntegrationManager::with_base_dir(ws.path().join("si"));
+        let opts = PtyCreateOptions {
+            rows: 24,
+            cols: 80,
+            cwd: Some(ws.path_str()),
+            shell: Some("/bin/bash".to_string()),
+        };
+        let info = pty
+            .create_pty_internal(None, opts, &si_mgr, ShellIntegrationMode::Auto)
+            .await
+            .unwrap();
+
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let rec_sink = Arc::new(RecordingSink {
+            events: Arc::clone(&recorded),
+            fail_with: None,
+        });
+        let supervisor =
+            ProcessSupervisor::with_timeouts(Duration::from_secs(10), Duration::from_secs(3))
+                .with_event_sink(rec_sink);
+        supervisor
+            .wait_for_shell_prompt(&pty, &info.id, Duration::from_secs(5))
+            .await
+            .unwrap();
+
+        let ctx = AgentNormalizationContext::from_workspace_path_opt(Some(ws.path()), true);
+        let store = HistoryStore::open_in_memory().unwrap();
+
+        // 1. Agent Safe entry -> exactly 1 event (source_kind=ExecutionEngine, source=Agent, pane_id=None)
+        pty.lock_session_for_run(&info.id, "run-96-safe")
+            .await
+            .unwrap();
+        let safe_cmd = crate::agent::types::evaluate_phase4_command_gate("pwd", Some(ws.path()))
+            .into_agent_safe_for_workspace(Some(ws.path()))
+            .unwrap();
+        let safe_req = build_agent_safe_command_request(
+            "run-96-safe:1:safe".to_string(),
+            &safe_cmd,
+            &info.id,
+            "run-96-safe",
+            1,
+            ws.path_str(),
+        );
+        let safe_res = supervisor
+            .execute_agent_safe_request(&pty, &safe_cmd, &safe_req, Some(&ws.path_str()))
+            .await
+            .unwrap();
+        pty.unlock_session_for_run(&info.id, "run-96-safe")
+            .await
+            .unwrap();
+        assert_eq!(safe_res.status, CommandState::Completed);
+        {
+            let evs = recorded.lock();
+            assert_eq!(evs.len(), 1);
+            assert_eq!(evs[0].source_kind, WatchdogEventSourceKind::ExecutionEngine);
+            assert_eq!(evs[0].execution_source, ExecutionSource::Agent);
+            assert_eq!(evs[0].run_id.as_deref(), Some("run-96-safe"));
+            assert_eq!(evs[0].pane_id, None);
+        }
+
+        // 2. Pipeline Safe entry -> exactly 1 event (source=Pipeline, run_id=pipe_96_safe)
+        let pipe_ctx = AgentNormalizationContext::with_workspace_and_cwd_paths(
+            Some(ws.path()),
+            Some(ws.path()),
+            false,
+        );
+        let pipe_eval =
+            CommandPolicy::evaluate_pipeline_policy(&["pwd".to_string()], &pipe_ctx).unwrap();
+        let pipe_safe = pipe_eval.safe_command().unwrap();
+        let pipe_req = build_pipeline_safe_command_request(
+            "pipe_96_safe:0:safe".to_string(),
+            pipe_safe,
+            &info.id,
+            Some("pane-pipe-96".to_string()),
+            "pipe_96_safe",
+            ws.path_str(),
+        );
+        let pipe_res = supervisor
+            .execute_pipeline_safe_request(&pty, pipe_safe, &pipe_req)
+            .await
+            .unwrap();
+        assert_eq!(pipe_res.status, CommandState::Completed);
+        {
+            let evs = recorded.lock();
+            assert_eq!(evs.len(), 2);
+            assert_eq!(evs[1].source_kind, WatchdogEventSourceKind::ExecutionEngine);
+            assert_eq!(evs[1].execution_source, ExecutionSource::Pipeline);
+            assert_eq!(evs[1].run_id.as_deref(), Some("pipe_96_safe"));
+            assert_eq!(evs[1].pane_id.as_deref(), Some("pane-pipe-96"));
+        }
+
+        // 3. Pipeline Approved entry -> exactly 1 event (source=Pipeline, run_id=pipe_96_apr)
+        let apr_registry = tokio::sync::Mutex::new(ApprovalRegistry::new());
+        {
+            let mut reg = apr_registry.lock().await;
+            reg.submit_step_command_with_audit(
+                ApprovalRequestParams {
+                    approval_id: "apr_pipe_96_0".to_string(),
+                    run_id: "pipe_96_apr".to_string(),
+                    step_index: 0,
+                    session_id: info.id.clone(),
+                    pane_id: Some("pane-pipe-96-apr".to_string()),
+                    workspace_root: Some(ws.path_str()),
+                    cwd: ws.path_str(),
+                    raw_command: "printf PIPE_96_OK".to_string(),
+                    created_at_ms: 1_000,
+                    timeout_ms: Some(60_000),
+                },
+                &ctx,
+                Some(&store),
+            )
+            .unwrap();
+            reg.approve_single_step_display_with_audit(
+                "apr_pipe_96_0",
+                1_100,
+                None,
+                &ctx,
+                Some(&store),
+            )
+            .unwrap();
+        }
+        let pipe_apr_req = build_pipeline_approved_command_request(
+            "pipe_96_apr",
+            "apr_pipe_96_0",
+            &info.id,
+            Some("pane-pipe-96-apr".to_string()),
+            vec!["printf PIPE_96_OK".to_string()],
+            &apr_registry,
+        )
+        .await
+        .unwrap();
+        let pipe_apr_res = supervisor
+            .execute_pipeline_approved_request(
+                &pty,
+                &apr_registry,
+                &store,
+                &ctx,
+                "pipe_96_apr",
+                "apr_pipe_96_0",
+                &pipe_apr_req,
+                1_200,
+            )
+            .await
+            .unwrap();
+        assert_eq!(pipe_apr_res.status, CommandState::Completed);
+        {
+            let evs = recorded.lock();
+            assert_eq!(evs.len(), 3);
+            assert_eq!(evs[2].source_kind, WatchdogEventSourceKind::ExecutionEngine);
+            assert_eq!(evs[2].execution_source, ExecutionSource::Pipeline);
+            assert_eq!(evs[2].run_id.as_deref(), Some("pipe_96_apr"));
+            assert_eq!(evs[2].pane_id.as_deref(), Some("pane-pipe-96-apr"));
+        }
+
+        // 4. Agent Approved entry wired to real WatchdogService via WatchdogExecutionEventSink:
+        //    fatal exit 139 reaches FatalPattern + correlation cluster + watchdog_audit_log.
+        let wd_service = Arc::new(WatchdogService::new());
+        let wd_store = Arc::new(HistoryStore::open_in_memory().unwrap());
+        let wd_sink: Arc<dyn ExecutionEventSink> = Arc::new(WatchdogExecutionEventSink::new(
+            Arc::clone(&wd_service),
+            Arc::clone(&wd_store),
+            Arc::new(|| true),
+        ));
+        supervisor.set_event_sink(Some(wd_sink));
+
+        let mut run = AgentRun::new_default("run-96-apr", &info.id).unwrap();
+        run.transition(
+            AgentRunState::Planning,
+            RunTransitionReason::PlanningStarted,
+            1_000,
+        )
+        .unwrap();
+        let mut gate = ApprovalGate::new();
+        let plan = make_plan(vec![make_step(
+            1,
+            PlannedStepGate::RequiresApprovalNotExecuted,
+        )]);
+        let mut pm = ManagedTaskPlan::new();
+        pm.adopt_plan(&run, plan).unwrap();
+        pm.apply_planning_transition(&mut run, 1_010).unwrap();
+        {
+            let mut reg = apr_registry.lock().await;
+            gate.submit_step_approval(
+                &run,
+                &pm,
+                &mut reg,
+                &store,
+                &ctx,
+                ApprovalSubmissionSpec {
+                    step_index: 1,
+                    approval_id: "apr-96-139".to_string(),
+                    pane_id: None,
+                    workspace_root: Some(ws.path_str()),
+                    cwd: ws.path_str(),
+                    raw_command: "sh -c 'exit 139'".to_string(),
+                    timeout_ms: Some(60_000),
+                },
+                1_020,
+            )
+            .unwrap();
+            reg.approve_single_step_display_with_audit(
+                "apr-96-139",
+                1_030,
+                None,
+                &ctx,
+                Some(&store),
+            )
+            .unwrap();
+        }
+        run.transition(
+            AgentRunState::Running,
+            RunTransitionReason::ApprovalsSatisfied {
+                approval_ids: vec!["apr-96-139".to_string()],
+            },
+            1_040,
+        )
+        .unwrap();
+        pty.lock_session_for_run(&info.id, run.run_id())
+            .await
+            .unwrap();
+        let apr_req = build_approved_command_request(&run, &gate, &apr_registry, 1)
+            .await
+            .unwrap();
+        let apr_res = supervisor
+            .execute_approved_step_request(
+                &pty,
+                &mut run,
+                &gate,
+                &apr_registry,
+                &store,
+                &ctx,
+                1,
+                &apr_req,
+                1_050,
+            )
+            .await
+            .unwrap();
+        pty.unlock_session_for_run(&info.id, run.run_id())
+            .await
+            .unwrap();
+        assert_eq!(apr_res.status, CommandState::Failed);
+        assert_eq!(apr_res.exit_code, Some(139));
+
+        let m = wd_service.metrics();
+        assert_eq!(m.total_events, 1);
+        assert_eq!(m.fatal_events, 1);
+        assert_eq!(m.emitted_fatal_notifications, 1);
+        let audit_rows = wd_store
+            .query_watchdog_audit_entries(Some(&info.id), None)
+            .unwrap();
+        assert_eq!(audit_rows.len(), 1);
+        assert_eq!(audit_rows[0].event_kind, "diagnosis_requested");
+        assert_eq!(audit_rows[0].classification, "fatal_pattern");
+        assert_eq!(audit_rows[0].exit_code, Some(139));
+
+        // 5. Failing sink must NOT fail execution or alter CommandResult.
+        let failing_sink = Arc::new(RecordingSink {
+            events: Arc::new(Mutex::new(Vec::new())),
+            fail_with: Some("simulated watchdog failure".to_string()),
+        });
+        supervisor.set_event_sink(Some(failing_sink));
+        pty.lock_session_for_run(&info.id, "run-96-safe")
+            .await
+            .unwrap();
+        let ok_after_sink_err = supervisor
+            .execute_agent_safe_request(&pty, &safe_cmd, &safe_req, Some(&ws.path_str()))
+            .await
+            .unwrap();
+        pty.unlock_session_for_run(&info.id, "run-96-safe")
+            .await
+            .unwrap();
+        assert_eq!(ok_after_sink_err.status, CommandState::Completed);
+        assert_eq!(ok_after_sink_err.exit_code, Some(0));
+        assert!(ok_after_sink_err.output_masked.contains(&ws.path_str()));
 
         let _ = pty.close(&info.id).await;
     }

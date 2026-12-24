@@ -48,6 +48,6 @@ pub use events::{
     WatchdogServerHealthEvidence, WatchdogTerminationKind,
 };
 pub use runtime::{
-    record_watchdog_diagnosis_failure_audit, WatchdogDiagnosisResult, WatchdogIngestResponse,
-    WatchdogService,
+    record_watchdog_diagnosis_failure_audit, WatchdogDiagnosisResult, WatchdogExecutionEventSink,
+    WatchdogIngestResponse, WatchdogService,
 };

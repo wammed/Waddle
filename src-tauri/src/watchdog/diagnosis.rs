@@ -946,7 +946,7 @@ mod tests {
         WatchdogCommandEvent {
             event_id: id.to_string(),
             session_id: "sess-54".to_string(),
-            pane_id: "pane-54".to_string(),
+            pane_id: Some("pane-54".to_string()),
             terminal_id: "term-54".to_string(),
             command_id: Some(format!("cmd-{id}")),
             request_id: None,

@@ -8,7 +8,8 @@
 //!   execution are completely stopped.
 
 use crate::ai_backend::{AiBackend, CapabilityRegistry};
-use crate::execution_types::{ExecutionRecord, TerminalEvent};
+use crate::execution_adapter::ExecutionEventSink;
+use crate::execution_types::{CommandRequest, CommandResult, ExecutionRecord, TerminalEvent};
 use crate::history_store::{HistoryStore, WatchdogAuditEntry};
 use crate::watchdog::classifier::{WatchdogClassificationContext, WatchdogClassificationTier};
 use crate::watchdog::correlation::{
@@ -27,6 +28,7 @@ use crate::watchdog::events::{
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 /// Response returned when a command/terminal event is evaluated by Watchdog.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -190,6 +192,25 @@ impl WatchdogService {
             return WatchdogIngestResponse::accepted_noop();
         };
         self.process_command_event(&cmd_event, options, history_store)
+    }
+
+    /// Ingests an executed `(CommandRequest, CommandResult)` from the unified Execution Engine
+    /// and persists eligible events (`diagnosis_requested`, `duplicates_suppressed`; never
+    /// `RecordOnly`) into `watchdog_audit_log` (Step 9.6 / `D-P7-05`).
+    pub fn ingest_execution_engine_with_audit(
+        &self,
+        enabled: bool,
+        request: &CommandRequest,
+        result: &CommandResult,
+        occurred_at_ms: i64,
+        options: WatchdogDiagnosisRequestOptions,
+        history_store: Option<&HistoryStore>,
+    ) -> WatchdogIngestResponse {
+        if !enabled {
+            return WatchdogIngestResponse::disabled();
+        }
+        let event = WatchdogCommandEvent::from_execution_engine(request, result, occurred_at_ms);
+        self.process_command_event(&event, options, history_store)
     }
 
     fn process_command_event(
@@ -414,6 +435,94 @@ impl WatchdogService {
                 verified.clone()
             }
         }
+    }
+}
+
+impl ExecutionEventSink for WatchdogService {
+    fn on_command_executed(
+        &self,
+        request: &CommandRequest,
+        result: &CommandResult,
+        occurred_at_ms: i64,
+    ) -> Result<(), String> {
+        let options = WatchdogDiagnosisRequestOptions {
+            server_health: WatchdogServerHealthEvidence::Unverified,
+            history_context: None,
+            cwd: Some(request.cwd.clone()).filter(|c| !c.is_empty()),
+            shell: None,
+            user_note: None,
+        };
+        let resp = self.ingest_execution_engine_with_audit(
+            true,
+            request,
+            result,
+            occurred_at_ms,
+            options,
+            None,
+        );
+        if let Some(err) = resp.audit_error {
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
+/// Passive `ExecutionEventSink` adapter wiring the shared `ProcessSupervisor` to
+/// `WatchdogService` with live `watchdog_enabled` gating and `watchdog_audit_log`
+/// persistence (Step 9.6 / `D-C4` / `D-P7-05`).
+pub struct WatchdogExecutionEventSink {
+    watchdog_service: Arc<WatchdogService>,
+    history_store: Arc<HistoryStore>,
+    enabled_fn: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl WatchdogExecutionEventSink {
+    pub fn new(
+        watchdog_service: Arc<WatchdogService>,
+        history_store: Arc<HistoryStore>,
+        enabled_fn: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Self {
+        Self {
+            watchdog_service,
+            history_store,
+            enabled_fn,
+        }
+    }
+}
+
+impl ExecutionEventSink for WatchdogExecutionEventSink {
+    fn on_command_executed(
+        &self,
+        request: &CommandRequest,
+        result: &CommandResult,
+        occurred_at_ms: i64,
+    ) -> Result<(), String> {
+        if !(self.enabled_fn)() {
+            return Ok(());
+        }
+        let history_context = self
+            .history_store
+            .query_ai_context(&request.session_id, request.pane_id.as_deref())
+            .ok();
+        let options = WatchdogDiagnosisRequestOptions {
+            server_health: WatchdogServerHealthEvidence::Unverified,
+            history_context,
+            cwd: Some(request.cwd.clone()).filter(|c| !c.is_empty()),
+            shell: None,
+            user_note: None,
+        };
+        let resp = self.watchdog_service.ingest_execution_engine_with_audit(
+            true,
+            request,
+            result,
+            occurred_at_ms,
+            options,
+            Some(&self.history_store),
+        );
+        if let Some(err) = resp.audit_error {
+            return Err(err);
+        }
+        Ok(())
     }
 }
 
@@ -1115,5 +1224,88 @@ mod tests {
             ),
         }
         store.debug_set_fail_watchdog_audit_inserts(false);
+    }
+
+    #[test]
+    fn test_step9_6_engine_fatal_139_matches_user_path_and_respects_disabled() {
+        use crate::execution_types::{
+            CommandRequest, CommandResult, CommandState, ExecutionSource,
+        };
+
+        let store = HistoryStore::open_in_memory().unwrap();
+        let service = WatchdogService::new();
+        let t0 = 1_766_200_000_000;
+
+        let req = CommandRequest {
+            request_id: "run-96:1:safe".to_string(),
+            source: ExecutionSource::Agent,
+            session_id: "sess-eng-139".to_string(),
+            pane_id: None,
+            run_id: Some("run-96".to_string()),
+            step_index: Some(1),
+            raw_command: "/bin/sh -c 'exit 139'".to_string(),
+            cwd: "/tmp".to_string(),
+            approval_ticket_id: None,
+            policy_decision: None,
+            approval_request_id: None,
+            pipeline_segments: None,
+        };
+        let res = CommandResult {
+            request_id: req.request_id.clone(),
+            status: CommandState::Failed,
+            exit_code: Some(139),
+            trust: TrustLevel::Confirmed,
+            provenance: crate::execution_types::MeasurementProvenance::Osc,
+            output_masked: String::new(),
+            output_truncated: false,
+            duration_ms: Some(15),
+            started_at_ms: Some(t0 - 15),
+            finished_at_ms: Some(t0),
+            termination_reason: Some(crate::execution_types::TerminationReason::NonZeroExit),
+        };
+
+        // Disabled -> no recording, no audit row.
+        let disabled = service.ingest_execution_engine_with_audit(
+            false,
+            &req,
+            &res,
+            t0,
+            WatchdogDiagnosisRequestOptions::default(),
+            Some(&store),
+        );
+        assert_eq!(disabled.status, WatchdogIngressStatus::Disabled);
+        assert_eq!(service.metrics().total_events, 0);
+
+        // Enabled -> FatalPattern + InitialAlert + diagnosis_requested audit row.
+        let eng_resp = service.ingest_execution_engine_with_audit(
+            true,
+            &req,
+            &res,
+            t0,
+            WatchdogDiagnosisRequestOptions::default(),
+            Some(&store),
+        );
+        assert_eq!(eng_resp.status, WatchdogIngressStatus::Accepted);
+        assert!(eng_resp.should_notify);
+        let outcome = eng_resp.outcome.unwrap();
+        assert_eq!(
+            outcome.classification.tier,
+            WatchdogClassificationTier::FatalPattern
+        );
+        assert_eq!(
+            outcome.notification_decision,
+            WatchdogNotificationDecision::InitialAlert
+        );
+        let cluster = outcome.correlation_cluster.unwrap();
+        assert_eq!(cluster.run_id.as_deref(), Some("run-96"));
+        assert_eq!(cluster.primary_pane_id, "");
+
+        let rows = store
+            .query_watchdog_audit_entries(Some("sess-eng-139"), None)
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].event_kind, "diagnosis_requested");
+        assert_eq!(rows[0].exit_code, Some(139));
+        assert_eq!(rows[0].classification, "fatal_pattern");
     }
 }
