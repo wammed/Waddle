@@ -64,6 +64,13 @@
 //! - run 全体の停止に伴って未確定のまま残る後続ステップには `CommandResult` を生成しない。
 //! - Pipeline の未実行結末は Step 9.5 の範囲外であり、現時点では生成しない。
 //!
+//! 実行前拒否と履歴記録の線引き（Step 9.7）：
+//! - 実行アダプターの 4 入口で実行まで到達した結果のみを `ExecutionRecord::from_execution_engine` で
+//!   `command_history` へ記録し（`HistoryStore::upsert_record`）、Watchdog へ通知する。
+//! - 実行に至らなかった拒否（評価エラー、セッション busy、`cwd` 不一致、チケット消費前エラー等）は
+//!   現行どおり `Err(String)` を返し、`command_history` にも Watchdog にも記録しない。
+//! - 未実行結末（Step 9.5）もアダプターを通らないため `command_history` / Watchdog へは書かない。
+//!
 //! 監査語彙の残り 2 値（`awaiting_approval` / `deferred`）は終端結果ではなく進行中／委譲前の状態を表すため、
 //! `TerminationReason` には対応 variant を設けない。
 //!
@@ -89,6 +96,7 @@
 //! `CommandRequest` 単体で実行できる入口は設けない。
 
 use crate::command_policy::AgentPolicyAction;
+use crate::secret_masker::mask_all;
 use serde::{Deserialize, Serialize};
 
 /// 実行要求・実行履歴の投入元（`D-C4` により Watchdog は自律実行を行わないため除外）
@@ -350,6 +358,60 @@ impl ExecutionRecord {
             self.status = CommandState::Interrupted;
         } else {
             self.status = CommandState::from_exit_code(params.exit_code, false);
+        }
+    }
+
+    /// Execution Engine の実行済み `(CommandRequest, CommandResult)` を `ExecutionRecord` へ変換する
+    /// （Step 9.7。`WatchdogCommandEvent::from_execution_engine` の姉妹変換）。
+    ///
+    /// - `id` は `eng_{request_id}` の決定的な値とし、`HistoryStore::upsert_record` を冪等にする。
+    /// - `agent_run_id` は Agent のみ `request.run_id`、Pipeline は `None`（実行 ID は `id` 側で担う）。
+    /// - `pane_id` / `terminal_id` は実値がない場合空文字（`session_id` で代替しない。Step 9.6 揃え）。
+    /// - 生コマンドは保持せず `command = None` / `masked_command = Some(mask_all(...))` のみ保存する。
+    /// - `osc133` は `ProcessSupervisor` が OSC 133 境界で計測するため常に `true`。
+    /// - `inconsistent` は `status == Unknown && exit_code.is_some()`（`from_execution_engine` と同一規則）。
+    pub fn from_execution_engine(request: &CommandRequest, result: &CommandResult) -> Self {
+        let inconsistent = result.status == CommandState::Unknown && result.exit_code.is_some();
+        let effective_exit_code = if inconsistent { None } else { result.exit_code };
+        let effective_trust = if inconsistent {
+            TrustLevel::Unknown
+        } else {
+            result.trust
+        };
+        // Step 9.6 / 9.7: empty string explicitly denotes "no frontend pane"; never substitute session_id.
+        let pane_id = request.pane_id.clone().unwrap_or_default();
+        let terminal_id = pane_id.clone();
+        let agent_run_id = match request.source {
+            ExecutionSource::Agent => request.run_id.clone(),
+            ExecutionSource::Pipeline | ExecutionSource::User => None,
+        };
+        let command_origin = match request.source {
+            ExecutionSource::Agent => CommandOrigin::Agent,
+            ExecutionSource::User | ExecutionSource::Pipeline => CommandOrigin::InputTracking,
+        };
+
+        Self {
+            id: format!("eng_{}", request.request_id),
+            pane_id,
+            terminal_id,
+            session_id: request.session_id.clone(),
+            source: request.source,
+            agent_run_id,
+            command: None,
+            masked_command: Some(mask_all(&request.raw_command).masked_text),
+            command_origin,
+            status: result.status,
+            trust: effective_trust,
+            related_events: Vec::new(),
+            cwd: request.cwd.clone(),
+            started_at: result.started_at_ms,
+            finished_at: result.finished_at_ms,
+            exit_code: effective_exit_code,
+            output: result.output_masked.clone(),
+            truncated: result.output_truncated,
+            osc133: true,
+            inconsistent,
+            inconsistency_reason: None,
         }
     }
 }
@@ -654,5 +716,105 @@ mod tests {
             let parsed: TerminationReason = serde_json::from_str(expected_json).unwrap();
             assert_eq!(parsed, variant);
         }
+    }
+
+    #[test]
+    fn test_step9_7_execution_record_from_execution_engine_contract() {
+        let fake_secret = ["sk", "supersecret971234567890"].join("-");
+
+        // 1. Agent request without pane_id: preserves agent_run_id, masks secret, empty pane/terminal.
+        let agent_req = CommandRequest {
+            request_id: "run-97:1:safe".to_string(),
+            source: ExecutionSource::Agent,
+            session_id: "sess-97".to_string(),
+            pane_id: None,
+            run_id: Some("run-97".to_string()),
+            step_index: Some(1),
+            raw_command: format!("OPENAI_API_KEY={} pwd", fake_secret),
+            cwd: "/tmp/ws".to_string(),
+            approval_ticket_id: None,
+            policy_decision: None,
+            approval_request_id: None,
+            pipeline_segments: None,
+        };
+        let agent_res = CommandResult {
+            request_id: agent_req.request_id.clone(),
+            status: CommandState::Completed,
+            exit_code: Some(0),
+            trust: TrustLevel::Confirmed,
+            provenance: MeasurementProvenance::Osc,
+            output_masked: "/tmp/ws".to_string(),
+            output_truncated: false,
+            duration_ms: Some(12),
+            started_at_ms: Some(1_000),
+            finished_at_ms: Some(1_012),
+            termination_reason: None,
+        };
+        let agent_rec = ExecutionRecord::from_execution_engine(&agent_req, &agent_res);
+        assert_eq!(agent_rec.id, "eng_run-97:1:safe");
+        assert_eq!(agent_rec.source, ExecutionSource::Agent);
+        assert_eq!(agent_rec.agent_run_id.as_deref(), Some("run-97"));
+        assert_eq!(agent_rec.pane_id, "");
+        assert_eq!(agent_rec.terminal_id, "");
+        assert_eq!(agent_rec.session_id, "sess-97");
+        assert_eq!(agent_rec.command, None);
+        assert!(!agent_rec
+            .masked_command
+            .as_deref()
+            .unwrap()
+            .contains(&fake_secret));
+        assert_eq!(agent_rec.command_origin, CommandOrigin::Agent);
+        assert_eq!(agent_rec.status, CommandState::Completed);
+        assert_eq!(agent_rec.trust, TrustLevel::Confirmed);
+        assert_eq!(agent_rec.exit_code, Some(0));
+        assert_eq!(agent_rec.started_at, Some(1_000));
+        assert_eq!(agent_rec.finished_at, Some(1_012));
+        assert_eq!(agent_rec.output, "/tmp/ws");
+        assert!(!agent_rec.truncated);
+        assert!(agent_rec.osc133);
+        assert!(!agent_rec.inconsistent);
+
+        // 2. Pipeline request: agent_run_id is None, origin is InputTracking, preserves real pane_id.
+        let pipe_req = CommandRequest {
+            request_id: "pipe_97:0:safe".to_string(),
+            source: ExecutionSource::Pipeline,
+            session_id: "sess-97-p".to_string(),
+            pane_id: Some("pane-97".to_string()),
+            run_id: Some("pipe_97".to_string()),
+            step_index: Some(0),
+            raw_command: "cat a | wc -l".to_string(),
+            cwd: "/tmp/ws".to_string(),
+            approval_ticket_id: None,
+            policy_decision: None,
+            approval_request_id: None,
+            pipeline_segments: Some(vec!["cat a".to_string(), "wc -l".to_string()]),
+        };
+        let pipe_res = CommandResult {
+            request_id: pipe_req.request_id.clone(),
+            status: CommandState::Unknown,
+            exit_code: Some(7), // inconsistent: Unknown with exit_code
+            trust: TrustLevel::Confirmed,
+            provenance: MeasurementProvenance::Osc,
+            output_masked: String::new(),
+            output_truncated: true,
+            duration_ms: None,
+            started_at_ms: None,
+            finished_at_ms: None,
+            termination_reason: Some(TerminationReason::MeasurementUnknown),
+        };
+        let pipe_rec = ExecutionRecord::from_execution_engine(&pipe_req, &pipe_res);
+        assert_eq!(pipe_rec.id, "eng_pipe_97:0:safe");
+        assert_eq!(pipe_rec.source, ExecutionSource::Pipeline);
+        assert_eq!(pipe_rec.agent_run_id, None);
+        assert_eq!(pipe_rec.pane_id, "pane-97");
+        assert_eq!(pipe_rec.terminal_id, "pane-97");
+        assert_eq!(pipe_rec.command_origin, CommandOrigin::InputTracking);
+        assert_eq!(pipe_rec.started_at, None);
+        assert_eq!(pipe_rec.finished_at, None);
+        assert!(pipe_rec.truncated);
+        assert!(pipe_rec.osc133);
+        assert!(pipe_rec.inconsistent);
+        assert_eq!(pipe_rec.exit_code, None);
+        assert_eq!(pipe_rec.trust, TrustLevel::Unknown);
     }
 }

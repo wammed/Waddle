@@ -1421,7 +1421,11 @@ pub fn run() {
         Arc::clone(&history_store),
         Arc::new(move || config_for_watchdog.load().terminal.watchdog_enabled),
     ));
-    let supervisor = Arc::new(agent::ProcessSupervisor::new().with_event_sink(watchdog_sink));
+    let supervisor = Arc::new(
+        agent::ProcessSupervisor::new()
+            .with_history_store(Arc::clone(&history_store))
+            .with_event_sink(watchdog_sink),
+    );
     let agent_run_registry = AgentRunRegistry::with_components(
         supervisor,
         Arc::new(parking_lot::Mutex::new(

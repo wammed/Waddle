@@ -1651,6 +1651,26 @@ impl HistoryStore {
     }
 
     #[cfg(test)]
+    pub(crate) fn debug_set_fail_record_upserts(&self, fail: bool) {
+        let conn = self.conn.lock();
+        if fail {
+            conn.execute_batch(
+                "
+                CREATE TRIGGER IF NOT EXISTS test_abort_command_history_insert
+                    BEFORE INSERT ON command_history
+                BEGIN
+                    SELECT RAISE(ABORT, 'injected command_history write failure');
+                END;
+                ",
+            )
+            .unwrap();
+        } else {
+            conn.execute_batch("DROP TRIGGER IF EXISTS test_abort_command_history_insert;")
+                .unwrap();
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn debug_set_fail_watchdog_audit_inserts(&self, fail: bool) {
         let conn = self.conn.lock();
         if fail {

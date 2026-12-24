@@ -641,4 +641,55 @@ describe('Phase 8 Step 8.4: Watchdog Audit sub-view & diagnosis cards', () => {
     expect(suppressedHtml).not.toContain('watchdog-jump-links');
     expect(suppressedHtml).not.toContain('editor-line-jump-btn');
   });
+
+  it('renders agent and pipeline ExecutionRecords with their source chips intact', () => {
+    const agentRecord = makeRecord({
+      id: 'eng_run-97:1:safe',
+      pane_id: '',
+      terminal_id: '',
+      source: 'agent',
+      agent_run_id: 'run-97',
+      command: null,
+      masked_command: '/usr/bin/pwd',
+      command_origin: 'agent',
+    });
+    const pipelineRecord = makeRecord({
+      id: 'eng_pipe_97:0:safe',
+      pane_id: 'pane-pipe-97',
+      terminal_id: 'pane-pipe-97',
+      source: 'pipeline',
+      agent_run_id: null,
+      command: null,
+      masked_command: 'pwd | cat',
+      command_origin: 'input_tracking',
+    });
+
+    const agentHtml = renderToStaticMarkup(
+      <CollapsibleStepRow
+        record={agentRecord}
+        isExpanded={true}
+        onToggleExpand={vi.fn()}
+        onInsert={vi.fn()}
+        onCopy={vi.fn()}
+        onDelete={vi.fn()}
+        labels={defaultLabels}
+      />
+    );
+    expect(agentHtml).toContain('>agent<');
+    expect(agentHtml).toContain('/usr/bin/pwd');
+
+    const pipelineHtml = renderToStaticMarkup(
+      <CollapsibleStepRow
+        record={pipelineRecord}
+        isExpanded={true}
+        onToggleExpand={vi.fn()}
+        onInsert={vi.fn()}
+        onCopy={vi.fn()}
+        onDelete={vi.fn()}
+        labels={defaultLabels}
+      />
+    );
+    expect(pipelineHtml).toContain('>pipeline<');
+    expect(pipelineHtml).toContain('pwd | cat');
+  });
 });

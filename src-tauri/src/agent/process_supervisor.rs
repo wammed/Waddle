@@ -38,8 +38,8 @@ use crate::execution_adapter::{
     validate_pipeline_safe_request, ExecutionAdapter, ExecutionEventSink,
 };
 use crate::execution_types::{
-    CommandRequest, CommandResult, CommandState, MeasurementProvenance, TerminationReason,
-    TrustLevel,
+    CommandRequest, CommandResult, CommandState, ExecutionRecord, MeasurementProvenance,
+    TerminationReason, TrustLevel,
 };
 use crate::history_store::HistoryStore;
 use crate::pty::{PtyManager, SessionLockError};
@@ -340,12 +340,16 @@ pub fn apply_command_result_to_run(
 struct ActiveSessionGuard {
     session_id: String,
     active_sessions: Arc<Mutex<HashSet<String>>>,
+    active_pipeline_sessions: Arc<Mutex<HashSet<String>>>,
     active_interrupts: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
 }
 
 impl Drop for ActiveSessionGuard {
     fn drop(&mut self) {
         self.active_sessions.lock().remove(&self.session_id);
+        self.active_pipeline_sessions
+            .lock()
+            .remove(&self.session_id);
         self.active_interrupts.lock().remove(&self.session_id);
     }
 }
@@ -355,7 +359,9 @@ pub struct ProcessSupervisor {
     step_timeout: Duration,
     interrupt_grace: Duration,
     active_sessions: Arc<Mutex<HashSet<String>>>,
+    active_pipeline_sessions: Arc<Mutex<HashSet<String>>>,
     active_interrupts: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    history_store: Arc<Mutex<Option<Arc<HistoryStore>>>>,
     event_sink: Arc<Mutex<Option<Arc<dyn ExecutionEventSink>>>>,
 }
 
@@ -379,9 +385,23 @@ impl ProcessSupervisor {
             step_timeout,
             interrupt_grace,
             active_sessions: Arc::new(Mutex::new(HashSet::new())),
+            active_pipeline_sessions: Arc::new(Mutex::new(HashSet::new())),
             active_interrupts: Arc::new(Mutex::new(HashMap::new())),
+            history_store: Arc::new(Mutex::new(None)),
             event_sink: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Attaches a `HistoryStore` (Step 9.7) used to record every executed Engine result across
+    /// all 4 `ExecutionAdapter` entries (independent of `watchdog_enabled`).
+    pub fn with_history_store(self, store: Arc<HistoryStore>) -> Self {
+        *self.history_store.lock() = Some(store);
+        self
+    }
+
+    /// Replaces or clears the `HistoryStore` on an existing supervisor.
+    pub fn set_history_store(&self, store: Option<Arc<HistoryStore>>) {
+        *self.history_store.lock() = store;
     }
 
     /// Attaches a passive `ExecutionEventSink` (Step 9.6 / `D-C4`) shared by all 4 adapter entries.
@@ -395,10 +415,26 @@ impl ProcessSupervisor {
         *self.event_sink.lock() = sink;
     }
 
-    /// Single notification point invoked after any of the 4 `ExecutionAdapter` entries finishes
-    /// an actual execution. Failures are logged without altering the command result, run state,
-    /// or Agent audit (Step 9.6 / Decision 4).
+    /// Single completion point invoked after any of the 4 `ExecutionAdapter` entries finishes
+    /// an actual execution:
+    /// 1. Converts `(request, result)` via `ExecutionRecord::from_execution_engine` and calls
+    ///    `HistoryStore::upsert_record` (Step 9.7; runs regardless of `watchdog_enabled`).
+    /// 2. Delivers `(request, result)` to `ExecutionEventSink` (Step 9.6 / Watchdog).
+    ///
+    /// Pre-execution rejections (`Err(SupervisorError)`) and Step 9.5 non-executed outcomes never
+    /// pass through this point. Write/delivery failures are logged without altering the command
+    /// result, run state, or Agent audit.
     fn notify_command_executed(&self, request: &CommandRequest, result: &CommandResult) {
+        let history_store = self.history_store.lock().clone();
+        if let Some(store) = history_store {
+            let record = ExecutionRecord::from_execution_engine(request, result);
+            if let Err(err) = store.upsert_record(&record) {
+                eprintln!(
+                    "[history] failed to record execution history for request_id={}: {}",
+                    request.request_id, err
+                );
+            }
+        }
         let sink = self.event_sink.lock().clone();
         let Some(sink) = sink else {
             return;
@@ -518,6 +554,35 @@ impl ProcessSupervisor {
             command,
             expected_cwd,
             self.step_timeout,
+            false,
+        )
+        .await
+    }
+
+    /// Pipeline-scoped variant of `execute_in_session` (Step 9.7).
+    ///
+    /// Tracks `session_id` in `active_pipeline_sessions` for the lifetime of the execution so
+    /// `OSC 133;D;130` (Ctrl+C / SIGINT) classifies as `Interrupted` / `CancelledByUser` without
+    /// altering Agent-path `D-P7-04` semantics (`is_pipeline = false`).
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_pipeline_in_session(
+        &self,
+        pty: &PtyManager,
+        session_id: &str,
+        run_id: &str,
+        request_id: &str,
+        command: &str,
+        expected_cwd: Option<&str>,
+    ) -> Result<CommandResult, SupervisorError> {
+        self.execute_in_session_with_timeout(
+            pty,
+            session_id,
+            run_id,
+            request_id,
+            command,
+            expected_cwd,
+            self.step_timeout,
+            true,
         )
         .await
     }
@@ -532,6 +597,7 @@ impl ProcessSupervisor {
         command: &str,
         expected_cwd: Option<&str>,
         step_timeout: Duration,
+        is_pipeline: bool,
     ) -> Result<CommandResult, SupervisorError> {
         // 1. Check optional expected cwd without injecting extra shell commands.
         if let Some(expected) = expected_cwd {
@@ -557,6 +623,11 @@ impl ProcessSupervisor {
                     session_id: session_id.to_string(),
                 });
             }
+            if is_pipeline {
+                self.active_pipeline_sessions
+                    .lock()
+                    .insert(session_id.to_string());
+            }
             self.active_interrupts
                 .lock()
                 .insert(session_id.to_string(), Arc::clone(&interrupt_flag));
@@ -564,6 +635,7 @@ impl ProcessSupervisor {
         let _guard = ActiveSessionGuard {
             session_id: session_id.to_string(),
             active_sessions: Arc::clone(&self.active_sessions),
+            active_pipeline_sessions: Arc::clone(&self.active_pipeline_sessions),
             active_interrupts: Arc::clone(&self.active_interrupts),
         };
 
@@ -607,8 +679,15 @@ impl ProcessSupervisor {
                                         .user_interrupt_count(session_id)
                                         .await
                                         .is_ok_and(|c| c > baseline_user_interrupts);
-                                    let interrupted =
-                                        interrupt_flag.load(Ordering::SeqCst) || user_interrupted;
+                                    let pipeline_sigint = is_pipeline
+                                        && exit_code == Some(130)
+                                        && self
+                                            .active_pipeline_sessions
+                                            .lock()
+                                            .contains(session_id);
+                                    let interrupted = interrupt_flag.load(Ordering::SeqCst)
+                                        || user_interrupted
+                                        || pipeline_sigint;
                                     let status = classify_command_end(exit_code, interrupted);
                                     let trust = if exit_code.is_some() {
                                         TrustLevel::Confirmed
@@ -936,7 +1015,7 @@ impl ExecutionAdapter for ProcessSupervisor {
             pty.lock_session_for_run(&request.session_id, pipeline_run_id)
                 .await?;
             let exec_res = self
-                .execute_in_session(
+                .execute_pipeline_in_session(
                     pty,
                     &request.session_id,
                     pipeline_run_id,
@@ -1013,7 +1092,7 @@ impl ExecutionAdapter for ProcessSupervisor {
             pty.lock_session_for_run(&request.session_id, pipeline_run_id)
                 .await?;
             let exec_res = self
-                .execute_in_session(
+                .execute_pipeline_in_session(
                     pty,
                     &request.session_id,
                     pipeline_run_id,
@@ -2383,6 +2462,338 @@ mod tests {
         assert_eq!(ok_after_sink_err.status, CommandState::Completed);
         assert_eq!(ok_after_sink_err.exit_code, Some(0));
         assert!(ok_after_sink_err.output_masked.contains(&ws.path_str()));
+
+        let _ = pty.close(&info.id).await;
+    }
+
+    #[tokio::test]
+    async fn step9_7_history_recording_pipeline_sigint_and_history_failure_isolation() {
+        use crate::agent_review::approval::ApprovalRequestParams;
+        use crate::command_policy::CommandPolicy;
+        use crate::execution_adapter::{
+            build_pipeline_approved_command_request, build_pipeline_safe_command_request,
+        };
+        use crate::execution_types::ExecutionSource;
+        use crate::history_store::HistoryQuery;
+        use crate::pty::PtyCreateOptions;
+        use crate::shell_integration::{ShellIntegrationManager, ShellIntegrationMode};
+        use crate::watchdog::{WatchdogCommandEvent, WatchdogEventSourceKind};
+
+        struct CountingSink(Arc<Mutex<Vec<WatchdogCommandEvent>>>);
+        impl ExecutionEventSink for CountingSink {
+            fn on_command_executed(
+                &self,
+                request: &CommandRequest,
+                result: &CommandResult,
+                occurred_at_ms: i64,
+            ) -> Result<(), String> {
+                self.0
+                    .lock()
+                    .push(WatchdogCommandEvent::from_execution_engine(
+                        request,
+                        result,
+                        occurred_at_ms,
+                    ));
+                Ok(())
+            }
+        }
+
+        let ws = TempWorkspace::new("step9_7_hist");
+        let pty = PtyManager::new();
+        let si_mgr = ShellIntegrationManager::with_base_dir(ws.path().join("si"));
+        let info = pty
+            .create_pty_internal(
+                None,
+                PtyCreateOptions {
+                    rows: 24,
+                    cols: 80,
+                    cwd: Some(ws.path_str()),
+                    shell: Some("/bin/bash".to_string()),
+                },
+                &si_mgr,
+                ShellIntegrationMode::Auto,
+            )
+            .await
+            .unwrap();
+
+        let store = Arc::new(HistoryStore::open_in_memory().unwrap());
+        let wd_events = Arc::new(Mutex::new(Vec::new()));
+        let supervisor =
+            ProcessSupervisor::with_timeouts(Duration::from_secs(10), Duration::from_secs(3))
+                .with_history_store(Arc::clone(&store))
+                .with_event_sink(Arc::new(CountingSink(Arc::clone(&wd_events))));
+        supervisor
+            .wait_for_shell_prompt(&pty, &info.id, Duration::from_secs(5))
+            .await
+            .unwrap();
+
+        let ctx = AgentNormalizationContext::from_workspace_path_opt(Some(ws.path()), true);
+        let pipe_ctx = AgentNormalizationContext::with_workspace_and_cwd_paths(
+            Some(ws.path()),
+            Some(ws.path()),
+            false,
+        );
+
+        let query_session = |sid: &str| {
+            store
+                .query_records(&HistoryQuery {
+                    session_id: Some(sid.to_string()),
+                    limit: Some(50),
+                    ..Default::default()
+                })
+                .unwrap()
+                .records
+        };
+
+        // 1. Agent Safe -> exactly 1 record in command_history
+        pty.lock_session_for_run(&info.id, "run-97-safe")
+            .await
+            .unwrap();
+        let safe_cmd = crate::agent::types::evaluate_phase4_command_gate("pwd", Some(ws.path()))
+            .into_agent_safe_for_workspace(Some(ws.path()))
+            .unwrap();
+        let safe_req = build_agent_safe_command_request(
+            "run-97-safe:1:safe".to_string(),
+            &safe_cmd,
+            &info.id,
+            "run-97-safe",
+            1,
+            ws.path_str(),
+        );
+        supervisor
+            .execute_agent_safe_request(&pty, &safe_cmd, &safe_req, Some(&ws.path_str()))
+            .await
+            .unwrap();
+        pty.unlock_session_for_run(&info.id, "run-97-safe")
+            .await
+            .unwrap();
+        let rows = query_session(&info.id);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "eng_run-97-safe:1:safe");
+        assert_eq!(rows[0].source, ExecutionSource::Agent);
+        assert_eq!(rows[0].agent_run_id.as_deref(), Some("run-97-safe"));
+        assert_eq!(rows[0].pane_id, "");
+        assert!(rows[0].osc133);
+
+        // 2. Pipeline Safe -> exactly 1 record added (agent_run_id = None)
+        let pipe_eval =
+            CommandPolicy::evaluate_pipeline_policy(&["pwd".to_string()], &pipe_ctx).unwrap();
+        let pipe_safe = pipe_eval.safe_command().unwrap();
+        let pipe_req = build_pipeline_safe_command_request(
+            "pipe_97_safe:0:safe".to_string(),
+            pipe_safe,
+            &info.id,
+            Some("pane-pipe-97".to_string()),
+            "pipe_97_safe",
+            ws.path_str(),
+        );
+        supervisor
+            .execute_pipeline_safe_request(&pty, pipe_safe, &pipe_req)
+            .await
+            .unwrap();
+        let rows = query_session(&info.id);
+        assert_eq!(rows.len(), 2);
+        let pipe_row = rows
+            .iter()
+            .find(|r| r.id == "eng_pipe_97_safe:0:safe")
+            .unwrap();
+        assert_eq!(pipe_row.source, ExecutionSource::Pipeline);
+        assert_eq!(pipe_row.agent_run_id, None);
+        assert_eq!(pipe_row.pane_id, "pane-pipe-97");
+
+        // 3. Pipeline Approved with exit 130 (SIGINT/Ctrl+C) -> Interrupted + CancelledByUser
+        let apr_registry = tokio::sync::Mutex::new(ApprovalRegistry::new());
+        {
+            let mut reg = apr_registry.lock().await;
+            reg.submit_step_command_with_audit(
+                ApprovalRequestParams {
+                    approval_id: "apr_pipe_97_130".to_string(),
+                    run_id: "pipe_97_130".to_string(),
+                    step_index: 0,
+                    session_id: info.id.clone(),
+                    pane_id: Some("pane-pipe-97-apr".to_string()),
+                    workspace_root: Some(ws.path_str()),
+                    cwd: ws.path_str(),
+                    raw_command: "sh -c 'exit 130'".to_string(),
+                    created_at_ms: 1_000,
+                    timeout_ms: Some(60_000),
+                },
+                &pipe_ctx,
+                Some(store.as_ref()),
+            )
+            .unwrap();
+            reg.approve_single_step_display_with_audit(
+                "apr_pipe_97_130",
+                1_100,
+                None,
+                &pipe_ctx,
+                Some(store.as_ref()),
+            )
+            .unwrap();
+        }
+        let pipe_130_req = build_pipeline_approved_command_request(
+            "pipe_97_130",
+            "apr_pipe_97_130",
+            &info.id,
+            Some("pane-pipe-97-apr".to_string()),
+            vec!["sh -c 'exit 130'".to_string()],
+            &apr_registry,
+        )
+        .await
+        .unwrap();
+        let pipe_130_res = supervisor
+            .execute_pipeline_approved_request(
+                &pty,
+                &apr_registry,
+                store.as_ref(),
+                &pipe_ctx,
+                "pipe_97_130",
+                "apr_pipe_97_130",
+                &pipe_130_req,
+                1_200,
+            )
+            .await
+            .unwrap();
+        assert_eq!(pipe_130_res.status, CommandState::Interrupted);
+        assert_eq!(pipe_130_res.exit_code, Some(130));
+        assert_eq!(
+            pipe_130_res.termination_reason,
+            Some(TerminationReason::CancelledByUser)
+        );
+        let rows = query_session(&info.id);
+        assert_eq!(rows.len(), 3);
+        let p130_row = rows
+            .iter()
+            .find(|r| r.id == format!("eng_{}", pipe_130_req.request_id))
+            .unwrap();
+        assert_eq!(p130_row.status, CommandState::Interrupted);
+        assert_eq!(p130_row.exit_code, Some(130));
+        assert_eq!(p130_row.source, ExecutionSource::Pipeline);
+        assert_eq!(p130_row.agent_run_id, None);
+
+        // 4. Agent Approved with un-interrupted exit 130 MUST stay Failed (D-P7-04 preserved)
+        let mut run = AgentRun::new_default("run-97-apr-130", &info.id).unwrap();
+        run.transition(
+            AgentRunState::Planning,
+            RunTransitionReason::PlanningStarted,
+            1_000,
+        )
+        .unwrap();
+        let mut gate = ApprovalGate::new();
+        let plan = make_plan(vec![make_step(
+            1,
+            PlannedStepGate::RequiresApprovalNotExecuted,
+        )]);
+        let mut pm = ManagedTaskPlan::new();
+        pm.adopt_plan(&run, plan).unwrap();
+        pm.apply_planning_transition(&mut run, 1_010).unwrap();
+        {
+            let mut reg = apr_registry.lock().await;
+            gate.submit_step_approval(
+                &run,
+                &pm,
+                &mut reg,
+                store.as_ref(),
+                &ctx,
+                ApprovalSubmissionSpec {
+                    step_index: 1,
+                    approval_id: "apr-97-agent-130".to_string(),
+                    pane_id: None,
+                    workspace_root: Some(ws.path_str()),
+                    cwd: ws.path_str(),
+                    raw_command: "sh -c 'exit 130'".to_string(),
+                    timeout_ms: Some(60_000),
+                },
+                1_020,
+            )
+            .unwrap();
+            reg.approve_single_step_display_with_audit(
+                "apr-97-agent-130",
+                1_030,
+                None,
+                &ctx,
+                Some(store.as_ref()),
+            )
+            .unwrap();
+        }
+        run.transition(
+            AgentRunState::Running,
+            RunTransitionReason::ApprovalsSatisfied {
+                approval_ids: vec!["apr-97-agent-130".to_string()],
+            },
+            1_040,
+        )
+        .unwrap();
+        pty.lock_session_for_run(&info.id, run.run_id())
+            .await
+            .unwrap();
+        let agent_130_req = build_approved_command_request(&run, &gate, &apr_registry, 1)
+            .await
+            .unwrap();
+        let agent_130_res = supervisor
+            .execute_approved_step_request(
+                &pty,
+                &mut run,
+                &gate,
+                &apr_registry,
+                store.as_ref(),
+                &ctx,
+                1,
+                &agent_130_req,
+                1_050,
+            )
+            .await
+            .unwrap();
+        pty.unlock_session_for_run(&info.id, run.run_id())
+            .await
+            .unwrap();
+        assert_eq!(agent_130_res.status, CommandState::Failed);
+        assert_eq!(agent_130_res.exit_code, Some(130));
+        assert_eq!(
+            agent_130_res.termination_reason,
+            Some(TerminationReason::NonZeroExit)
+        );
+        let rows = query_session(&info.id);
+        assert_eq!(rows.len(), 4);
+        let a130_row = rows
+            .iter()
+            .find(|r| r.id == format!("eng_{}", agent_130_req.request_id))
+            .unwrap();
+        assert_eq!(a130_row.status, CommandState::Failed);
+        assert_eq!(a130_row.agent_run_id.as_deref(), Some("run-97-apr-130"));
+
+        // 5. History write failure must NOT fail execution, alter CommandResult, or drop Watchdog.
+        let wd_count_before = wd_events.lock().len();
+        store.debug_set_fail_record_upserts(true);
+        pty.lock_session_for_run(&info.id, "run-97-safe")
+            .await
+            .unwrap();
+        let fail_req = build_agent_safe_command_request(
+            "run-97-safe:2:safe".to_string(),
+            &safe_cmd,
+            &info.id,
+            "run-97-safe",
+            2,
+            ws.path_str(),
+        );
+        let res_after_db_err = supervisor
+            .execute_agent_safe_request(&pty, &safe_cmd, &fail_req, Some(&ws.path_str()))
+            .await
+            .unwrap();
+        pty.unlock_session_for_run(&info.id, "run-97-safe")
+            .await
+            .unwrap();
+        store.debug_set_fail_record_upserts(false);
+
+        assert_eq!(res_after_db_err.status, CommandState::Completed);
+        assert_eq!(res_after_db_err.exit_code, Some(0));
+        assert_eq!(wd_events.lock().len(), wd_count_before + 1);
+        assert_eq!(
+            wd_events.lock().last().unwrap().source_kind,
+            WatchdogEventSourceKind::ExecutionEngine
+        );
+        // Failed insert must not have added a 5th row.
+        assert_eq!(query_session(&info.id).len(), 4);
 
         let _ = pty.close(&info.id).await;
     }
