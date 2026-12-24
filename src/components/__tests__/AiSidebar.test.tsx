@@ -264,6 +264,8 @@ describe('AiSidebar (430px 4-tab Copilot panel)', () => {
     expect(src).toContain('onRequestTextChange={setAgentRunRequestText}');
     expect(src).toContain('stages={pipelineStages}');
     expect(src).toContain('onStagesChange={setPipelineStages}');
+    expect(src).toContain('initialRunState={pipelineRunState}');
+    expect(src).toContain('onRunStateChange={setPipelineRunState}');
     expect(src).toContain("if (e.key === 'Escape')");
   });
 

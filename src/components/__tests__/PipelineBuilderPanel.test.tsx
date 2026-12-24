@@ -1,4 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import fs from 'node:fs';
+import path from 'node:path';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { I18nProvider } from '../../i18n';
 import type { ApprovalDisplayInfo, CommandResult, PipelinePolicyEvaluation } from '../../types';
@@ -377,5 +379,92 @@ describe('Phase 8 Step 8.5/8.8 & Phase 9 Step 9.4: PipelineBuilderPanel', () => 
     );
     expect(awaitingHtml).toContain('承認待ち');
     expect(awaitingHtml).toContain('状態を確認');
+  });
+
+  it('restores awaiting_approval banner and Check Status button across unmount/remount via onRunStateChange', async () => {
+    // 1. Render initial awaiting_approval state in en-US and verify banner + button label.
+    const awaitingState = {
+      ...INITIAL_PIPELINE_RUN_STATE,
+      phase: 'awaiting_approval' as const,
+      pipelineRunId: 'pipe_remount_1',
+      approvalId: 'apr_pipe_remount_1_0',
+      evaluation: makeEval('AgentReview', 'cat Cargo.toml | awk \'/name/\' | wc -l', 'review'),
+    };
+    const initialAwaitingHtml = renderToStaticMarkup(
+      <I18nProvider language="en-US">
+        <PipelineBuilderPanel initialRunState={awaitingState} onRunStateChange={vi.fn()} />
+      </I18nProvider>
+    );
+    expect(initialAwaitingHtml).toContain('data-testid="pipeline-status-awaiting_approval"');
+    expect(initialAwaitingHtml).toContain('Check Status');
+
+    // 2. Simulate run flow advancing to awaiting_approval, notifying parent, unmounting, and remounting.
+    let persisted = INITIAL_PIPELINE_RUN_STATE;
+    const onRunStateChange = vi.fn((next: typeof INITIAL_PIPELINE_RUN_STATE) => {
+      persisted = next;
+    });
+    const api = makeMockApi({
+      pipelineEvaluate: vi.fn(async () =>
+        makeEval('AgentReview', 'cat app.log | wc -l', 'needs approval')
+      ),
+      agentListApprovalItems: vi.fn(async () => ({
+        items: [makeApprovalItem('approved_not_executed')],
+      })),
+    });
+    const stages = [
+      { id: '1', command: 'cat app.log' },
+      { id: '2', command: 'wc -l' },
+    ];
+
+    const nextAwaiting = await runPipelineAction({
+      current: persisted,
+      stages,
+      sessionId: 'sess-1',
+      paneId: 'pane-1',
+      api,
+    });
+    onRunStateChange(nextAwaiting);
+    expect(onRunStateChange).toHaveBeenCalledWith(
+      expect.objectContaining({
+        phase: 'awaiting_approval',
+        pipelineRunId: 'pipe_rev_1',
+      })
+    );
+
+    // Remount with parent-persisted state (simulates switching Agent -> Pipeline tab).
+    const remountedHtml = renderToStaticMarkup(
+      <I18nProvider language="en-US">
+        <PipelineBuilderPanel initialRunState={persisted} onRunStateChange={onRunStateChange} />
+      </I18nProvider>
+    );
+    expect(remountedHtml).toContain('data-testid="pipeline-status-awaiting_approval"');
+    expect(remountedHtml).toContain('Check Status');
+
+    // Advance after approval to approved_ready and confirm remounted UI shows Run Approved Pipeline.
+    const nextReady = await runPipelineAction({
+      current: persisted,
+      stages,
+      sessionId: 'sess-1',
+      paneId: 'pane-1',
+      api,
+    });
+    onRunStateChange(nextReady);
+    const readyHtml = renderToStaticMarkup(
+      <I18nProvider language="en-US">
+        <PipelineBuilderPanel initialRunState={persisted} onRunStateChange={onRunStateChange} />
+      </I18nProvider>
+    );
+    expect(readyHtml).toContain('data-testid="pipeline-status-approved_ready"');
+    expect(readyHtml).toContain('Run Approved Pipeline');
+
+    // 3. Verify component notifies on every runState change via useEffect and does not re-seed on initialRunState updates.
+    const panelSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/components/PipelineBuilderPanel.tsx'),
+      'utf8'
+    );
+    expect(panelSrc).toContain('onRunStateChange?: (state: PipelineRunState) => void;');
+    expect(panelSrc).toContain('onRunStateChangeRef.current?.(runState);');
+    expect(panelSrc).toContain('}, [runState]);');
+    expect(panelSrc).toContain('() => initialRunState ?? INITIAL_PIPELINE_RUN_STATE');
   });
 });

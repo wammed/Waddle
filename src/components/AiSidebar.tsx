@@ -31,7 +31,9 @@ import { AgentApprovalPanel } from './AgentApprovalPanel';
 import { AgentRunPanel } from './AgentRunPanel';
 import {
   DEFAULT_PIPELINE_STAGES,
+  INITIAL_PIPELINE_RUN_STATE,
   PipelineBuilderPanel,
+  type PipelineRunState,
   type PipelineStage,
 } from './PipelineBuilderPanel';
 import type { AgentRunSnapshot } from '../services/tauriApi';
@@ -154,6 +156,8 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({
   );
   const [agentRunRequestText, setAgentRunRequestText] = useState('');
   const [pipelineStages, setPipelineStages] = useState<PipelineStage[]>(DEFAULT_PIPELINE_STAGES);
+  const [pipelineRunState, setPipelineRunState] =
+    useState<PipelineRunState>(INITIAL_PIPELINE_RUN_STATE);
   const chatBottomRef = useRef<HTMLDivElement>(null);
   const chatTextareaRef = useRef<HTMLTextAreaElement>(null);
   const lastAppliedModeSeqRef = useRef<number>(0);
@@ -856,6 +860,8 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({
           onStagesChange={setPipelineStages}
           activeSessionId={activeSessionId}
           activePaneId={activePaneId}
+          initialRunState={pipelineRunState}
+          onRunStateChange={setPipelineRunState}
         />
       )}
 

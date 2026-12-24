@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Plus,
   Trash2,
@@ -99,6 +99,7 @@ export interface PipelineBuilderPanelProps {
   activeSessionId?: string;
   activePaneId?: string;
   initialRunState?: PipelineRunState;
+  onRunStateChange?: (state: PipelineRunState) => void;
 }
 
 export const DEFAULT_PIPELINE_STAGES: PipelineStage[] = [
@@ -475,6 +476,7 @@ export const PipelineBuilderPanel: React.FC<PipelineBuilderPanelProps> = ({
   activeSessionId,
   activePaneId,
   initialRunState,
+  onRunStateChange,
 }) => {
   const { language, t } = useI18n();
   const isJa = language === 'ja';
@@ -484,6 +486,16 @@ export const PipelineBuilderPanel: React.FC<PipelineBuilderPanelProps> = ({
   const [runState, setRunState] = useState<PipelineRunState>(
     () => initialRunState ?? INITIAL_PIPELINE_RUN_STATE
   );
+  const onRunStateChangeRef = useRef(onRunStateChange);
+  onRunStateChangeRef.current = onRunStateChange;
+  const didMountRunStateRef = useRef(false);
+  useEffect(() => {
+    if (!didMountRunStateRef.current) {
+      didMountRunStateRef.current = true;
+      return;
+    }
+    onRunStateChangeRef.current?.(runState);
+  }, [runState]);
   const stages = controlledStages ?? internalStages;
   // Reset any pending run/approval state whenever stages change to prevent approval drift.
   const updateStages = (
