@@ -14,9 +14,12 @@ import type { TerminalContext } from '../../types';
 import {
   AGENT_RUN_POLL_INTERVAL_MS,
   AgentRunPanel,
+  buildAgentRunExportDefaultPath,
+  buildAgentRunExportMarkdown,
   buildAgentRunStartRequest,
   buildAgentRunSummaryPrompt,
   cancelAgentRunFlow,
+  exportAgentRunResultFlow,
   formatStepGate,
   formatTerminalReason,
   getAgentRunDisplayState,
@@ -482,5 +485,166 @@ describe('Phase 8 Step 8.3: AgentRunPanel & lifecycle helpers', () => {
 
     // After completion
     expect(getAgentRunDisplayState(false, nextSnap)).toBe('snapshot');
+  });
+
+  it('exports Markdown for completed runs with optional summary and escapes inner fences', () => {
+    expect(buildAgentRunExportDefaultPath('run_abc', '/home/user/repo')).toBe(
+      '/home/user/repo/agent-run-run_abc.md'
+    );
+    expect(buildAgentRunExportDefaultPath('run_abc', '/home/user/repo/')).toBe(
+      '/home/user/repo/agent-run-run_abc.md'
+    );
+    expect(buildAgentRunExportDefaultPath('run_abc', '')).toBe('agent-run-run_abc.md');
+
+    const completedSnap = makeSnapshot({
+      run_id: 'run_done_1',
+      state: 'completed',
+      goal_summary: 'Check git status',
+      terminal_reason: { reason: 'normal_completion' },
+      terminal_error: null,
+      steps: [
+        {
+          step_index: 1,
+          objective: 'Run git status',
+          gate: 'allowed_agent_safe',
+          command_state: 'completed',
+          exit_code: 0,
+          output_masked: '```txt\nnothing to commit\n```',
+        },
+      ],
+    });
+
+    const mdWithoutSummary = buildAgentRunExportMarkdown(completedSnap, 'fallback');
+    expect(mdWithoutSummary).toContain('# Agent Run Result: run_done_1');
+    expect(mdWithoutSummary).toContain('`run_done_1`');
+    expect(mdWithoutSummary).toContain('`completed`');
+    expect(mdWithoutSummary).toContain('Check git status');
+    expect(mdWithoutSummary).toContain('normal_completion');
+    expect(mdWithoutSummary).toContain('Step #1 [AgentSafe] completed (exit=0)');
+    expect(mdWithoutSummary).toContain('````\n```txt\nnothing to commit\n```\n````');
+    expect(mdWithoutSummary).not.toContain('## Summary');
+
+    const mdWithSummary = buildAgentRunExportMarkdown(
+      completedSnap,
+      'fallback',
+      'All checks passed cleanly.'
+    );
+    expect(mdWithSummary).toContain('## Summary\n\nAll checks passed cleanly.');
+  });
+
+  it('exports full error details and failed step outputs for failed runs', () => {
+    const failedSnap = makeSnapshot({
+      run_id: 'run_fail_1',
+      state: 'failed',
+      goal_summary: 'Build project',
+      terminal_reason: {
+        reason: 'execution_error',
+        detail: 'MalformedModelOutput: missing field [finish_reason=length: output may have been truncated]',
+      },
+      terminal_error:
+        'Model output structure could not be restored: missing field [finish_reason=length: output may have been truncated]',
+      steps: [
+        {
+          step_index: 1,
+          objective: 'Run cargo build',
+          gate: 'requires_approval_not_executed',
+          command_state: 'failed',
+          exit_code: 101,
+          output_masked: 'error[E0308]: mismatched types [REDACTED]',
+        },
+      ],
+    });
+
+    const md = buildAgentRunExportMarkdown(failedSnap, 'fallback');
+    expect(md).toContain('`failed`');
+    expect(md).toContain('execution_error');
+    expect(md).toContain('[finish_reason=length: output may have been truncated]');
+    expect(md).toContain('## Error Details');
+    expect(md).toContain('Model output structure could not be restored: missing field');
+    expect(md).toContain('### Failed Step Outputs');
+    expect(md).toContain('Step #1 (failed, exit=101)');
+    expect(md).toContain('error[E0308]: mismatched types [REDACTED]');
+    expect(md).toContain('Step #1 [AgentReview] failed (exit=101)');
+
+    // Nested Timeout reason (approval_expired) preserves nested detail even when terminal_error is null
+    const expiredSnap = makeSnapshot({
+      run_id: 'run_exp_1',
+      state: 'failed',
+      terminal_reason: {
+        reason: 'timeout',
+        kind: {
+          timeout_kind: 'approval_expired',
+          approval_id: 'apr_42',
+          step_index: 2,
+        },
+      },
+      terminal_error: null,
+      steps: [],
+    });
+    const expiredMd = buildAgentRunExportMarkdown(expiredSnap, 'fallback');
+    expect(expiredMd).toContain('timeout [approval_expired (approval_id=apr_42, step_index=2)]');
+    expect(expiredMd).toContain('## Error Details');
+    expect(expiredMd).toContain('"approval_id": "apr_42"');
+  });
+
+  it('shows export button only on terminal runs and handles dialog cancel, success, and write error', async () => {
+    const runningHtml = renderToStaticMarkup(
+      <I18nProvider language="en-US">
+        <AgentRunPanel
+          cwd={baseContext.cwd}
+          context={baseContext}
+          initialSnapshot={makeSnapshot({ state: 'running', driving: true })}
+        />
+      </I18nProvider>
+    );
+    expect(runningHtml).not.toContain('agent-run-export-btn');
+
+    const completedHtmlJa = renderToStaticMarkup(
+      <I18nProvider language="ja">
+        <AgentRunPanel
+          cwd={baseContext.cwd}
+          context={baseContext}
+          initialSnapshot={makeSnapshot({ state: 'completed', driving: false })}
+        />
+      </I18nProvider>
+    );
+    expect(completedHtmlJa).toContain('agent-run-export-btn');
+    expect(completedHtmlJa).toContain('結果をファイルに保存');
+
+    const snap = makeSnapshot({ run_id: 'run_exp_flow', state: 'completed', driving: false });
+
+    // Cancel: returns null, never calls writeFile
+    const writeCancel = vi.fn();
+    const cancelRes = await exportAgentRunResultFlow(snap, 'req', '/tmp/ws', '', {
+      saveDialog: vi.fn().mockResolvedValue(null),
+      writeFile: writeCancel,
+    });
+    expect(cancelRes).toBeNull();
+    expect(writeCancel).not.toHaveBeenCalled();
+
+    // Success: calls saveDialog with expected defaultPath & md filter, writes via writeFile
+    const saveOk = vi.fn().mockResolvedValue('/tmp/ws/custom.md');
+    const writeOk = vi.fn().mockResolvedValue(undefined);
+    const okRes = await exportAgentRunResultFlow(snap, 'req', '/tmp/ws', 'Nice summary', {
+      saveDialog: saveOk,
+      writeFile: writeOk,
+    });
+    expect(okRes).toBe('/tmp/ws/custom.md');
+    expect(saveOk).toHaveBeenCalledWith({
+      defaultPath: '/tmp/ws/agent-run-run_exp_flow.md',
+      filters: [{ name: 'Markdown', extensions: ['md'] }],
+    });
+    expect(writeOk).toHaveBeenCalledTimes(1);
+    expect(writeOk.mock.calls[0][0]).toBe('/tmp/ws/custom.md');
+    expect(writeOk.mock.calls[0][1]).toContain('## Summary\n\nNice summary');
+
+    // Write error: propagates (never swallowed)
+    const writeFail = vi.fn().mockRejectedValue(new Error('EACCES: restricted'));
+    await expect(
+      exportAgentRunResultFlow(snap, 'req', '/tmp/ws', '', {
+        saveDialog: vi.fn().mockResolvedValue('/etc/blocked.md'),
+        writeFile: writeFail,
+      })
+    ).rejects.toThrow('EACCES: restricted');
   });
 });

@@ -1,9 +1,11 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
+import { save } from '@tauri-apps/plugin-dialog';
 import {
   AlertTriangle,
   ChevronDown,
   ChevronRight,
+  Download,
   FileCode,
   Loader2,
   Lock,
@@ -126,6 +128,157 @@ export function formatTerminalReason(reason: Record<string, unknown> | null): st
     return `${header}: ${reason.detail.trim()}`;
   }
   return header;
+}
+
+export function formatDetailedTerminalReason(reason: Record<string, unknown> | null): string | null {
+  if (!reason) return null;
+  const base = formatTerminalReason(reason);
+  const kindObj =
+    reason.kind && typeof reason.kind === 'object' && !Array.isArray(reason.kind)
+      ? (reason.kind as Record<string, unknown>)
+      : null;
+  if (!kindObj) {
+    return base;
+  }
+  const kindTag =
+    typeof kindObj.timeout_kind === 'string'
+      ? kindObj.timeout_kind
+      : typeof kindObj.limit === 'string'
+        ? kindObj.limit
+        : typeof kindObj.inconsistency === 'string'
+          ? kindObj.inconsistency
+          : null;
+  const details = Object.entries(kindObj)
+    .filter(([k]) => k !== 'timeout_kind' && k !== 'limit' && k !== 'inconsistency')
+    .map(([k, v]) => `${k}=${typeof v === 'string' ? v : JSON.stringify(v)}`)
+    .join(', ');
+  const suffix = kindTag
+    ? details
+      ? `${kindTag} (${details})`
+      : kindTag
+    : JSON.stringify(kindObj);
+  return base ? `${base} [${suffix}]` : suffix;
+}
+
+function wrapMarkdownCodeBlock(content: string): string {
+  const matches = content.match(/`+/g);
+  const maxRun = matches ? Math.max(...matches.map((m) => m.length)) : 0;
+  const fence = '`'.repeat(Math.max(3, maxRun + 1));
+  return `${fence}\n${content}\n${fence}`;
+}
+
+export function buildAgentRunExportDefaultPath(runId: string, cwd?: string): string {
+  const fileName = `agent-run-${runId}.md`;
+  const trimmedCwd = cwd?.trim();
+  if (!trimmedCwd) {
+    return fileName;
+  }
+  const normalized = trimmedCwd.replace(/\/+$/, '');
+  return normalized ? `${normalized}/${fileName}` : `/${fileName}`;
+}
+
+export function buildAgentRunExportMarkdown(
+  snapshot: AgentRunSnapshot,
+  fallbackRequest: string,
+  summaryText?: string
+): string {
+  const goal = snapshot.goal_summary || fallbackRequest || '(not specified)';
+  const reasonText = formatDetailedTerminalReason(snapshot.terminal_reason) ?? 'none';
+  const lines: string[] = [
+    `# Agent Run Result: ${snapshot.run_id}`,
+    '',
+    `- **run_id**: \`${snapshot.run_id}\``,
+    `- **state**: \`${snapshot.state}\``,
+    `- **goal**: ${goal}`,
+    `- **terminal_reason**: ${reasonText}`,
+  ];
+
+  if (snapshot.state === 'failed' || snapshot.terminal_error) {
+    lines.push('', '## Error Details', '');
+    if (snapshot.terminal_error && snapshot.terminal_error.trim()) {
+      lines.push(snapshot.terminal_error.trim());
+    } else if (snapshot.terminal_reason) {
+      lines.push(`- **reason**: ${reasonText}`);
+      lines.push(wrapMarkdownCodeBlock(JSON.stringify(snapshot.terminal_reason, null, 2)));
+    } else {
+      lines.push('(no error detail recorded in snapshot)');
+    }
+
+    const failedSteps = snapshot.steps.filter(
+      (s) =>
+        s.command_state === 'failed' ||
+        s.command_state === 'interrupted' ||
+        s.command_state === 'unknown' ||
+        (s.exit_code !== null && s.exit_code !== 0)
+    );
+    if (failedSteps.length > 0) {
+      lines.push('', '### Failed Step Outputs', '');
+      for (const s of failedSteps) {
+        const exitStr = s.exit_code === null ? 'n/a' : String(s.exit_code);
+        lines.push(`#### Step #${s.step_index} (${s.command_state}, exit=${exitStr})`);
+        lines.push('');
+        if (s.output_masked && s.output_masked.length > 0) {
+          lines.push(wrapMarkdownCodeBlock(s.output_masked));
+        } else {
+          lines.push('(no masked output captured)');
+        }
+        lines.push('');
+      }
+      while (lines[lines.length - 1] === '') lines.pop();
+    }
+  }
+
+  lines.push('', '## Steps', '');
+  if (snapshot.steps.length === 0) {
+    lines.push('(no planned steps)');
+  } else {
+    for (const s of snapshot.steps) {
+      const gateLabel = formatStepGate(s.gate).label;
+      const exitStr = s.exit_code === null ? 'n/a' : String(s.exit_code);
+      lines.push(`### Step #${s.step_index} [${gateLabel}] ${s.command_state} (exit=${exitStr})`);
+      lines.push('');
+      lines.push(s.objective);
+      lines.push('');
+      if (s.output_masked && s.output_masked.length > 0) {
+        lines.push(wrapMarkdownCodeBlock(s.output_masked));
+      } else {
+        lines.push('(no masked output captured)');
+      }
+      lines.push('');
+    }
+    while (lines[lines.length - 1] === '') lines.pop();
+  }
+
+  const trimmedSummary = summaryText?.trim();
+  if (trimmedSummary) {
+    lines.push('', '## Summary', '', trimmedSummary);
+  }
+
+  return `${lines.join('\n')}\n`;
+}
+
+export async function exportAgentRunResultFlow(
+  snapshot: AgentRunSnapshot,
+  fallbackRequest: string,
+  cwd: string,
+  summaryText: string,
+  deps: {
+    saveDialog?: typeof save;
+    writeFile?: (path: string, content: string) => Promise<void>;
+  } = {}
+): Promise<string | null> {
+  const saveFn = deps.saveDialog ?? save;
+  const writeFn = deps.writeFile ?? TauriApi.writeFile;
+  const selectedPath = await saveFn({
+    defaultPath: buildAgentRunExportDefaultPath(snapshot.run_id, cwd),
+    filters: [{ name: 'Markdown', extensions: ['md'] }],
+  });
+  if (!selectedPath) {
+    return null;
+  }
+  const markdown = buildAgentRunExportMarkdown(snapshot, fallbackRequest, summaryText);
+  await writeFn(selectedPath, markdown);
+  return selectedPath;
 }
 
 export function buildAgentRunStartRequest(
@@ -360,6 +513,9 @@ export const AgentRunPanel: React.FC<AgentRunPanelProps> = ({
   const [summaryText, setSummaryText] = useState('');
   const [summaryError, setSummaryError] = useState<string | null>(null);
   const [isSummarizing, setIsSummarizing] = useState(false);
+  const [isExporting, setIsExporting] = useState(false);
+  const [exportSavedPath, setExportSavedPath] = useState<string | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
 
   const isStartingRef = useRef(false);
   const activeRunIdRef = useRef<string | null>(initialSnapshot?.run_id ?? null);
@@ -470,6 +626,8 @@ export const AgentRunPanel: React.FC<AgentRunPanelProps> = ({
     setSummaryText('');
     setSummaryError(null);
     setIsSummarizing(false);
+    setExportSavedPath(null);
+    setExportError(null);
     activeRunIdRef.current = null;
     setExpandedSteps({});
     updateSnapshot(null);
@@ -564,6 +722,34 @@ export const AgentRunPanel: React.FC<AgentRunPanelProps> = ({
       summaryCleanupRef.current = cleanup;
     } else {
       cleanup();
+    }
+  };
+
+  const handleExport = async () => {
+    if (!snapshot || !isAgentRunTerminalState(snapshot.state) || isExporting) return;
+    const runId = snapshot.run_id;
+    setIsExporting(true);
+    setExportSavedPath(null);
+    setExportError(null);
+    try {
+      const savedPath = await exportAgentRunResultFlow(
+        snapshot,
+        submittedRequest,
+        cwd,
+        summaryText
+      );
+      if (!mountedRef.current || activeRunIdRef.current !== runId) return;
+      if (savedPath) {
+        setExportSavedPath(savedPath);
+      }
+    } catch (err: unknown) {
+      if (!mountedRef.current || activeRunIdRef.current !== runId) return;
+      const detail = err instanceof Error ? err.message : String(err);
+      setExportError(`${r.exportFailed} ${detail}`);
+    } finally {
+      if (mountedRef.current) {
+        setIsExporting(false);
+      }
     }
   };
 
@@ -879,7 +1065,42 @@ export const AgentRunPanel: React.FC<AgentRunPanelProps> = ({
                   )}
                   <span>{isSummarizing ? r.summarizingBtn : r.summarizeBtn}</span>
                 </button>
+                <button
+                  type="button"
+                  className="history-action-btn"
+                  data-testid="agent-run-export-btn"
+                  disabled={isExporting}
+                  onClick={() => void handleExport()}
+                >
+                  {isExporting ? (
+                    <Loader2 size={12} className="animate-spin" />
+                  ) : (
+                    <Download size={12} />
+                  )}
+                  <span>{isExporting ? r.exportingBtn : r.exportBtn}</span>
+                </button>
               </div>
+
+              {exportSavedPath && (
+                <div
+                  className="history-status-notice success"
+                  role="status"
+                  data-testid="agent-run-export-success"
+                >
+                  <span>{r.exportSaved(exportSavedPath)}</span>
+                </div>
+              )}
+
+              {exportError && (
+                <div
+                  className="history-status-notice error"
+                  role="alert"
+                  data-testid="agent-run-export-error"
+                >
+                  <AlertTriangle size={13} />
+                  <span>{exportError}</span>
+                </div>
+              )}
 
               {(summaryText || summaryError) && (
                 <div className="agent-run-summary-box" data-testid="agent-run-summary-box">

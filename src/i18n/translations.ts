@@ -259,6 +259,10 @@ export interface Translations {
       summaryTitle: string;
       summaryAuxiliaryNote: string;
       summaryFailed: string;
+      exportBtn: string;
+      exportingBtn: string;
+      exportSaved: (path: string) => string;
+      exportFailed: string;
       stateLabels: {
         created: string;
         planning: string;
@@ -855,6 +859,10 @@ export const translations: Record<Language, Translations> = {
         summaryTitle: 'Natural-Language Summary',
         summaryAuxiliaryNote: 'Auxiliary view only — the structured snapshot above is authoritative.',
         summaryFailed: 'Failed to generate auxiliary summary.',
+        exportBtn: 'Save Result to File',
+        exportingBtn: 'Saving...',
+        exportSaved: (path: string) => `Saved to: ${path}`,
+        exportFailed: 'Failed to save result file.',
         stateLabels: {
           created: 'Created',
           planning: 'Planning',
@@ -1467,6 +1475,10 @@ export const translations: Record<Language, Translations> = {
         summaryTitle: 'Natural-Language Summary',
         summaryAuxiliaryNote: 'Auxiliary view only — the structured snapshot above is authoritative.',
         summaryFailed: 'Failed to generate auxiliary summary.',
+        exportBtn: 'Save Result to File',
+        exportingBtn: 'Saving...',
+        exportSaved: (path: string) => `Saved to: ${path}`,
+        exportFailed: 'Failed to save result file.',
         stateLabels: {
           created: 'Created',
           planning: 'Planning',
@@ -2079,6 +2091,10 @@ export const translations: Record<Language, Translations> = {
         summaryTitle: '自然言語要約（補助表示）',
         summaryAuxiliaryNote: '補助表示のみ — 上部の構造化スナップショットが正本です。',
         summaryFailed: '補助要約の生成に失敗しました。',
+        exportBtn: '結果をファイルに保存',
+        exportingBtn: '保存中...',
+        exportSaved: (path: string) => `保存しました: ${path}`,
+        exportFailed: '結果ファイルの保存に失敗しました。',
         stateLabels: {
           created: '作成済み',
           planning: '計画中',
