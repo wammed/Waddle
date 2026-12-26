@@ -255,6 +255,7 @@ export interface HistoryPanelTabProps {
   onDiagnoseRecord?: (record: ExecutionRecord) => void;
   onOpenFile?: (filePath: string, line?: number) => void;
   initialSubView?: HistorySubView;
+  initialRecords?: ExecutionRecord[];
   initialAuditEntries?: AgentAuditEntry[];
   initialWatchdogEntries?: WatchdogAuditEntry[];
 }
@@ -389,6 +390,7 @@ export const HistoryPanelTab: React.FC<HistoryPanelTabProps> = ({
   onDiagnoseRecord,
   onOpenFile,
   initialSubView = 'commands',
+  initialRecords,
   initialAuditEntries,
   initialWatchdogEntries,
 }) => {
@@ -402,10 +404,20 @@ export const HistoryPanelTab: React.FC<HistoryPanelTabProps> = ({
   const [sessionFilter, setSessionFilter] = useState<string>('all');
   const [page, setPage] = useState(0);
 
-  const [records, setRecords] = useState<ExecutionRecord[]>([]);
-  const [totalCount, setTotalCount] = useState(0);
+  const [records, setRecords] = useState<ExecutionRecord[]>(initialRecords ?? []);
+  const [totalCount, setTotalCount] = useState(initialRecords?.length ?? 0);
   const [hasMore, setHasMore] = useState(false);
-  const [knownSessions, setKnownSessions] = useState<string[]>([]);
+  const [knownSessions, setKnownSessions] = useState<string[]>(() => {
+    const next = new Set<string>();
+    if (activeSessionId) next.add(activeSessionId);
+    if (initialRecords) {
+      for (const r of initialRecords) {
+        if (r.session_id) next.add(r.session_id);
+      }
+    }
+    return Array.from(next);
+  });
+  const skipInitialCommandLoadRef = useRef(initialRecords !== undefined);
 
   const [auditEntries, setAuditEntries] = useState<AgentAuditEntry[]>(
     initialAuditEntries ?? []
@@ -517,8 +529,12 @@ export const HistoryPanelTab: React.FC<HistoryPanelTabProps> = ({
   }, [subView, loadCommandHistory, loadAuditLog, loadWatchdogAuditLog]);
 
   useEffect(() => {
+    if (subView === 'commands' && skipInitialCommandLoadRef.current) {
+      skipInitialCommandLoadRef.current = false;
+      return;
+    }
     refreshActiveView();
-  }, [refreshActiveView]);
+  }, [subView, refreshActiveView]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
