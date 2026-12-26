@@ -2,7 +2,7 @@ use crate::agent::context::{
     assemble_agent_context, resolve_model_context_info_or_fallback, AgentContextInput,
     AgentStepLogContext, AgentStepSummaryContext, DEFAULT_AGENT_SAFETY_POLICY_PROMPT,
 };
-use crate::agent::request_analysis::RequestAnalysisResult;
+use crate::agent::request_analysis::{RequestAnalysisResult, RequestIntent};
 use crate::agent::types::{
     evaluate_phase4_command_gate, AgentModelRouting, AgentSafeCommand, EvaluatedAgentCommand,
     ModelTarget, OrchestratorStage, Phase4ExecutionGate, SubagentInput, SubagentRole,
@@ -14,7 +14,7 @@ use crate::ai_backend::capabilities::{
 };
 use crate::ai_backend::error::{AiBackendError, AiResult};
 use crate::ai_backend::types::{BackendCapabilities, ChatCompletionRequest, ResponseFormat};
-use crate::ai_backend::{AiBackend, CapabilityRegistry};
+use crate::ai_backend::{AiBackend, CapabilityRegistry, MODEL_SWITCH_HINT};
 use crate::history_store::AiHistoryContext;
 use crate::secret_masker::mask_all;
 use serde::{Deserialize, Serialize};
@@ -384,6 +384,75 @@ pub fn task_plan_json_schema() -> serde_json::Value {
     })
 }
 
+const MAX_ANALYSIS_SUMMARY_CHARS: usize = 240;
+const MAX_MISSING_ITEM_CHARS: usize = 80;
+const MAX_MISSING_ITEMS_SHOWN: usize = 8;
+
+fn truncate_chars_with_ellipsis(input: &str, max_chars: usize) -> String {
+    let mut chars = input.chars();
+    let collected: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{collected}...")
+    } else {
+        collected
+    }
+}
+
+fn format_request_intent(intent: RequestIntent) -> &'static str {
+    match intent {
+        RequestIntent::Investigate => "investigate",
+        RequestIntent::Analyze => "analyze",
+        RequestIntent::ExecuteTask => "execute_task",
+        RequestIntent::Review => "review",
+        RequestIntent::DirectAnswer => "direct_answer",
+        RequestIntent::ClarificationNeeded => "clarification_needed",
+    }
+}
+
+fn format_missing_information(items: &[String]) -> String {
+    if items.is_empty() {
+        return "(none)".to_string();
+    }
+    let mut formatted: Vec<String> = items
+        .iter()
+        .take(MAX_MISSING_ITEMS_SHOWN)
+        .map(|item| {
+            format!(
+                "\"{}\"",
+                truncate_chars_with_ellipsis(item, MAX_MISSING_ITEM_CHARS)
+            )
+        })
+        .collect();
+    if items.len() > MAX_MISSING_ITEMS_SHOWN {
+        formatted.push(format!(
+            "... (+{} more)",
+            items.len() - MAX_MISSING_ITEMS_SHOWN
+        ));
+    }
+    formatted.join(", ")
+}
+
+fn format_non_plannable_analysis_reason(analysis: &RequestAnalysisResult) -> String {
+    let out = &analysis.analysis;
+    let summary = truncate_chars_with_ellipsis(&out.summary, MAX_ANALYSIS_SUMMARY_CHARS);
+    let missing = format_missing_information(&out.extracted_entities.missing_information);
+
+    if out.intent == RequestIntent::ClarificationNeeded {
+        format!(
+            "request analysis indicates clarification is required before planning. \
+             Model summary: \"{summary}\" Missing information: {missing}"
+        )
+    } else {
+        let intent_str = format_request_intent(out.intent);
+        let can_proceed = out.can_proceed_to_planning;
+        format!(
+            "request analysis did not approve proceeding to planning \
+             (intent: {intent_str}, can_proceed_to_planning: {can_proceed}). \
+             Model summary: \"{summary}\" Missing information: {missing} — {MODEL_SWITCH_HINT}"
+        )
+    }
+}
+
 /// Creates a structured multi-step `TaskPlan` from Step 4.1 `RequestAnalysisResult` (§7.1, §7.3, §19):
 /// - Rejects non-plannable requests (`ClarificationNeeded` / empty request) and invalid step limits (0 or > hard cap)
 /// - Applies Decision 2 context entry point (5 metadata + 2 outputs, 2 raw steps, 65% / 8192 token budget)
@@ -404,8 +473,7 @@ pub async fn create_task_plan(
     }
     if !input.analysis.can_proceed_to_task_planning() {
         return Err(AiBackendError::InvalidRequest {
-            reason: "request analysis indicates clarification is required before planning"
-                .to_string(),
+            reason: format_non_plannable_analysis_reason(&input.analysis),
         });
     }
     if input.max_steps_per_run == 0 || input.max_steps_per_run > MAX_CONFIGURABLE_STEPS_PER_RUN {

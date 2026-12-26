@@ -32,6 +32,10 @@ pub struct AiBackendStatusPayload {
     pub legacy_localhost_detected: bool,
 }
 
+/// Hint appended to model-output failures (never to policy/auth/backend/clarification errors).
+pub const MODEL_SWITCH_HINT: &str =
+    "This model's response could not be processed. Trying a different model may succeed.";
+
 /// Maps internal `AiBackendError` to a sanitized, user-facing diagnostic without raw HTTP bodies.
 pub fn to_user_error(err: &AiBackendError) -> AiBackendErrorInfo {
     let (code, raw_message, retryable) = match err {
@@ -101,7 +105,7 @@ pub fn to_user_error(err: &AiBackendError) -> AiBackendErrorInfo {
         ),
         AiBackendError::MalformedModelOutput { reason, .. } => (
             "malformed_model_output",
-            format!("Model output structure could not be restored: {reason}"),
+            format!("Model output structure could not be restored: {reason} {MODEL_SWITCH_HINT}"),
             false,
         ),
         AiBackendError::Cancelled => ("cancelled", "Request was cancelled.".to_string(), false),
@@ -404,6 +408,21 @@ mod tests {
         let ui_err = to_user_error(&malformed);
         assert_eq!(ui_err.code, "malformed_model_output");
         assert!(!ui_err.message.contains("sk-proj-"));
+        assert!(ui_err.message.contains(MODEL_SWITCH_HINT));
+
+        let invalid_req = AiBackendError::InvalidRequest {
+            reason: "empty user request".to_string(),
+        };
+        let ui_invalid = to_user_error(&invalid_req);
+        assert_eq!(ui_invalid.code, "invalid_request");
+        assert_eq!(ui_invalid.message, "Invalid request: empty user request");
+        assert!(!ui_invalid.message.contains(MODEL_SWITCH_HINT));
+
+        let cancelled = AiBackendError::Cancelled;
+        let ui_cancelled = to_user_error(&cancelled);
+        assert_eq!(ui_cancelled.code, "cancelled");
+        assert_eq!(ui_cancelled.message, "Request was cancelled.");
+        assert!(!ui_cancelled.message.contains(MODEL_SWITCH_HINT));
 
         let http_err = AiBackendError::HttpError {
             status: 500,
@@ -412,7 +431,9 @@ mod tests {
         let ui_http = to_user_error(&http_err);
         assert_eq!(ui_http.code, "http_error");
         assert!(ui_http.retryable);
+        assert_eq!(ui_http.message, "Backend returned HTTP 500.");
         assert!(!ui_http.message.contains("Ollama internal server error"));
+        assert!(!ui_http.message.contains(MODEL_SWITCH_HINT));
 
         let timeout_err = AiBackendError::Timeout {
             phase: "request_send".to_string(),

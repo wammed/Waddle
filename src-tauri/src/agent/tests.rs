@@ -932,15 +932,76 @@ async fn test_task_planner_text_fallback_and_fails_closed_on_malformed_plan() {
     }
 
     // 3. ClarificationNeeded analysis is rejected before calling backend
-    let clarify_analysis =
+    let mut clarify_analysis =
         sample_request_analysis_result(RequestIntent::ClarificationNeeded, false);
+    clarify_analysis.analysis.summary = "Need target file and output format".to_string();
+    clarify_analysis
+        .analysis
+        .extracted_entities
+        .missing_information = vec!["対象ファイル".to_string(), "出力形式".to_string()];
     let clarify_input =
         TaskPlannerInput::from_analysis("Unclear request", clarify_analysis, "sess-clarify");
     let no_call_backend = MockAgentBackend::new(caps_structured_supported(), vec![]);
     let clarify_err = create_task_plan(&no_call_backend, &registry, &routing, &clarify_input)
         .await
         .expect_err("non-plannable analysis must not call planner backend");
-    assert!(matches!(clarify_err, AiBackendError::InvalidRequest { .. }));
+    match clarify_err {
+        AiBackendError::InvalidRequest { reason } => {
+            assert!(reason.contains("clarification is required"));
+            assert!(reason.contains("Need target file and output format"));
+            assert!(reason.contains("\"対象ファイル\""));
+            assert!(reason.contains("\"出力形式\""));
+            assert!(!reason.contains(crate::ai_backend::MODEL_SWITCH_HINT));
+        }
+        other => panic!("expected InvalidRequest, got {other:?}"),
+    }
+    assert!(no_call_backend.captured_requests().is_empty());
+
+    // Non-clarification refusal (e.g., execute_task + can_proceed_to_planning=false + ["none"])
+    // must NOT say "clarification", must quote the model's fields verbatim, and must include MODEL_SWITCH_HINT.
+    let mut blocked_analysis = sample_request_analysis_result(RequestIntent::ExecuteTask, false);
+    blocked_analysis.analysis.summary = "Run cargo check in workspace".to_string();
+    blocked_analysis
+        .analysis
+        .extracted_entities
+        .missing_information = vec!["none".to_string()];
+    let blocked_input =
+        TaskPlannerInput::from_analysis("Run cargo check", blocked_analysis, "sess-non-clarify");
+    let blocked_err = create_task_plan(&no_call_backend, &registry, &routing, &blocked_input)
+        .await
+        .expect_err("non-plannable execute_task analysis must not call planner backend");
+    match blocked_err {
+        AiBackendError::InvalidRequest { reason } => {
+            assert!(!reason.to_ascii_lowercase().contains("clarification"));
+            assert!(reason.contains("intent: execute_task"));
+            assert!(reason.contains("can_proceed_to_planning: false"));
+            assert!(reason.contains("Run cargo check in workspace"));
+            assert!(reason.contains("\"none\""));
+            assert!(reason.contains(crate::ai_backend::MODEL_SWITCH_HINT));
+        }
+        other => panic!("expected InvalidRequest, got {other:?}"),
+    }
+
+    // Empty missing_information and oversized summary are formatted safely with truncation.
+    let mut long_analysis = sample_request_analysis_result(RequestIntent::Analyze, false);
+    long_analysis.analysis.summary = "あ".repeat(300);
+    long_analysis
+        .analysis
+        .extracted_entities
+        .missing_information = Vec::new();
+    let long_input = TaskPlannerInput::from_analysis("Analyze", long_analysis, "sess-long");
+    let long_err = create_task_plan(&no_call_backend, &registry, &routing, &long_input)
+        .await
+        .unwrap_err();
+    match long_err {
+        AiBackendError::InvalidRequest { reason } => {
+            assert!(reason.contains("intent: analyze"));
+            assert!(reason.contains("Missing information: (none)"));
+            assert!(reason.contains("...\""));
+            assert!(reason.chars().count() < 500);
+        }
+        other => panic!("expected InvalidRequest, got {other:?}"),
+    }
     assert!(no_call_backend.captured_requests().is_empty());
 }
 
