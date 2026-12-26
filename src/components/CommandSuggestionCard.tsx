@@ -143,7 +143,7 @@ export const CommandSuggestionCard: React.FC<CommandSuggestionCardProps> = ({
           className="btn-secondary"
           style={{ padding: '3px 8px', fontSize: '11px', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
           onClick={() => onInsert(suggestion.command)}
-          title={t.aiCommand.insertBtn}
+          title={t.aiCommand.insertTooltip}
         >
           <CornerDownLeft size={12} />
           <span>{t.aiCommand.insertBtn}</span>

@@ -1347,7 +1347,7 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
           borderBottom: '1px solid var(--border)',
           overflowX: 'auto',
           minHeight: '36px',
-          padding: '0 4px',
+          padding: '0 4px 8px',
           gap: '2px',
         }}
       >

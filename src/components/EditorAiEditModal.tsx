@@ -240,7 +240,7 @@ export const EditorAiEditModal: React.FC<EditorAiEditModalProps> = ({
                 background: 'rgba(0, 0, 0, 0.45)',
                 border: '1px solid var(--border)',
                 borderRadius: '6px',
-                padding: '10px',
+                padding: '10px 10px 16px',
                 color: 'var(--fg-main)',
                 fontSize: '12px',
                 fontFamily: 'var(--font-mono)',

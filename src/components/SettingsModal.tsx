@@ -1602,7 +1602,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   background: 'rgba(0, 0, 0, 0.4)',
                   border: '1px solid var(--border)',
                   borderRadius: '6px',
-                  padding: '8px 12px',
+                  padding: '8px 12px 16px',
                   fontFamily: formData.terminal.font_family,
                   fontSize: `${formData.terminal.font_size}px`,
                   color: 'var(--accent)',

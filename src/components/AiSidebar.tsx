@@ -656,7 +656,7 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({
                               className="action-btn"
                               style={{ padding: '3px 8px', fontSize: '11px' }}
                               onClick={() => onInsertCommand(codeContent)}
-                              title={t.common.insert}
+                              title={t.common.insertTooltip}
                             >
                               <CornerDownLeft size={12} />
                               <span>{t.common.insert}</span>

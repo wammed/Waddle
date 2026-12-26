@@ -162,7 +162,7 @@ describe('CommandSuggestionCard & helpers', () => {
 
     const altBtn = buttons.find((b) => String(b.props?.className ?? '').includes('copilot-cmd-alt-btn'));
     const copyBtn = buttons.find((b) => b.props?.title === 'Copy');
-    const insertBtn = buttons.find((b) => b.props?.title === 'Insert to Terminal');
+    const insertBtn = buttons.find((b) => b.props?.title === 'Insert into terminal (does not run)');
     const runBtn = buttons.find((b) => b.props?.title === 'Run');
 
     expect(altBtn).toBeDefined();

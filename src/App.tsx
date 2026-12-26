@@ -17,6 +17,11 @@ import { TauriApi } from './services/tauriApi';
 import { isWatchdogAutoAnalyzeEnabled, isWatchdogEnabled } from './services/watchdogService';
 import { aiConnectionStore, useAiConnectionStatus } from './services/aiConnectionStatus';
 import { migrateLegacySessionHistoryToSqlite } from './services/sessionHistory';
+import {
+  recordPendingInsert,
+  resolveExecutePayload,
+  type PendingInsert,
+} from './services/pendingInsert';
 import { THEMES, hexToRgbString } from './theme';
 import { convertFileSrc } from '@tauri-apps/api/core';
 import waddleWallpaper from './assets/waddle-wallpaper.png';
@@ -349,10 +354,13 @@ export function App() {
     language: config.general?.language || 'en-US',
   };
 
+  const pendingInsertRef = useRef<PendingInsert | null>(null);
+
   // Commands to PTY
   const handleInsertCommand = (command: string) => {
     const targetSessionId = activePane?.sessionId || activeTab?.sessionId;
     if (targetSessionId) {
+      pendingInsertRef.current = recordPendingInsert(targetSessionId, command);
       TauriApi.writePty(targetSessionId, command);
     }
   };
@@ -360,7 +368,13 @@ export function App() {
   const handleExecuteCommand = (command: string, confirmed?: boolean) => {
     const targetSessionId = activePane?.sessionId || activeTab?.sessionId;
     if (targetSessionId) {
-      TauriApi.writePty(targetSessionId, `${command}\n`, confirmed).catch((err) => {
+      const { payload, nextPendingInsert } = resolveExecutePayload(
+        pendingInsertRef.current,
+        targetSessionId,
+        command
+      );
+      pendingInsertRef.current = nextPendingInsert;
+      TauriApi.writePty(targetSessionId, payload, confirmed).catch((err) => {
         console.error('PTY command execution error:', err);
       });
     }

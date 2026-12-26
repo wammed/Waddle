@@ -18,6 +18,7 @@ export interface Translations {
     copied: string;
     run: string;
     insert: string;
+    insertTooltip: string;
   };
   titleBar: {
     files: string;
@@ -169,6 +170,7 @@ export interface Translations {
     dangerousTooltip: string;
     alternatives: string;
     insertBtn: string;
+    insertTooltip: string;
     runBtn: string;
   };
   copilot: {
@@ -611,6 +613,7 @@ export const translations: Record<Language, Translations> = {
       copied: 'Copied!',
       run: 'Run',
       insert: 'Insert',
+      insertTooltip: 'Insert into prompt (does not run)',
     },
     titleBar: {
       files: 'Files',
@@ -763,6 +766,7 @@ export const translations: Record<Language, Translations> = {
       dangerousTooltip: 'Caution: Potentially destructive command',
       alternatives: 'Alternatives:',
       insertBtn: 'Insert to Terminal',
+      insertTooltip: 'Insert into terminal (does not run)',
       runBtn: 'Run',
     },
     copilot: {
@@ -1227,6 +1231,7 @@ export const translations: Record<Language, Translations> = {
       copied: 'Copied!',
       run: 'Run',
       insert: 'Insert',
+      insertTooltip: 'Insert into prompt (does not run)',
     },
     titleBar: {
       files: 'Files',
@@ -1379,6 +1384,7 @@ export const translations: Record<Language, Translations> = {
       dangerousTooltip: 'Caution: Potentially destructive command',
       alternatives: 'Alternatives:',
       insertBtn: 'Insert to Terminal',
+      insertTooltip: 'Insert into terminal (does not run)',
       runBtn: 'Run',
     },
     copilot: {
@@ -1843,6 +1849,7 @@ export const translations: Record<Language, Translations> = {
       copied: 'コピー完了！',
       run: '実行',
       insert: '挿入',
+      insertTooltip: 'プロンプトへ挿入（実行しない）',
     },
     titleBar: {
       files: 'Files',
@@ -1995,6 +2002,7 @@ export const translations: Record<Language, Translations> = {
       dangerousTooltip: '注意: 破壊的操作を含むコマンド',
       alternatives: '代替案:',
       insertBtn: 'ターミナルに挿入',
+      insertTooltip: 'ターミナルへ挿入（実行しない）',
       runBtn: '実行',
     },
     copilot: {
