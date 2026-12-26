@@ -6,6 +6,12 @@
   <title>Waddle Panel State Visual Harness</title>
   <link rel="stylesheet" href="/src/index.css" />
   <style>
+    /* Pin identical font stack across CI (ubuntu-24.04) and local hosts */
+    :root {
+      --font-mono: 'DejaVu Sans Mono', 'Noto Sans Mono CJK JP', monospace;
+      --font-sans: 'Liberation Sans', 'Noto Sans CJK JP', sans-serif;
+      --font-display: 'Liberation Sans', 'Noto Sans CJK JP', sans-serif;
+    }
     html, body {
       height: auto;
       min-height: 100%;
