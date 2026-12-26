@@ -3162,7 +3162,7 @@ mod tests {
         };
 
         let store = HistoryStore::open_in_memory().unwrap();
-        assert_eq!(store.user_version().unwrap(), 3);
+        assert_eq!(store.user_version().unwrap(), 4);
 
         let mut registry = ApprovalRegistry::new();
         let ctx = AgentNormalizationContext::with_workspace_and_cwd_paths(None, None, false);

@@ -1064,7 +1064,12 @@ async fn agent_cancel_run(
 ) -> Result<AgentCancelRunResponse, String> {
     state
         .agent_run_registry
-        .request_cancel(&run_id, state.pty_manager.as_ref(), current_epoch_ms())
+        .request_cancel(
+            &run_id,
+            state.pty_manager.as_ref(),
+            state.history_store.as_ref(),
+            current_epoch_ms(),
+        )
         .await
         .map_err(|e| e.to_string())
 }

@@ -146,6 +146,19 @@ pub struct AgentAuditEntry {
     pub created_at: i64,
 }
 
+/// Append-only record capturing the terminal state and reason of an Agent Run (`agent_run_outcomes`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentRunOutcomeRecord {
+    pub run_id: String,
+    pub session_id: String,
+    /// One of `"completed"`, `"failed"`, `"cancelled"`.
+    pub terminal_state: String,
+    /// Serialized snapshot `RunTransitionReason`.
+    pub terminal_reason: String,
+    pub terminal_error: Option<String>,
+    pub created_at: i64,
+}
+
 /// Append-only audit entry stored in the dedicated `watchdog_audit_log` table (`D-P7-05`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WatchdogAuditEntry {
@@ -506,12 +519,26 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
                 SELECT RAISE(ABORT, 'watchdog_audit_log cannot be deleted (D-P7-05)');
             END;
 
+            CREATE TABLE IF NOT EXISTS agent_run_outcomes (
+                run_id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                terminal_state TEXT NOT NULL CHECK (
+                    terminal_state IN ('completed', 'failed', 'cancelled')
+                ),
+                terminal_reason TEXT NOT NULL,
+                terminal_error TEXT,
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_agent_run_outcomes_created
+                ON agent_run_outcomes (created_at DESC);
+
             CREATE TABLE IF NOT EXISTS history_meta (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
 
-            PRAGMA user_version = 3;
+            PRAGMA user_version = 4;
             ",
         )
         .map_err(|e| format!("Failed to initialize SQLite history schema: {}", e))?;
@@ -524,6 +551,10 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
 
     if user_version < 3 {
         migrate_watchdog_audit_v2_to_v3(conn)?;
+    }
+
+    if user_version < 4 {
+        migrate_run_outcomes_v3_to_v4(conn)?;
     }
 
     Ok(())
@@ -702,6 +733,54 @@ fn migrate_watchdog_audit_v2_to_v3(conn: &Connection) -> Result<(), String> {
 
     tx.commit()
         .map_err(|e| format!("Failed to commit v2->v3 watchdog audit migration: {}", e))?;
+    Ok(())
+}
+
+/// Migrates schema `user_version` 3 -> 4 by adding the dedicated `agent_run_outcomes` table
+/// without touching `agent_audit_log` or any existing table.
+fn migrate_run_outcomes_v3_to_v4(conn: &Connection) -> Result<(), String> {
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| format!("Failed to begin v3->v4 run outcomes migration: {}", e))?;
+
+    let pre_agent_count: i64 = tx
+        .query_row("SELECT COUNT(*) FROM agent_audit_log", [], |row| row.get(0))
+        .map_err(|e| format!("Failed to count pre-migration agent_audit_log rows: {}", e))?;
+
+    tx.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS agent_run_outcomes (
+            run_id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            terminal_state TEXT NOT NULL CHECK (
+                terminal_state IN ('completed', 'failed', 'cancelled')
+            ),
+            terminal_reason TEXT NOT NULL,
+            terminal_error TEXT,
+            created_at INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_agent_run_outcomes_created
+            ON agent_run_outcomes (created_at DESC);
+
+        PRAGMA user_version = 4;
+        ",
+    )
+    .map_err(|e| format!("Failed to create v4 agent_run_outcomes table: {}", e))?;
+
+    let post_agent_count: i64 = tx
+        .query_row("SELECT COUNT(*) FROM agent_audit_log", [], |row| row.get(0))
+        .map_err(|e| format!("Failed to count post-migration agent_audit_log rows: {}", e))?;
+
+    if post_agent_count != pre_agent_count {
+        return Err(format!(
+            "Run outcomes v3->v4 migration altered agent_audit_log row count (expected {}, got {})",
+            pre_agent_count, post_agent_count
+        ));
+    }
+
+    tx.commit()
+        .map_err(|e| format!("Failed to commit v3->v4 run outcomes migration: {}", e))?;
     Ok(())
 }
 
@@ -1457,6 +1536,70 @@ impl HistoryStore {
         let conn = self.conn.lock();
         conn.query_row("PRAGMA user_version;", [], |row| row.get(0))
             .map_err(|e| format!("Failed to query SQLite user_version: {}", e))
+    }
+
+    /// Persists the terminal outcome of an Agent Run once (`ON CONFLICT(run_id) DO NOTHING`).
+    ///
+    /// Returns `Ok(true)` if inserted, `Ok(false)` if an outcome already existed for `run_id`
+    /// (preserving the first recorded terminal reason). Masks secrets in `terminal_reason` and
+    /// `terminal_error` and caps both to `WATCHDOG_AUDIT_DETAIL_MAX_BYTES`.
+    pub fn record_agent_run_outcome(&self, entry: &AgentRunOutcomeRecord) -> Result<bool, String> {
+        let masked_reason = sanitize_watchdog_audit_detail(&entry.terminal_reason);
+        let masked_error = entry
+            .terminal_error
+            .as_deref()
+            .map(sanitize_watchdog_audit_detail);
+        let conn = self.conn.lock();
+        let changed = conn
+            .execute(
+                "
+                INSERT INTO agent_run_outcomes (
+                    run_id, session_id, terminal_state, terminal_reason, terminal_error, created_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                ON CONFLICT(run_id) DO NOTHING
+                ",
+                params![
+                    entry.run_id,
+                    entry.session_id,
+                    entry.terminal_state,
+                    masked_reason,
+                    masked_error,
+                    entry.created_at,
+                ],
+            )
+            .map_err(|e| format!("Failed to insert agent_run_outcomes row: {}", e))?;
+        if let Some(ref path) = self.db_path {
+            ensure_db_files_0600(path);
+        }
+        Ok(changed > 0)
+    }
+
+    /// Retrieves the persisted terminal outcome for `run_id`, if present.
+    pub fn get_agent_run_outcome(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<AgentRunOutcomeRecord>, String> {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "
+            SELECT run_id, session_id, terminal_state, terminal_reason, terminal_error, created_at
+            FROM agent_run_outcomes
+            WHERE run_id = ?1
+            ",
+            params![run_id],
+            |row| {
+                Ok(AgentRunOutcomeRecord {
+                    run_id: row.get(0)?,
+                    session_id: row.get(1)?,
+                    terminal_state: row.get(2)?,
+                    terminal_reason: row.get(3)?,
+                    terminal_error: row.get(4)?,
+                    created_at: row.get(5)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| format!("Failed to query agent_run_outcomes row: {}", e))
     }
 
     /// Inserts an agent policy/approval/execution audit row (`D-P0-07`).
@@ -3153,7 +3296,7 @@ mod tests {
         create_v1_audit_db(&path_zero, &[]);
 
         let store_zero = HistoryStore::open_at(path_zero).unwrap();
-        assert_eq!(store_zero.user_version().unwrap(), 3);
+        assert_eq!(store_zero.user_version().unwrap(), 4);
         assert_eq!(store_zero.get_stats().unwrap().audit_records, 0);
         assert!(!store_zero.recovered_from_corruption);
 
@@ -3220,7 +3363,7 @@ mod tests {
         create_v1_audit_db(&path_rows, &seeds);
 
         let store_rows = HistoryStore::open_at(path_rows.clone()).unwrap();
-        assert_eq!(store_rows.user_version().unwrap(), 3);
+        assert_eq!(store_rows.user_version().unwrap(), 4);
         assert_eq!(store_rows.get_stats().unwrap().audit_records, seeds.len());
         let migrated = store_rows
             .query_audit_entries(Some("run_old"), None)
@@ -3256,14 +3399,14 @@ mod tests {
         fs::write(&path_corrupt, b"corrupt-sqlite-header-data").unwrap();
         let recovered = HistoryStore::open_at(path_corrupt).unwrap();
         assert!(recovered.recovered_from_corruption);
-        assert_eq!(recovered.user_version().unwrap(), 3);
+        assert_eq!(recovered.user_version().unwrap(), 4);
     }
 
     #[test]
     fn test_step6_8_audit_log_secret_masking_and_append_only_no_deletion() {
         let dir = TempDirGuard::new();
         let store = HistoryStore::open_at(dir.db_path()).expect("open_at");
-        assert_eq!(store.user_version().unwrap(), 3);
+        assert_eq!(store.user_version().unwrap(), 4);
 
         let fake_gh = format!("ghp_{}", "A1B2C3D4E5F6".repeat(3));
         let fake_bearer = format!("Bearer tok_{}", "z9y8x7w6v5".repeat(2));
@@ -3383,21 +3526,21 @@ mod tests {
 
     #[test]
     fn test_dp7_05_schema_v2_to_v3_migration_preserves_agent_audit_and_enables_watchdog_audit() {
-        // Fresh DB starts directly at v3
+        // Fresh DB starts directly at v4
         let fresh = HistoryStore::open_in_memory().unwrap();
-        assert_eq!(fresh.user_version().unwrap(), 3);
+        assert_eq!(fresh.user_version().unwrap(), 4);
         assert!(fresh
             .query_watchdog_audit_entries(None, None)
             .unwrap()
             .is_empty());
 
-        // Existing v2 DB with agent_audit_log row migrates cleanly to v3 preserving existing rows
+        // Existing v2 DB with agent_audit_log row migrates cleanly to v4 preserving existing rows
         let dir = TempDirGuard::new();
         let path = dir.db_path();
         create_v2_audit_db(&path);
 
         let store = HistoryStore::open_at(path).unwrap();
-        assert_eq!(store.user_version().unwrap(), 3);
+        assert_eq!(store.user_version().unwrap(), 4);
         assert!(!store.recovered_from_corruption);
         let agent_rows = store
             .query_audit_entries(Some("run_v2_seed"), None)
@@ -3529,5 +3672,82 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn test_step3_agent_run_outcomes_migration_idempotency_and_masking() {
+        let dir = TempDirGuard::new();
+        let path = dir.db_path();
+        {
+            let store_v4 = HistoryStore::open_at(path.clone()).unwrap();
+            store_v4
+                .insert_audit_entry(&AgentAuditEntry {
+                    id: "v3_seed_1".to_string(),
+                    run_id: "run_v3_seed".to_string(),
+                    step_index: 1,
+                    command_masked: "pwd".to_string(),
+                    policy_action: "AgentSafe".to_string(),
+                    policy_reason: "read-only".to_string(),
+                    approval_status: "auto".to_string(),
+                    exit_code: Some(0),
+                    created_at: 1_766_000_000_000,
+                })
+                .unwrap();
+            let conn = store_v4.conn.lock();
+            conn.execute_batch("DROP TABLE agent_run_outcomes; PRAGMA user_version = 3;")
+                .unwrap();
+        }
+
+        // Re-opening migrates v3 -> v4 without losing agent_audit_log rows
+        let store = HistoryStore::open_at(path).unwrap();
+        assert_eq!(store.user_version().unwrap(), 4);
+        assert_eq!(
+            store
+                .query_audit_entries(Some("run_v3_seed"), None)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let fake_gh = format!("ghp_{}", "A1B2C3D4E5F6".repeat(3));
+        let first = AgentRunOutcomeRecord {
+            run_id: "run-idemp".to_string(),
+            session_id: "sess-1".to_string(),
+            terminal_state: "failed".to_string(),
+            terminal_reason: r#"{"reason":"execution_error","detail":"first"}"#.to_string(),
+            terminal_error: Some(format!("boom {fake_gh}")),
+            created_at: 100,
+        };
+        assert!(store.record_agent_run_outcome(&first).unwrap());
+
+        // Second insert for same run_id is ignored and preserves the first terminal reason
+        let second = AgentRunOutcomeRecord {
+            run_id: "run-idemp".to_string(),
+            session_id: "sess-1".to_string(),
+            terminal_state: "cancelled".to_string(),
+            terminal_reason: r#"{"reason":"user_cancelled"}"#.to_string(),
+            terminal_error: Some("later overwrite attempt".to_string()),
+            created_at: 200,
+        };
+        assert!(!store.record_agent_run_outcome(&second).unwrap());
+
+        let loaded = store.get_agent_run_outcome("run-idemp").unwrap().unwrap();
+        assert_eq!(loaded.terminal_state, "failed");
+        assert_eq!(loaded.terminal_reason, first.terminal_reason);
+        assert_eq!(loaded.created_at, 100);
+        let err_text = loaded.terminal_error.unwrap();
+        assert!(!err_text.contains(&fake_gh));
+        assert!(err_text.contains("[REDACTED"));
+
+        // Invalid terminal_state rejected by CHECK constraint
+        let bad = AgentRunOutcomeRecord {
+            run_id: "run-bad".to_string(),
+            session_id: "sess-1".to_string(),
+            terminal_state: "running".to_string(),
+            terminal_reason: "invalid".to_string(),
+            terminal_error: None,
+            created_at: 300,
+        };
+        assert!(store.record_agent_run_outcome(&bad).is_err());
     }
 }

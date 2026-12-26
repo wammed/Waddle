@@ -717,6 +717,7 @@ impl AgentRunRegistry {
                     }
                     rec.updated_at_ms = now_ms;
                     let snap = handle.refresh_snapshot(&rec);
+                    persist_terminal_outcome_if_terminal(&history_store, &rec, now_ms);
                     (false, snap)
                 }
                 ApprovalGateReadiness::Incomplete {
@@ -771,6 +772,7 @@ impl AgentRunRegistry {
         &self,
         run_id: &str,
         pty: &PtyManager,
+        history_store: &HistoryStore,
         now_ms: i64,
     ) -> Result<AgentCancelRunResponse, RunRegistryError> {
         let handle = self.runs.lock().get(run_id).cloned().ok_or_else(|| {
@@ -816,6 +818,7 @@ impl AgentRunRegistry {
                 rec.driving = false;
                 rec.updated_at_ms = now_ms;
                 let snap = handle.refresh_snapshot(&rec);
+                persist_terminal_outcome_if_terminal(history_store, &rec, now_ms);
                 return Ok(AgentCancelRunResponse {
                     run_id: run_id.to_string(),
                     accepted: true,
@@ -886,9 +889,42 @@ fn now_epoch_ms() -> i64 {
         .as_millis() as i64
 }
 
+fn persist_terminal_outcome_if_terminal(
+    history_store: &HistoryStore,
+    rec: &AgentRunRecord,
+    now_ms: i64,
+) {
+    let terminal_state = match rec.run.state() {
+        AgentRunState::Completed => "completed",
+        AgentRunState::Failed => "failed",
+        AgentRunState::Cancelled => "cancelled",
+        _ => return,
+    };
+    let terminal_reason = rec
+        .run
+        .terminal_reason()
+        .map(|r| serde_json::to_string(r).unwrap_or_else(|_| format!("{r:?}")))
+        .unwrap_or_else(|| "unknown".to_string());
+    let entry = crate::history_store::AgentRunOutcomeRecord {
+        run_id: rec.run.run_id().to_string(),
+        session_id: rec.run.session_id().to_string(),
+        terminal_state: terminal_state.to_string(),
+        terminal_reason,
+        terminal_error: rec.terminal_error.clone(),
+        created_at: now_ms,
+    };
+    if let Err(err) = history_store.record_agent_run_outcome(&entry) {
+        eprintln!(
+            "[agent_run_outcomes] failed to persist terminal outcome for run_id={}: {}",
+            entry.run_id, err
+        );
+    }
+}
+
 async fn fail_and_unlock_on_abort(
     handle: &AgentRunHandle,
     pty: &PtyManager,
+    history_store: &HistoryStore,
     detail: String,
     event_sink: Option<&MilestoneEventSink>,
 ) {
@@ -919,6 +955,7 @@ async fn fail_and_unlock_on_abort(
     }
     rec.updated_at_ms = now_ms;
     let snap = handle.refresh_snapshot(&rec);
+    persist_terminal_outcome_if_terminal(history_store, &rec, now_ms);
     emit_terminal_milestone(event_sink, snap.state, &handle.run_id);
 }
 
@@ -1000,7 +1037,15 @@ async fn drive_start_once(
         }
     };
 
-    apply_start_outcome_to_record(handle, &mut rec, &outcome, pty, now_ms).await;
+    apply_start_outcome_to_record(
+        handle,
+        &mut rec,
+        &outcome,
+        pty,
+        history_store.as_ref(),
+        now_ms,
+    )
+    .await;
     outcome
 }
 
@@ -1079,7 +1124,15 @@ async fn drive_resume_once(
         }
     };
 
-    apply_exec_outcome_to_record(handle, &mut rec, &outcome, pty, now_ms).await;
+    apply_exec_outcome_to_record(
+        handle,
+        &mut rec,
+        &outcome,
+        pty,
+        history_store.as_ref(),
+        now_ms,
+    )
+    .await;
     outcome
 }
 
@@ -1088,6 +1141,7 @@ async fn apply_start_outcome_to_record(
     rec: &mut AgentRunRecord,
     outcome: &Result<RunStartOutcome, RunWiringError>,
     pty: &PtyManager,
+    history_store: &HistoryStore,
     now_ms: i64,
 ) {
     rec.driving = false;
@@ -1141,6 +1195,7 @@ async fn apply_start_outcome_to_record(
         }
     }
     handle.refresh_snapshot(rec);
+    persist_terminal_outcome_if_terminal(history_store, rec, now_ms);
 }
 
 async fn apply_exec_outcome_to_record(
@@ -1148,6 +1203,7 @@ async fn apply_exec_outcome_to_record(
     rec: &mut AgentRunRecord,
     outcome: &Result<RunExecutionOutcome, RunWiringError>,
     pty: &PtyManager,
+    history_store: &HistoryStore,
     now_ms: i64,
 ) {
     rec.driving = false;
@@ -1193,6 +1249,7 @@ async fn apply_exec_outcome_to_record(
         }
     }
     handle.refresh_snapshot(rec);
+    persist_terminal_outcome_if_terminal(history_store, rec, now_ms);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1209,6 +1266,7 @@ fn spawn_monitored_start(
 ) {
     let monitor_handle = Arc::clone(&handle);
     let monitor_pty = Arc::clone(&pty);
+    let monitor_store = Arc::clone(&history_store);
     let monitor_sink = event_sink.clone();
     let task = tokio::spawn(async move {
         let res = drive_start_once(
@@ -1243,6 +1301,7 @@ fn spawn_monitored_start(
             fail_and_unlock_on_abort(
                 &monitor_handle,
                 &monitor_pty,
+                &monitor_store,
                 format!("background start task aborted: {}", join_err),
                 monitor_sink.as_ref(),
             )
@@ -1265,6 +1324,7 @@ fn spawn_monitored_resume(
 ) {
     let monitor_handle = Arc::clone(&handle);
     let monitor_pty = Arc::clone(&pty);
+    let monitor_store = Arc::clone(&history_store);
     let monitor_sink = event_sink.clone();
     let task = tokio::spawn(async move {
         let res = drive_resume_once(
@@ -1292,6 +1352,7 @@ fn spawn_monitored_resume(
             fail_and_unlock_on_abort(
                 &monitor_handle,
                 &monitor_pty,
+                &monitor_store,
                 format!("background resume task aborted: {}", join_err),
                 monitor_sink.as_ref(),
             )
@@ -1891,7 +1952,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         let cancel_res = registry
-            .request_cancel("run-80-cancel", &pty, 250)
+            .request_cancel("run-80-cancel", &pty, &store, 250)
             .await
             .unwrap();
         assert!(cancel_res.accepted);
@@ -1912,7 +1973,7 @@ mod tests {
 
         // Cancelling an already-terminal run must fail with RunAlreadyTerminal.
         let err = registry
-            .request_cancel("run-80-cancel", &pty, 300)
+            .request_cancel("run-80-cancel", &pty, &store, 300)
             .await
             .unwrap_err();
         assert!(matches!(err, RunRegistryError::RunAlreadyTerminal { .. }));
@@ -1948,7 +2009,7 @@ mod tests {
             Err(RunRegistryError::UnknownRunId { .. })
         ));
         assert!(matches!(
-            registry.request_cancel("missing", &pty, 100).await,
+            registry.request_cancel("missing", &pty, &store, 100).await,
             Err(RunRegistryError::UnknownRunId { .. })
         ));
 
@@ -2654,5 +2715,174 @@ mod tests {
         assert!(stale_audit.iter().any(|e| e.approval_status == "timeout"));
 
         let _ = pty.close(&sid).await;
+    }
+
+    #[tokio::test]
+    async fn step3_run_outcomes_persisted_for_completed_failed_and_cancelled() {
+        let ws = TempWorkspace::new("step3_outcomes");
+        let pty = Arc::new(PtyManager::new());
+        let approvals = Arc::new(tokio::sync::Mutex::new(ApprovalRegistry::new()));
+        let store = Arc::new(HistoryStore::open_in_memory().unwrap());
+        let registry = make_registry();
+
+        // 1. Completed (AgentSafe normal_completion)
+        let sid_ok = provision_bash(&registry, &pty, &ws, "run-s3-ok").await;
+        registry
+            .start_registered_run(
+                "run-s3-ok".to_string(),
+                sid_ok.clone(),
+                sample_analysis(),
+                make_plan(vec![safe_step(1, "pwd", ws.path())]),
+                "ok".to_string(),
+                Some(ws.path_str()),
+                Some(ws.path_str()),
+                Some("/bin/bash".to_string()),
+                Vec::new(),
+                DelegationConfig::default(),
+                RunDriverSource::MockDriver(Arc::new(ScriptedDriver { fail_message: None })),
+                Arc::clone(&pty),
+                Arc::clone(&approvals),
+                Arc::clone(&store),
+                None,
+                1_000,
+            )
+            .await
+            .unwrap();
+        let snap_ok = poll_until_terminal(&registry, "run-s3-ok", Duration::from_secs(5)).await;
+        assert_eq!(snap_ok.state, AgentRunState::Completed);
+        let rec_ok = store.get_agent_run_outcome("run-s3-ok").unwrap().unwrap();
+        assert_eq!(rec_ok.terminal_state, "completed");
+        assert!(rec_ok.terminal_reason.contains("normal_completion"));
+
+        // 2. Failed (ApprovalExpired via resume_run gate path)
+        let sid_exp = provision_bash(&registry, &pty, &ws, "run-s3-exp").await;
+        let plan_exp = make_plan(vec![review_step(1, "printf EXP", ws.path())]);
+        let mut specs_exp = AgentRunRegistry::build_approval_specs(
+            "run-s3-exp",
+            &plan_exp,
+            Some(&ws.path_str()),
+            &ws.path_str(),
+        );
+        specs_exp[0].timeout_ms = Some(1_000);
+        registry
+            .start_registered_run(
+                "run-s3-exp".to_string(),
+                sid_exp.clone(),
+                sample_analysis(),
+                plan_exp,
+                "expire".to_string(),
+                Some(ws.path_str()),
+                Some(ws.path_str()),
+                Some("/bin/bash".to_string()),
+                specs_exp,
+                DelegationConfig::default(),
+                RunDriverSource::MockDriver(Arc::new(ScriptedDriver { fail_message: None })),
+                Arc::clone(&pty),
+                Arc::clone(&approvals),
+                Arc::clone(&store),
+                None,
+                1_000,
+            )
+            .await
+            .unwrap();
+        let snap_exp = registry
+            .resume_run(
+                "run-s3-exp",
+                RunDriverSource::MockDriver(Arc::new(ScriptedDriver { fail_message: None })),
+                Arc::clone(&pty),
+                Arc::clone(&approvals),
+                Arc::clone(&store),
+                None,
+                3_000,
+            )
+            .await
+            .unwrap();
+        assert_eq!(snap_exp.state, AgentRunState::Failed);
+        let rec_exp = store.get_agent_run_outcome("run-s3-exp").unwrap().unwrap();
+        assert_eq!(rec_exp.terminal_state, "failed");
+        assert!(rec_exp.terminal_reason.contains("approval_expired"));
+
+        // 3. Failed (Malformed/driver failure via start driver path)
+        let sid_mal = provision_bash(&registry, &pty, &ws, "run-s3-mal").await;
+        let mut mal_step = safe_step(1, "pwd", ws.path());
+        mal_step.role = SubagentRole::Investigation;
+        registry
+            .start_registered_run(
+                "run-s3-mal".to_string(),
+                sid_mal.clone(),
+                sample_analysis(),
+                make_plan(vec![mal_step]),
+                "malformed".to_string(),
+                Some(ws.path_str()),
+                Some(ws.path_str()),
+                Some("/bin/bash".to_string()),
+                Vec::new(),
+                DelegationConfig::default(),
+                RunDriverSource::MockDriver(Arc::new(ScriptedDriver {
+                    fail_message: Some("MalformedModelOutput: invalid JSON".to_string()),
+                })),
+                Arc::clone(&pty),
+                Arc::clone(&approvals),
+                Arc::clone(&store),
+                None,
+                1_000,
+            )
+            .await
+            .unwrap();
+        let snap_mal = poll_until_terminal(&registry, "run-s3-mal", Duration::from_secs(5)).await;
+        assert_eq!(snap_mal.state, AgentRunState::Failed);
+        let rec_mal = store.get_agent_run_outcome("run-s3-mal").unwrap().unwrap();
+        assert_eq!(rec_mal.terminal_state, "failed");
+        assert!(
+            rec_mal.terminal_reason.contains("MalformedModelOutput")
+                || rec_mal.terminal_reason.contains("execution_error")
+                || rec_mal.terminal_reason.contains("failed"),
+            "unexpected terminal_reason: {}",
+            rec_mal.terminal_reason
+        );
+
+        // 4. Cancelled (idle cancel via request_cancel)
+        let sid_can = provision_bash(&registry, &pty, &ws, "run-s3-can").await;
+        let plan_can = make_plan(vec![review_step(1, "printf CANCEL", ws.path())]);
+        let specs_can = AgentRunRegistry::build_approval_specs(
+            "run-s3-can",
+            &plan_can,
+            Some(&ws.path_str()),
+            &ws.path_str(),
+        );
+        registry
+            .start_registered_run(
+                "run-s3-can".to_string(),
+                sid_can.clone(),
+                sample_analysis(),
+                plan_can,
+                "cancel".to_string(),
+                Some(ws.path_str()),
+                Some(ws.path_str()),
+                Some("/bin/bash".to_string()),
+                specs_can,
+                DelegationConfig::default(),
+                RunDriverSource::MockDriver(Arc::new(ScriptedDriver { fail_message: None })),
+                Arc::clone(&pty),
+                Arc::clone(&approvals),
+                Arc::clone(&store),
+                None,
+                1_000,
+            )
+            .await
+            .unwrap();
+        let cancel_res = registry
+            .request_cancel("run-s3-can", &pty, &store, 1_500)
+            .await
+            .unwrap();
+        assert_eq!(cancel_res.state, AgentRunState::Cancelled);
+        let rec_can = store.get_agent_run_outcome("run-s3-can").unwrap().unwrap();
+        assert_eq!(rec_can.terminal_state, "cancelled");
+        assert!(rec_can.terminal_reason.contains("user_cancelled"));
+
+        let _ = pty.close(&sid_ok).await;
+        let _ = pty.close(&sid_exp).await;
+        let _ = pty.close(&sid_mal).await;
+        let _ = pty.close(&sid_can).await;
     }
 }
