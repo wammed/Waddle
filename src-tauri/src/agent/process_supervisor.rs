@@ -974,18 +974,24 @@ impl ExecutionAdapter for ProcessSupervisor {
             }
             {
                 let mut reg_guard = registry.lock().await;
-                reg_guard
-                    .record_approved_execution_result_with_audit(
-                        &approval_id,
+                if let Err(err) = reg_guard.record_approved_execution_result_with_audit(
+                    &approval_id,
+                    run.run_id(),
+                    step_index,
+                    result.status,
+                    result.exit_code,
+                    result.provenance,
+                    now_ms,
+                    Some(history_store),
+                ) {
+                    eprintln!(
+                        "[audit] failed to record approved execution result for approval_id={} run_id={} step_index={}: {:?}",
+                        approval_id,
                         run.run_id(),
                         step_index,
-                        result.status,
-                        result.exit_code,
-                        result.provenance,
-                        now_ms,
-                        Some(history_store),
-                    )
-                    .map_err(SupervisorError::ExecutionResultRecord)?;
+                        err
+                    );
+                }
             }
             self.notify_command_executed(request, &result);
             Ok(result)
@@ -1154,18 +1160,21 @@ impl ExecutionAdapter for ProcessSupervisor {
 
             {
                 let mut reg_guard = registry.lock().await;
-                reg_guard
-                    .record_approved_execution_result_with_audit(
-                        approval_id,
-                        pipeline_run_id,
-                        0,
-                        result.status,
-                        result.exit_code,
-                        result.provenance,
-                        now_ms,
-                        Some(history_store),
-                    )
-                    .map_err(SupervisorError::ExecutionResultRecord)?;
+                if let Err(err) = reg_guard.record_approved_execution_result_with_audit(
+                    approval_id,
+                    pipeline_run_id,
+                    0,
+                    result.status,
+                    result.exit_code,
+                    result.provenance,
+                    now_ms,
+                    Some(history_store),
+                ) {
+                    eprintln!(
+                        "[audit] failed to record approved execution result for approval_id={} run_id={} step_index=0: {:?}",
+                        approval_id, pipeline_run_id, err
+                    );
+                }
             }
             self.notify_command_executed(request, &result);
             Ok(result)
@@ -3179,6 +3188,485 @@ mod tests {
         ));
         assert!(!marker.exists());
         assert_eq!(pty.session_lock_holder(&info.id).await.unwrap(), None);
+
+        let _ = pty.close(&info.id).await;
+    }
+
+    #[tokio::test]
+    async fn rev03_pipeline_approved_notifies_and_returns_result_on_audit_insert_failure() {
+        use crate::agent_review::approval::{ApprovalRequestParams, ApprovalState};
+        use crate::execution_adapter::build_pipeline_approved_command_request;
+        use crate::execution_types::ExecutionSource;
+        use crate::history_store::HistoryQuery;
+        use crate::pty::PtyCreateOptions;
+        use crate::shell_integration::{ShellIntegrationManager, ShellIntegrationMode};
+
+        struct CountingSink {
+            events: Arc<Mutex<Vec<(String, CommandState, ExecutionSource)>>>,
+        }
+        impl ExecutionEventSink for CountingSink {
+            fn on_command_executed(
+                &self,
+                request: &CommandRequest,
+                result: &CommandResult,
+                _occurred_at_ms: i64,
+            ) -> Result<(), String> {
+                self.events.lock().push((
+                    request.request_id.clone(),
+                    result.status,
+                    request.source,
+                ));
+                Ok(())
+            }
+        }
+
+        let ws = TempWorkspace::new("rev03_pipeline_audit_fail");
+        let counter = ws.path().join("ran.count");
+        let go_flag = ws.path().join("go.flag");
+        let cmd = format!(
+            "sh -c 'echo RUN >> {}; n=0; while [ ! -f {} ] && [ $n -lt 250 ]; do sleep 0.02; n=$((n+1)); done'",
+            counter.display(),
+            go_flag.display()
+        );
+        let pty = PtyManager::new();
+        let si_mgr = ShellIntegrationManager::with_base_dir(ws.path().join("si"));
+        let opts = PtyCreateOptions {
+            rows: 24,
+            cols: 80,
+            cwd: Some(ws.path_str()),
+            shell: Some("/bin/bash".to_string()),
+        };
+        let info = pty
+            .create_pty_internal(None, opts, &si_mgr, ShellIntegrationMode::Auto)
+            .await
+            .unwrap();
+
+        let store = Arc::new(HistoryStore::open_in_memory().unwrap());
+        let wd_events = Arc::new(Mutex::new(Vec::new()));
+        let sink: Arc<dyn ExecutionEventSink> = Arc::new(CountingSink {
+            events: Arc::clone(&wd_events),
+        });
+        let supervisor =
+            ProcessSupervisor::with_timeouts(Duration::from_secs(10), Duration::from_secs(3))
+                .with_history_store(Arc::clone(&store))
+                .with_event_sink(sink);
+        supervisor
+            .wait_for_shell_prompt(&pty, &info.id, Duration::from_secs(5))
+            .await
+            .unwrap();
+
+        let ctx = AgentNormalizationContext::with_workspace_and_cwd_paths(
+            Some(ws.path()),
+            Some(ws.path()),
+            false,
+        );
+        let apr_registry = Arc::new(tokio::sync::Mutex::new(ApprovalRegistry::new()));
+        {
+            let mut reg = apr_registry.lock().await;
+            reg.submit_step_command_with_audit(
+                ApprovalRequestParams {
+                    approval_id: "apr_pipe_rev03_0".to_string(),
+                    run_id: "pipe_rev03".to_string(),
+                    step_index: 0,
+                    session_id: info.id.clone(),
+                    pane_id: Some("pane-rev03".to_string()),
+                    workspace_root: Some(ws.path_str()),
+                    cwd: ws.path_str(),
+                    raw_command: cmd.clone(),
+                    created_at_ms: 1_000,
+                    timeout_ms: Some(60_000),
+                },
+                &ctx,
+                Some(store.as_ref()),
+            )
+            .unwrap();
+            reg.approve_single_step_display_with_audit(
+                "apr_pipe_rev03_0",
+                1_100,
+                None,
+                &ctx,
+                Some(store.as_ref()),
+            )
+            .unwrap();
+        }
+        let req = build_pipeline_approved_command_request(
+            "pipe_rev03",
+            "apr_pipe_rev03_0",
+            &info.id,
+            Some("pane-rev03".to_string()),
+            vec![cmd],
+            &apr_registry,
+        )
+        .await
+        .unwrap();
+
+        // Inject audit insert failure strictly AFTER ticket consumption (aud_consume)
+        // succeeds and while the command is running, before aud_exec is recorded.
+        let watcher_reg = Arc::clone(&apr_registry);
+        let watcher_store = Arc::clone(&store);
+        let watcher_counter = counter.clone();
+        let watcher_go = go_flag.clone();
+        let watcher = tokio::spawn(async move {
+            for _ in 0..250 {
+                let consumed = watcher_reg
+                    .lock()
+                    .await
+                    .get("apr_pipe_rev03_0")
+                    .is_some_and(|r| r.state == ApprovalState::Consumed);
+                if consumed && watcher_counter.exists() {
+                    watcher_store.debug_set_fail_audit_inserts(true);
+                    std::fs::write(&watcher_go, "go").unwrap();
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("timed out waiting for ticket consume and command start");
+        });
+
+        let exec_res = supervisor
+            .execute_pipeline_approved_request(
+                &pty,
+                &apr_registry,
+                store.as_ref(),
+                &ctx,
+                "pipe_rev03",
+                "apr_pipe_rev03_0",
+                &req,
+                1_200,
+            )
+            .await;
+        watcher.await.unwrap();
+
+        // (b) Return value reflects command execution success despite audit DB failure.
+        let result = exec_res.expect("audit insert failure must not turn execution into Err");
+        assert_eq!(result.status, CommandState::Completed);
+        assert_eq!(result.exit_code, Some(0));
+
+        // (a) Command executed once.
+        let lines = std::fs::read_to_string(&counter).unwrap();
+        assert_eq!(lines.lines().count(), 1);
+
+        // (c) ExecutionRecord was written to command_history.
+        let rows = store
+            .query_records(&HistoryQuery {
+                session_id: Some(info.id.clone()),
+                limit: Some(10),
+                ..Default::default()
+            })
+            .unwrap()
+            .records;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, format!("eng_{}", req.request_id));
+        assert_eq!(rows[0].source, ExecutionSource::Pipeline);
+        assert_eq!(rows[0].status, CommandState::Completed);
+
+        // (d) Watchdog sink received exactly 1 event.
+        {
+            let evs = wd_events.lock();
+            assert_eq!(evs.len(), 1);
+            assert_eq!(evs[0].0, req.request_id);
+            assert_eq!(evs[0].1, CommandState::Completed);
+            assert_eq!(evs[0].2, ExecutionSource::Pipeline);
+        }
+
+        // Proof that audit insert actually failed (registry two-phase invariant preserved).
+        {
+            let reg = apr_registry.lock().await;
+            let saved = reg.get("apr_pipe_rev03_0").unwrap();
+            assert_eq!(saved.state, ApprovalState::Consumed);
+            assert!(!saved.executed);
+        }
+
+        // (e) Retry must fail closed and NOT re-execute the command.
+        store.debug_set_fail_audit_inserts(false);
+        let retry_err = supervisor
+            .execute_pipeline_approved_request(
+                &pty,
+                &apr_registry,
+                store.as_ref(),
+                &ctx,
+                "pipe_rev03",
+                "apr_pipe_rev03_0",
+                &req,
+                1_300,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            retry_err,
+            SupervisorError::ApprovalConsume(ApprovalModelError::TicketAlreadyConsumed { .. })
+        ));
+        assert_eq!(
+            std::fs::read_to_string(&counter).unwrap().lines().count(),
+            1
+        );
+
+        // Confirm re-recordability after fault clears (registry semantics unchanged).
+        apr_registry
+            .lock()
+            .await
+            .record_approved_execution_result_with_audit(
+                "apr_pipe_rev03_0",
+                "pipe_rev03",
+                0,
+                result.status,
+                result.exit_code,
+                result.provenance,
+                1_400,
+                Some(store.as_ref()),
+            )
+            .unwrap();
+        assert!(
+            apr_registry
+                .lock()
+                .await
+                .get("apr_pipe_rev03_0")
+                .unwrap()
+                .executed
+        );
+
+        let _ = pty.close(&info.id).await;
+    }
+
+    #[tokio::test]
+    async fn rev03_agent_approved_notifies_and_advances_run_on_audit_insert_failure() {
+        use crate::agent_review::approval::ApprovalState;
+        use crate::execution_types::ExecutionSource;
+        use crate::history_store::HistoryQuery;
+        use crate::pty::PtyCreateOptions;
+        use crate::shell_integration::{ShellIntegrationManager, ShellIntegrationMode};
+
+        struct CountingSink {
+            events: Arc<Mutex<Vec<(String, CommandState, ExecutionSource)>>>,
+        }
+        impl ExecutionEventSink for CountingSink {
+            fn on_command_executed(
+                &self,
+                request: &CommandRequest,
+                result: &CommandResult,
+                _occurred_at_ms: i64,
+            ) -> Result<(), String> {
+                self.events.lock().push((
+                    request.request_id.clone(),
+                    result.status,
+                    request.source,
+                ));
+                Ok(())
+            }
+        }
+
+        let ws = TempWorkspace::new("rev03_agent_audit_fail");
+        let counter = ws.path().join("ran.count");
+        let go_flag = ws.path().join("go.flag");
+        let cmd = format!(
+            "sh -c 'echo RUN >> {}; n=0; while [ ! -f {} ] && [ $n -lt 250 ]; do sleep 0.02; n=$((n+1)); done'",
+            counter.display(),
+            go_flag.display()
+        );
+        let pty = PtyManager::new();
+        let si_mgr = ShellIntegrationManager::with_base_dir(ws.path().join("si"));
+        let opts = PtyCreateOptions {
+            rows: 24,
+            cols: 80,
+            cwd: Some(ws.path_str()),
+            shell: Some("/bin/bash".to_string()),
+        };
+        let info = pty
+            .create_pty_internal(None, opts, &si_mgr, ShellIntegrationMode::Auto)
+            .await
+            .unwrap();
+
+        let store = Arc::new(HistoryStore::open_in_memory().unwrap());
+        let wd_events = Arc::new(Mutex::new(Vec::new()));
+        let sink: Arc<dyn ExecutionEventSink> = Arc::new(CountingSink {
+            events: Arc::clone(&wd_events),
+        });
+        let supervisor =
+            ProcessSupervisor::with_timeouts(Duration::from_secs(10), Duration::from_secs(3))
+                .with_history_store(Arc::clone(&store))
+                .with_event_sink(sink);
+        supervisor
+            .wait_for_shell_prompt(&pty, &info.id, Duration::from_secs(5))
+            .await
+            .unwrap();
+
+        let ctx = AgentNormalizationContext::from_workspace_path_opt(Some(ws.path()), true);
+        let apr_registry = Arc::new(tokio::sync::Mutex::new(ApprovalRegistry::new()));
+        let mut run = AgentRun::new_default("run-rev03-agent", &info.id).unwrap();
+        run.transition(
+            AgentRunState::Planning,
+            RunTransitionReason::PlanningStarted,
+            1_000,
+        )
+        .unwrap();
+        let mut gate = ApprovalGate::new();
+        let plan = make_plan(vec![make_step(
+            1,
+            PlannedStepGate::RequiresApprovalNotExecuted,
+        )]);
+        let mut pm = ManagedTaskPlan::new();
+        pm.adopt_plan(&run, plan).unwrap();
+        pm.apply_planning_transition(&mut run, 1_010).unwrap();
+        {
+            let mut reg = apr_registry.lock().await;
+            gate.submit_step_approval(
+                &run,
+                &pm,
+                &mut reg,
+                store.as_ref(),
+                &ctx,
+                ApprovalSubmissionSpec {
+                    step_index: 1,
+                    approval_id: "apr-rev03-agent-1".to_string(),
+                    pane_id: None,
+                    workspace_root: Some(ws.path_str()),
+                    cwd: ws.path_str(),
+                    raw_command: cmd,
+                    timeout_ms: Some(60_000),
+                },
+                1_020,
+            )
+            .unwrap();
+            reg.approve_single_step_display_with_audit(
+                "apr-rev03-agent-1",
+                1_030,
+                None,
+                &ctx,
+                Some(store.as_ref()),
+            )
+            .unwrap();
+        }
+        run.transition(
+            AgentRunState::Running,
+            RunTransitionReason::ApprovalsSatisfied {
+                approval_ids: vec!["apr-rev03-agent-1".to_string()],
+            },
+            1_040,
+        )
+        .unwrap();
+        pty.lock_session_for_run(&info.id, run.run_id())
+            .await
+            .unwrap();
+        let req = build_approved_command_request(&run, &gate, &apr_registry, 1)
+            .await
+            .unwrap();
+
+        let watcher_reg = Arc::clone(&apr_registry);
+        let watcher_store = Arc::clone(&store);
+        let watcher_counter = counter.clone();
+        let watcher_go = go_flag.clone();
+        let watcher = tokio::spawn(async move {
+            for _ in 0..250 {
+                let consumed = watcher_reg
+                    .lock()
+                    .await
+                    .get("apr-rev03-agent-1")
+                    .is_some_and(|r| r.state == ApprovalState::Consumed);
+                if consumed && watcher_counter.exists() {
+                    watcher_store.debug_set_fail_audit_inserts(true);
+                    std::fs::write(&watcher_go, "go").unwrap();
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("timed out waiting for ticket consume and command start");
+        });
+
+        let exec_res = supervisor
+            .execute_approved_step_request(
+                &pty,
+                &mut run,
+                &gate,
+                &apr_registry,
+                store.as_ref(),
+                &ctx,
+                1,
+                &req,
+                1_050,
+            )
+            .await;
+        watcher.await.unwrap();
+        pty.unlock_session_for_run(&info.id, run.run_id())
+            .await
+            .unwrap();
+
+        // (b) Return value reflects command execution success despite audit DB failure.
+        let result = exec_res.expect("audit insert failure must not turn execution into Err");
+        assert_eq!(result.status, CommandState::Completed);
+        assert_eq!(result.exit_code, Some(0));
+
+        // Run step state advanced as Completed (not rolled back or failed).
+        assert_eq!(run.step_states().get(&1), Some(&CommandState::Completed));
+        assert_eq!(run.state(), AgentRunState::Running);
+
+        // (a) Command executed once.
+        assert_eq!(
+            std::fs::read_to_string(&counter).unwrap().lines().count(),
+            1
+        );
+
+        // (c) ExecutionRecord was written to command_history.
+        let rows = store
+            .query_records(&HistoryQuery {
+                session_id: Some(info.id.clone()),
+                limit: Some(10),
+                ..Default::default()
+            })
+            .unwrap()
+            .records;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, format!("eng_{}", req.request_id));
+        assert_eq!(rows[0].source, ExecutionSource::Agent);
+        assert_eq!(rows[0].agent_run_id.as_deref(), Some("run-rev03-agent"));
+        assert_eq!(rows[0].status, CommandState::Completed);
+
+        // (d) Watchdog sink received exactly 1 event.
+        {
+            let evs = wd_events.lock();
+            assert_eq!(evs.len(), 1);
+            assert_eq!(evs[0].0, req.request_id);
+            assert_eq!(evs[0].1, CommandState::Completed);
+            assert_eq!(evs[0].2, ExecutionSource::Agent);
+        }
+
+        // Proof that audit insert actually failed (registry two-phase invariant preserved).
+        {
+            let reg = apr_registry.lock().await;
+            let saved = reg.get("apr-rev03-agent-1").unwrap();
+            assert_eq!(saved.state, ApprovalState::Consumed);
+            assert!(!saved.executed);
+        }
+
+        // (e) Retry must fail closed and NOT re-execute the command.
+        store.debug_set_fail_audit_inserts(false);
+        pty.lock_session_for_run(&info.id, run.run_id())
+            .await
+            .unwrap();
+        let retry_err = supervisor
+            .execute_approved_step_request(
+                &pty,
+                &mut run,
+                &gate,
+                &apr_registry,
+                store.as_ref(),
+                &ctx,
+                1,
+                &req,
+                1_100,
+            )
+            .await
+            .unwrap_err();
+        pty.unlock_session_for_run(&info.id, run.run_id())
+            .await
+            .unwrap();
+        assert!(matches!(
+            retry_err,
+            SupervisorError::ApprovalConsume(ApprovalModelError::TicketAlreadyConsumed { .. })
+        ));
+        assert_eq!(
+            std::fs::read_to_string(&counter).unwrap().lines().count(),
+            1
+        );
 
         let _ = pty.close(&info.id).await;
     }
