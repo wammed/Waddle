@@ -661,6 +661,8 @@ export const HistoryPanelTab: React.FC<HistoryPanelTabProps> = ({
       cwd: h.cwd,
       origin: h.origin,
       source: h.source,
+      sourceLabels: h.sourceLabels,
+      sourceDescriptions: h.sourceDescriptions,
       trust: h.trust,
       duration: h.duration,
       startedAt: h.startedAt,

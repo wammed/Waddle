@@ -695,6 +695,11 @@ export const PipelineBuilderPanel: React.FC<PipelineBuilderPanelProps> = ({
                   {runState.result.duration_ms != null ? `${runState.result.duration_ms}ms` : '—'}
                 </span>
               </div>
+              {(runState.evaluation?.segments.length ?? 0) >= 2 && (
+                <p data-testid="pipeline-result-last-stage-note">
+                  {t.pipeline.resultLastStageNote}
+                </p>
+              )}
             </div>
           )}
           {runState.notice === 'denied' && <p>{t.pipeline.deniedNotice}</p>}

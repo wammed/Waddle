@@ -323,6 +323,16 @@ export interface Translations {
       cwd: string;
       origin: string;
       source: string;
+      sourceLabels: {
+        user: string;
+        pipeline: string;
+        agent: string;
+      };
+      sourceDescriptions: {
+        user: string;
+        pipeline: string;
+        agent: string;
+      };
       trust: string;
       duration: string;
       startedAt: string;
@@ -570,6 +580,7 @@ export interface Translations {
     resultStatusLabel: string;
     resultExitCodeLabel: string;
     resultDurationLabel: string;
+    resultLastStageNote: string;
     errorTitle: string;
     noSessionError: string;
     checkApprovalBtn: string;
@@ -912,6 +923,16 @@ export const translations: Record<Language, Translations> = {
         cwd: 'CWD',
         origin: 'Origin',
         source: 'Source',
+        sourceLabels: {
+          user: 'Terminal',
+          pipeline: 'Pipeline',
+          agent: 'Agent',
+        },
+        sourceDescriptions: {
+          user: 'Captured from terminal (OSC 633). For Pipeline runs, this is the terminal-side record paired with the Engine record.',
+          pipeline: 'Pipeline execution record (recorded by Engine).',
+          agent: 'Agent execution record (recorded by Engine).',
+        },
         trust: 'Trust',
         duration: 'Duration',
         startedAt: 'Started',
@@ -1171,6 +1192,8 @@ export const translations: Record<Language, Translations> = {
       resultStatusLabel: 'Status',
       resultExitCodeLabel: 'Exit code',
       resultDurationLabel: 'Duration',
+      resultLastStageNote:
+        'Exit code is from the last stage only — a failure in an earlier stage is not reflected here',
       errorTitle: 'Pipeline Error',
       noSessionError: 'No active terminal session is available.',
       checkApprovalBtn: 'Check Status',
@@ -1512,6 +1535,16 @@ export const translations: Record<Language, Translations> = {
         cwd: 'CWD',
         origin: 'Origin',
         source: 'Source',
+        sourceLabels: {
+          user: 'Terminal',
+          pipeline: 'Pipeline',
+          agent: 'Agent',
+        },
+        sourceDescriptions: {
+          user: 'Captured from terminal (OSC 633). For Pipeline runs, this is the terminal-side record paired with the Engine record.',
+          pipeline: 'Pipeline execution record (recorded by Engine).',
+          agent: 'Agent execution record (recorded by Engine).',
+        },
         trust: 'Trust',
         duration: 'Duration',
         startedAt: 'Started',
@@ -1771,6 +1804,8 @@ export const translations: Record<Language, Translations> = {
       resultStatusLabel: 'Status',
       resultExitCodeLabel: 'Exit code',
       resultDurationLabel: 'Duration',
+      resultLastStageNote:
+        'Exit code is from the last stage only — a failure in an earlier stage is not reflected here',
       errorTitle: 'Pipeline Error',
       noSessionError: 'No active terminal session is available.',
       checkApprovalBtn: 'Check Status',
@@ -2112,6 +2147,16 @@ export const translations: Record<Language, Translations> = {
         cwd: 'CWD',
         origin: '取得元',
         source: '実行種別',
+        sourceLabels: {
+          user: 'ターミナル',
+          pipeline: 'Pipeline',
+          agent: 'Agent',
+        },
+        sourceDescriptions: {
+          user: 'ターミナルで捕捉した記録（OSC 633）。Pipeline 実行では、Engine の記録と同じ実行のターミナル側の記録',
+          pipeline: 'Pipeline の実行記録（Engine が記録）',
+          agent: 'Agent の実行記録（Engine が記録）',
+        },
         trust: '信頼度',
         duration: '実行時間',
         startedAt: '開始時刻',
@@ -2372,6 +2417,8 @@ export const translations: Record<Language, Translations> = {
       resultStatusLabel: '状態',
       resultExitCodeLabel: '終了コード',
       resultDurationLabel: '所要時間',
+      resultLastStageNote:
+        '終了コードは最終ステージのものです。途中のステージで失敗していても、ここには反映されません',
       errorTitle: 'パイプラインエラー',
       noSessionError: 'アクティブなターミナルセッションがありません。',
       checkApprovalBtn: '状態を確認',

@@ -30,6 +30,16 @@ const defaultLabels: CollapsibleStepRowLabels = {
   cwd: 'CWD',
   origin: 'Origin',
   source: 'Source',
+  sourceLabels: {
+    user: 'Terminal',
+    pipeline: 'Pipeline',
+    agent: 'Agent',
+  },
+  sourceDescriptions: {
+    user: 'Captured from terminal (OSC 633). For Pipeline runs, this is the terminal-side record paired with the Engine record.',
+    pipeline: 'Pipeline execution record (recorded by Engine).',
+    agent: 'Agent execution record (recorded by Engine).',
+  },
   trust: 'Trust',
   duration: 'Duration',
   startedAt: 'Started',
@@ -642,7 +652,7 @@ describe('Phase 8 Step 8.4: Watchdog Audit sub-view & diagnosis cards', () => {
     expect(suppressedHtml).not.toContain('editor-line-jump-btn');
   });
 
-  it('renders agent and pipeline ExecutionRecords with their source chips intact', () => {
+  it('renders agent, pipeline, user, and unknown ExecutionRecord source labels with descriptions', () => {
     const agentRecord = makeRecord({
       id: 'eng_run-97:1:safe',
       pane_id: '',
@@ -663,6 +673,17 @@ describe('Phase 8 Step 8.4: Watchdog Audit sub-view & diagnosis cards', () => {
       masked_command: 'pwd | cat',
       command_origin: 'input_tracking',
     });
+    const userRecord = makeRecord({
+      id: 'osc_user_1',
+      source: 'user',
+      masked_command: 'pwd | cat',
+      command_origin: 'osc633',
+    });
+    const unknownRecord = makeRecord({
+      id: 'unk_1',
+      source: 'custom_source' as ExecutionRecord['source'],
+      masked_command: 'echo hi',
+    });
 
     const agentHtml = renderToStaticMarkup(
       <CollapsibleStepRow
@@ -675,7 +696,9 @@ describe('Phase 8 Step 8.4: Watchdog Audit sub-view & diagnosis cards', () => {
         labels={defaultLabels}
       />
     );
-    expect(agentHtml).toContain('>agent<');
+    expect(agentHtml).toContain('title="Agent execution record (recorded by Engine)."');
+    expect(agentHtml).toContain('>Agent<');
+    expect(agentHtml).toContain('Agent — Agent execution record (recorded by Engine).');
     expect(agentHtml).toContain('/usr/bin/pwd');
 
     const pipelineHtml = renderToStaticMarkup(
@@ -689,7 +712,72 @@ describe('Phase 8 Step 8.4: Watchdog Audit sub-view & diagnosis cards', () => {
         labels={defaultLabels}
       />
     );
-    expect(pipelineHtml).toContain('>pipeline<');
+    expect(pipelineHtml).toContain('title="Pipeline execution record (recorded by Engine)."');
+    expect(pipelineHtml).toContain('>Pipeline<');
+    expect(pipelineHtml).toContain('Pipeline — Pipeline execution record (recorded by Engine).');
     expect(pipelineHtml).toContain('pwd | cat');
+
+    const userHtml = renderToStaticMarkup(
+      <CollapsibleStepRow
+        record={userRecord}
+        isExpanded={true}
+        onToggleExpand={vi.fn()}
+        onInsertCommand={vi.fn()}
+        onCopyCommand={vi.fn()}
+        onDeleteRecord={vi.fn()}
+        labels={defaultLabels}
+      />
+    );
+    expect(userHtml).toContain(
+      'title="Captured from terminal (OSC 633). For Pipeline runs, this is the terminal-side record paired with the Engine record."'
+    );
+    expect(userHtml).toContain('>Terminal<');
+    expect(userHtml).toContain(
+      'Terminal — Captured from terminal (OSC 633). For Pipeline runs, this is the terminal-side record paired with the Engine record.'
+    );
+
+    const unknownHtml = renderToStaticMarkup(
+      <CollapsibleStepRow
+        record={unknownRecord}
+        isExpanded={true}
+        onToggleExpand={vi.fn()}
+        onInsertCommand={vi.fn()}
+        onCopyCommand={vi.fn()}
+        onDeleteRecord={vi.fn()}
+        labels={defaultLabels}
+      />
+    );
+    expect(unknownHtml).toContain('>custom_source<');
+    expect(unknownHtml).not.toContain('custom_source —');
+
+    // Japanese labels check
+    const jaHtml = renderToStaticMarkup(
+      <CollapsibleStepRow
+        record={userRecord}
+        isExpanded={true}
+        onToggleExpand={vi.fn()}
+        onInsertCommand={vi.fn()}
+        onCopyCommand={vi.fn()}
+        onDeleteRecord={vi.fn()}
+        labels={{
+          ...defaultLabels,
+          source: '実行種別',
+          sourceLabels: {
+            user: 'ターミナル',
+            pipeline: 'Pipeline',
+            agent: 'Agent',
+          },
+          sourceDescriptions: {
+            user: 'ターミナルで捕捉した記録（OSC 633）。Pipeline 実行では、Engine の記録と同じ実行のターミナル側の記録',
+            pipeline: 'Pipeline の実行記録（Engine が記録）',
+            agent: 'Agent の実行記録（Engine が記録）',
+          },
+        }}
+      />
+    );
+    expect(jaHtml).toContain('>ターミナル<');
+    expect(jaHtml).toContain(
+      'title="ターミナルで捕捉した記録（OSC 633）。Pipeline 実行では、Engine の記録と同じ実行のターミナル側の記録"'
+    );
   });
 });

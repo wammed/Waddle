@@ -24,6 +24,8 @@ export interface CollapsibleStepRowLabels {
   cwd: string;
   origin: string;
   source: string;
+  sourceLabels?: Partial<Record<string, string>>;
+  sourceDescriptions?: Partial<Record<string, string>>;
   trust: string;
   duration: string;
   startedAt: string;
@@ -55,6 +57,16 @@ export interface CollapsibleStepRowProps {
   onDiagnoseRecord?: (record: ExecutionRecord) => void;
   relatedContext?: ExecutionRecord[];
   labels: CollapsibleStepRowLabels;
+}
+
+export function formatExecutionSource(
+  source: string,
+  labels: CollapsibleStepRowLabels
+): { label: string; description?: string } {
+  return {
+    label: labels.sourceLabels?.[source] ?? source,
+    description: labels.sourceDescriptions?.[source],
+  };
 }
 
 /** Returns true for non-zero failed/interrupted records eligible for explicit user diagnosis. */
@@ -153,6 +165,7 @@ export const CollapsibleStepRow: React.FC<CollapsibleStepRowProps> = ({
   const [showFullStoredOutput, setShowFullStoredOutput] = useState(false);
 
   const displayCommand = record.masked_command || record.command || '';
+  const sourceDisplay = formatExecutionSource(record.source, labels);
   const statusBadge = formatExecutionStatusBadge(record);
   const durationLabel = formatExecutionDuration(record.started_at, record.finished_at);
   const startedLabel = formatExecutionTimestamp(record.started_at);
@@ -248,7 +261,9 @@ export const CollapsibleStepRow: React.FC<CollapsibleStepRowProps> = ({
         <span className="history-step-cmd">
           {displayCommand || labels.noCommandText}
         </span>
-        <span className="history-meta-chip">{record.source}</span>
+        <span className="history-meta-chip" title={sourceDisplay.description}>
+          {sourceDisplay.label}
+        </span>
         <span className={`history-meta-chip trust-${record.trust}`}>{record.trust}</span>
         <span className="history-step-time">{durationLabel !== '-' ? durationLabel : startedLabel}</span>
       </button>
@@ -272,7 +287,10 @@ export const CollapsibleStepRow: React.FC<CollapsibleStepRowProps> = ({
             </div>
             <div>
               <span className="history-detail-key">{labels.source}:</span>{' '}
-              <span className="history-detail-val">{record.source}</span>
+              <span className="history-detail-val">
+                {sourceDisplay.label}
+                {sourceDisplay.description ? ` — ${sourceDisplay.description}` : ''}
+              </span>
             </div>
             <div>
               <span className="history-detail-key">{labels.trust}:</span>{' '}

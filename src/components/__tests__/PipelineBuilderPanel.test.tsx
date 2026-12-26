@@ -467,4 +467,97 @@ describe('Phase 8 Step 8.5/8.8 & Phase 9 Step 9.4: PipelineBuilderPanel', () => 
     expect(panelSrc).toContain('}, [runState]);');
     expect(panelSrc).toContain('() => initialRunState ?? INITIAL_PIPELINE_RUN_STATE');
   });
+
+  it('shows last-stage exit code note only for multi-stage executions regardless of result status', () => {
+    const threeStageEval: PipelinePolicyEvaluation = {
+      action: 'AgentSafe',
+      reason: 'ok',
+      matched_pattern: null,
+      composed_command: 'cat NoSuchFile | grep foo | wc -l',
+      segments: [
+        { index: 0, segment: 'cat NoSuchFile', action: 'AgentSafe', reason: 'ok' },
+        { index: 1, segment: 'grep foo', action: 'AgentSafe', reason: 'ok' },
+        { index: 2, segment: 'wc -l', action: 'AgentSafe', reason: 'ok' },
+      ],
+    };
+    const oneStageEval: PipelinePolicyEvaluation = {
+      action: 'AgentSafe',
+      reason: 'ok',
+      matched_pattern: null,
+      composed_command: 'pwd',
+      segments: [{ index: 0, segment: 'pwd', action: 'AgentSafe', reason: 'ok' }],
+    };
+
+    const enNote =
+      'Exit code is from the last stage only — a failure in an earlier stage is not reflected here';
+    const jaNote =
+      '終了コードは最終ステージのものです。途中のステージで失敗していても、ここには反映されません';
+
+    // 3-stage completed (en-US) -> note shown
+    const completedHtml = renderToStaticMarkup(
+      <I18nProvider language="en-US">
+        <PipelineBuilderPanel
+          initialRunState={{
+            ...INITIAL_PIPELINE_RUN_STATE,
+            phase: 'completed',
+            evaluation: threeStageEval,
+            result: makeResult('completed'),
+          }}
+        />
+      </I18nProvider>
+    );
+    expect(completedHtml).toContain('data-testid="pipeline-result-last-stage-note"');
+    expect(completedHtml).toContain(enNote);
+
+    // 3-stage failed (ja) -> note shown
+    const failedJaHtml = renderToStaticMarkup(
+      <I18nProvider language="ja">
+        <PipelineBuilderPanel
+          initialRunState={{
+            ...INITIAL_PIPELINE_RUN_STATE,
+            phase: 'failed',
+            evaluation: threeStageEval,
+            result: makeResult('failed'),
+          }}
+        />
+      </I18nProvider>
+    );
+    expect(failedJaHtml).toContain(jaNote);
+
+    // 3-stage interrupted (phase='failed', result.status='interrupted') -> note shown
+    const interruptedHtml = renderToStaticMarkup(
+      <I18nProvider language="en-US">
+        <PipelineBuilderPanel
+          initialRunState={{
+            ...INITIAL_PIPELINE_RUN_STATE,
+            phase: 'failed',
+            evaluation: threeStageEval,
+            result: {
+              ...makeResult('failed'),
+              status: 'interrupted',
+              exit_code: 130,
+              termination_reason: 'cancelled_by_user',
+            },
+          }}
+        />
+      </I18nProvider>
+    );
+    expect(interruptedHtml).toContain(enNote);
+
+    // 1-stage completed -> note NOT shown
+    const oneStageHtml = renderToStaticMarkup(
+      <I18nProvider language="en-US">
+        <PipelineBuilderPanel
+          initialRunState={{
+            ...INITIAL_PIPELINE_RUN_STATE,
+            phase: 'completed',
+            evaluation: oneStageEval,
+            result: makeResult('completed'),
+          }}
+        />
+      </I18nProvider>
+    );
+    expect(oneStageHtml).not.toContain('data-testid="pipeline-result-last-stage-note"');
+    expect(oneStageHtml).not.toContain(enNote);
+  });
 });
