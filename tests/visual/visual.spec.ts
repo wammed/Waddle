@@ -47,3 +47,83 @@ test.describe('Waddle Visual Regression Testing', () => {
     });
   });
 });
+
+test.describe('Waddle Panel State Visual Regression', () => {
+  test.beforeEach(async ({ page }) => {
+    const errors: string[] = [];
+    page.on('pageerror', (err) => {
+      errors.push(err.message);
+      console.error('PAGE ERROR:', err.message);
+    });
+    // Freeze Date.now() for deterministic TTL countdown rendering (without pausing timers)
+    await page.addInitScript(() => {
+      const fixed = Date.parse('2026-12-26T12:00:00Z');
+      Date.now = () => fixed;
+    });
+    await page.goto('/tests/visual/panels.html');
+    await page.waitForSelector('body[data-panels-ready="true"]', { timeout: 15000 });
+    await page.evaluate(async () => {
+      await document.fonts.ready;
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    });
+    expect(errors).toEqual([]);
+  });
+
+  test('TC-VISUAL-05: Approval card pending state with TTL', async ({ page }) => {
+    const panel = page.locator('#panel-approval-pending');
+    await expect(panel).toBeVisible();
+    await expect(panel.getByTestId('agent-approval-ttl')).toBeVisible();
+    await expect(panel).toHaveScreenshot('approval-card-pending.png', {
+      maxDiffPixelRatio: 0.05,
+    });
+  });
+
+  test('TC-VISUAL-06: Approval card approved not-executed state', async ({ page }) => {
+    const panel = page.locator('#panel-approval-approved');
+    await expect(panel).toBeVisible();
+    await expect(panel).toHaveScreenshot('approval-card-approved-unexecuted.png', {
+      maxDiffPixelRatio: 0.05,
+    });
+  });
+
+  test('TC-VISUAL-07: Agent Run panel running state', async ({ page }) => {
+    const panel = page.locator('#panel-agent-run-running');
+    await expect(panel).toBeVisible();
+    await expect(panel).toHaveScreenshot('agent-run-running.png', {
+      maxDiffPixelRatio: 0.05,
+    });
+  });
+
+  test('TC-VISUAL-08: Agent Run panel completed terminal state', async ({ page }) => {
+    const panel = page.locator('#panel-agent-run-completed');
+    await expect(panel).toBeVisible();
+    await expect(panel).toHaveScreenshot('agent-run-completed.png', {
+      maxDiffPixelRatio: 0.05,
+    });
+  });
+
+  test('TC-VISUAL-09: Pipeline panel stage editing state', async ({ page }) => {
+    const panel = page.locator('#panel-pipeline-editing');
+    await expect(panel).toBeVisible();
+    await expect(panel).toHaveScreenshot('pipeline-editing.png', {
+      maxDiffPixelRatio: 0.05,
+    });
+  });
+
+  test('TC-VISUAL-10: Pipeline panel evaluation result (Review)', async ({ page }) => {
+    const panel = page.locator('#panel-pipeline-eval-review');
+    await expect(panel).toBeVisible();
+    await expect(panel).toHaveScreenshot('pipeline-eval-review.png', {
+      maxDiffPixelRatio: 0.05,
+    });
+  });
+
+  test('TC-VISUAL-11: History panel commands view with source labels', async ({ page }) => {
+    const panel = page.locator('#panel-history-normal');
+    await expect(panel).toBeVisible();
+    await expect(panel.locator('[data-record-id]')).toHaveCount(3);
+    await expect(panel).toHaveScreenshot('history-commands-normal.png', {
+      maxDiffPixelRatio: 0.05,
+    });
+  });
+});

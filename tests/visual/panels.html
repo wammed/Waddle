@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Waddle Panel State Visual Harness</title>
+  <link rel="stylesheet" href="/src/index.css" />
+  <style>
+    html, body {
+      height: auto;
+      min-height: 100%;
+      overflow: auto;
+      background-color: #0b0d13;
+      color: #f0f6fc;
+      font-family: var(--font-sans);
+      margin: 0;
+      padding: 20px;
+    }
+    .panel-harness-card {
+      margin-bottom: 24px;
+      padding: 16px;
+      background: #0c0e14;
+      border: 1px solid #30363d;
+      border-radius: 8px;
+      width: fit-content;
+    }
+    .panel-harness-title {
+      font-size: 13px;
+      color: #94a3b8;
+      margin: 0 0 12px 0;
+      font-weight: 600;
+    }
+    .panel-slot {
+      width: 440px;
+      background: var(--bg-secondary);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+    }
+    .panel-slot.wide {
+      width: 480px;
+    }
+  </style>
+</head>
+<body>
+  <div id="panels-root"></div>
+  <script type="module" src="./panels.tsx"></script>
+</body>
+</html>
