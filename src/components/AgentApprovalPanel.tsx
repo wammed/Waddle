@@ -29,6 +29,36 @@ export interface AgentApprovalPanelProps {
   onSnapshotChange?: (snapshot: AgentApprovalSnapshot) => void;
   /** Monotonic signal incremented when the active run transitions into `awaiting_approval`. */
   refreshTrigger?: number;
+  /** Currently active Agent run ID for display scoping when `resetApprovalsOnRunStart` is enabled. */
+  currentRunId?: string | null;
+  /** Mirrors `ai.agent_reset_approvals_on_run_start` (defaults to true). */
+  resetApprovalsOnRunStart?: boolean;
+}
+
+export function filterApprovalSnapshotForDisplay(
+  snapshot: AgentApprovalSnapshot,
+  currentRunId?: string | null,
+  resetApprovalsOnRunStart = true
+): AgentApprovalSnapshot {
+  if (!resetApprovalsOnRunStart) {
+    return snapshot;
+  }
+  const activeRunId = currentRunId?.trim() || null;
+  return {
+    ...snapshot,
+    items: snapshot.items.filter((item) => {
+      if (activeRunId && item.run_id === activeRunId) {
+        return true;
+      }
+      return (
+        item.run_id.startsWith('pipe_') &&
+        (item.state === 'pending' || item.state === 'approved_not_executed')
+      );
+    }),
+    blocked_notices: activeRunId
+      ? snapshot.blocked_notices.filter((n) => n.run_id === activeRunId)
+      : [],
+  };
 }
 
 export function formatRemainingTtl(expiresAtMs: number, nowMs: number): string {
@@ -71,6 +101,8 @@ export const AgentApprovalPanel: React.FC<AgentApprovalPanelProps> = ({
   initialSnapshot,
   onSnapshotChange,
   refreshTrigger,
+  currentRunId,
+  resetApprovalsOnRunStart = true,
 }) => {
   const { t } = useI18n();
   const a = t.copilot.agentTab;
@@ -119,8 +151,14 @@ export const AgentApprovalPanel: React.FC<AgentApprovalPanelProps> = ({
     void refreshSnapshot();
   }, [refreshTrigger, refreshSnapshot]);
 
-  // Local 1s countdown tick while any pending item has expires_at_ms.
-  const hasActiveTtl = snapshot.items.some(shouldShowApprovalTtl);
+  const visibleSnapshot = filterApprovalSnapshotForDisplay(
+    snapshot,
+    currentRunId,
+    resetApprovalsOnRunStart
+  );
+
+  // Local 1s countdown tick while any visible pending item has expires_at_ms.
+  const hasActiveTtl = visibleSnapshot.items.some(shouldShowApprovalTtl);
   useEffect(() => {
     if (!hasActiveTtl) return;
     setNowMs(Date.now());
@@ -336,7 +374,7 @@ export const AgentApprovalPanel: React.FC<AgentApprovalPanelProps> = ({
   };
 
   const hasAnyItems =
-    snapshot.items.length > 0 || snapshot.blocked_notices.length > 0;
+    visibleSnapshot.items.length > 0 || visibleSnapshot.blocked_notices.length > 0;
 
   return (
     <div
@@ -386,8 +424,8 @@ export const AgentApprovalPanel: React.FC<AgentApprovalPanelProps> = ({
         <div className="agent-approval-empty">{a.emptyState}</div>
       ) : (
         <div className="agent-approval-list">
-          {snapshot.blocked_notices.map(renderBlockedCard)}
-          {snapshot.items.map(renderApprovalCard)}
+          {visibleSnapshot.blocked_notices.map(renderBlockedCard)}
+          {visibleSnapshot.items.map(renderApprovalCard)}
         </div>
       )}
     </div>

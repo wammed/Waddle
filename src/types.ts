@@ -49,6 +49,7 @@ export interface AiConfig {
   temperature: number;
   custom_system_prompt?: string;
   enable_project_rules?: boolean;
+  agent_reset_approvals_on_run_start?: boolean;
 }
 
 export type ShellIntegrationMode = 'auto' | 'off';

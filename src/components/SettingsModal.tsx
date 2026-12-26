@@ -1369,6 +1369,61 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </span>
               </label>
             </div>
+
+            <div style={{
+              display: 'flex',
+              alignItems: 'flex-start',
+              justifyContent: 'space-between',
+              padding: '12px 14px',
+              background: 'rgba(255, 255, 255, 0.02)',
+              border: '1px solid rgba(255, 255, 255, 0.06)',
+              borderRadius: '8px',
+              marginTop: '12px',
+            }}>
+              <div style={{ paddingRight: '16px' }}>
+                <div style={{ fontSize: '13px', fontWeight: 600, color: '#f8fafc', marginBottom: '4px' }}>
+                  {selectedLang === 'ja' ? 'Agent Run 開始時に承認残骸をリセット' : 'Reset stale approvals on Agent Run start'}
+                </div>
+                <div style={{ fontSize: '12px', color: '#94a3b8', lineHeight: 1.5 }}>
+                  {selectedLang === 'ja'
+                    ? '新しい Agent Run の開始前に期限切れを掃除したうえで、終了済み run の承認チケットをメモリと承認リストから整理します（監査ログと進行中の Pipeline 承認は保持します）'
+                    : 'Sweeps expired approvals and clears tickets from finished runs before starting a new Agent Run (audit logs and active Pipeline approvals are preserved)'}
+                </div>
+              </div>
+              <label className="toggle-switch" style={{ position: 'relative', display: 'inline-block', width: '44px', height: '24px', flexShrink: 0 }}>
+                <input
+                  type="checkbox"
+                  checked={formData.ai.agent_reset_approvals_on_run_start ?? true}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setFormData((prev) => ({
+                      ...prev,
+                      ai: { ...prev.ai, agent_reset_approvals_on_run_start: checked },
+                    }));
+                  }}
+                  style={{ opacity: 0, width: 0, height: 0 }}
+                />
+                <span style={{
+                  position: 'absolute',
+                  cursor: 'pointer',
+                  top: 0, left: 0, right: 0, bottom: 0,
+                  backgroundColor: (formData.ai.agent_reset_approvals_on_run_start ?? true) ? 'var(--accent)' : 'rgba(255, 255, 255, 0.2)',
+                  borderRadius: '24px',
+                  transition: '0.2s',
+                }}>
+                  <span style={{
+                    position: 'absolute',
+                    height: '18px',
+                    width: '18px',
+                    left: (formData.ai.agent_reset_approvals_on_run_start ?? true) ? '23px' : '3px',
+                    bottom: '3px',
+                    backgroundColor: '#fff',
+                    borderRadius: '50%',
+                    transition: '0.2s',
+                  }} />
+                </span>
+              </label>
+            </div>
           </div>
 
           {/* Terminal Appearance Section */}

@@ -19,6 +19,8 @@ pub struct AiConfig {
     pub custom_system_prompt: Option<String>,
     #[serde(default = "default_true")]
     pub enable_project_rules: bool,
+    #[serde(default = "default_true")]
+    pub agent_reset_approvals_on_run_start: bool,
 }
 
 fn default_true() -> bool {
@@ -63,6 +65,7 @@ impl Default for AiConfig {
             temperature: 0.2,
             custom_system_prompt: None,
             enable_project_rules: true,
+            agent_reset_approvals_on_run_start: true,
         }
     }
 }
@@ -910,6 +913,14 @@ mod tests {
         assert!(loaded_partial.ai.validate_all().is_ok());
         assert!(loaded_partial.terminal.watchdog_enabled);
         assert!(loaded_partial.terminal.watchdog_auto_analyze);
+        assert!(loaded_partial.ai.agent_reset_approvals_on_run_start);
+
+        // Saving and loading explicit agent_reset_approvals_on_run_start=false preserves it
+        let mut reset_off = loaded_partial.clone();
+        reset_off.ai.agent_reset_approvals_on_run_start = false;
+        manager.save(&reset_off).unwrap();
+        let reloaded_reset_off = manager.load();
+        assert!(!reloaded_reset_off.ai.agent_reset_approvals_on_run_start);
 
         // Legacy config with explicit watchdog_auto_analyze=false preserves it and defaults watchdog_enabled=true
         let legacy_auto_off = r#"{

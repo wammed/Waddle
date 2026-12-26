@@ -12,7 +12,11 @@ import {
   createStepApprovalViaIpc,
   denySingleStepViaIpc,
 } from '../../services/agentApprovalState';
-import { AgentApprovalPanel, formatRemainingTtl } from '../AgentApprovalPanel';
+import {
+  AgentApprovalPanel,
+  filterApprovalSnapshotForDisplay,
+  formatRemainingTtl,
+} from '../AgentApprovalPanel';
 import { AiSidebar } from '../AiSidebar';
 import type {
   AgentApprovalSnapshot,
@@ -144,7 +148,11 @@ describe('Phase 6 Step 6.6: AgentApprovalPanel & strict per-step approval UI', (
 
     const htmlJa = renderToStaticMarkup(
       <I18nProvider language="ja">
-        <AgentApprovalPanel cwd={baseContext.cwd} initialSnapshot={snapshot} />
+        <AgentApprovalPanel
+          cwd={baseContext.cwd}
+          initialSnapshot={snapshot}
+          currentRunId="run_66"
+        />
       </I18nProvider>
     );
 
@@ -186,6 +194,13 @@ describe('Phase 6 Step 6.6: AgentApprovalPanel & strict per-step approval UI', (
           onInsertCommand={vi.fn()}
           onExecuteCommand={vi.fn()}
           activeTab="agent"
+          aiConfig={{
+            provider: 'ollama',
+            ollama_endpoint: 'http://127.0.0.1:11434',
+            ollama_model: 'llama3.2',
+            temperature: 0.2,
+            agent_reset_approvals_on_run_start: false,
+          }}
           initialAgentSnapshot={{
             items: [],
             blocked_notices: [makeBlockedNotice()],
@@ -336,7 +351,11 @@ describe('Phase 6 Step 6.6: AgentApprovalPanel & strict per-step approval UI', (
 
     const htmlEn = renderToStaticMarkup(
       <I18nProvider language="en-US">
-        <AgentApprovalPanel cwd={baseContext.cwd} initialSnapshot={snapshot} />
+        <AgentApprovalPanel
+          cwd={baseContext.cwd}
+          initialSnapshot={snapshot}
+          currentRunId="run_66"
+        />
       </I18nProvider>
     );
     expect(htmlEn).toContain('Expires in ');
@@ -345,7 +364,11 @@ describe('Phase 6 Step 6.6: AgentApprovalPanel & strict per-step approval UI', (
 
     const htmlJa = renderToStaticMarkup(
       <I18nProvider language="ja">
-        <AgentApprovalPanel cwd={baseContext.cwd} initialSnapshot={snapshot} />
+        <AgentApprovalPanel
+          cwd={baseContext.cwd}
+          initialSnapshot={snapshot}
+          currentRunId="run_66"
+        />
       </I18nProvider>
     );
     expect(htmlJa).toContain('有効期限まで ');
@@ -358,9 +381,89 @@ describe('Phase 6 Step 6.6: AgentApprovalPanel & strict per-step approval UI', (
         <AgentApprovalPanel
           cwd={baseContext.cwd}
           initialSnapshot={{ ...snapshot, items: [approvedItem] }}
+          currentRunId="run_66"
         />
       </I18nProvider>
     );
     expect(approvedOnlyHtml).not.toContain('data-testid="agent-approval-ttl"');
+  });
+
+  it('scopes approval list to current run and active Pipeline approvals when reset setting is ON', () => {
+    const snapshot: AgentApprovalSnapshot = {
+      items: [
+        makeDisplayInfo({ approval_id: 'apr_curr', run_id: 'run_curr', state: 'pending' }),
+        makeDisplayInfo({ approval_id: 'apr_old', run_id: 'run_old', state: 'pending' }),
+        makeDisplayInfo({
+          approval_id: 'apr_pipe_active',
+          run_id: 'pipe_live',
+          state: 'approved_not_executed',
+        }),
+        makeDisplayInfo({
+          approval_id: 'apr_pipe_done',
+          run_id: 'pipe_done',
+          state: 'consumed',
+        }),
+      ],
+      blocked_notices: [
+        makeBlockedNotice({ notice_id: 'blk_curr', run_id: 'run_curr' }),
+        makeBlockedNotice({ notice_id: 'blk_old', run_id: 'run_old' }),
+      ],
+      allows_batch_approval: false,
+      allows_preapproval_list: false,
+    };
+
+    // ON with currentRunId: current run + non-terminal pipe_* only; blocked notices scoped to current run
+    const scopedOn = filterApprovalSnapshotForDisplay(snapshot, 'run_curr', true);
+    expect(scopedOn.items.map((i) => i.approval_id)).toEqual(['apr_curr', 'apr_pipe_active']);
+    expect(scopedOn.blocked_notices.map((n) => n.notice_id)).toEqual(['blk_curr']);
+
+    // ON without currentRunId: non-terminal pipe_* only; no stale Agent items or blocked notices
+    const scopedNoRun = filterApprovalSnapshotForDisplay(snapshot, null, true);
+    expect(scopedNoRun.items.map((i) => i.approval_id)).toEqual(['apr_pipe_active']);
+    expect(scopedNoRun.blocked_notices).toEqual([]);
+
+    // OFF: displays everything (legacy behavior)
+    const scopedOff = filterApprovalSnapshotForDisplay(snapshot, 'run_curr', false);
+    expect(scopedOff.items.map((i) => i.approval_id)).toEqual([
+      'apr_curr',
+      'apr_old',
+      'apr_pipe_active',
+      'apr_pipe_done',
+    ]);
+    expect(scopedOff.blocked_notices.map((n) => n.notice_id)).toEqual(['blk_curr', 'blk_old']);
+
+    // Verify rendered HTML reflects scoping
+    const htmlOn = renderToStaticMarkup(
+      <I18nProvider language="en-US">
+        <AgentApprovalPanel
+          cwd={baseContext.cwd}
+          initialSnapshot={snapshot}
+          currentRunId="run_curr"
+          resetApprovalsOnRunStart={true}
+        />
+      </I18nProvider>
+    );
+    expect(htmlOn).toContain('apr_curr');
+    expect(htmlOn).toContain('apr_pipe_active');
+    expect(htmlOn).not.toContain('apr_old');
+    expect(htmlOn).not.toContain('apr_pipe_done');
+    expect(htmlOn).toContain('blk_curr');
+    expect(htmlOn).not.toContain('blk_old');
+
+    const htmlOff = renderToStaticMarkup(
+      <I18nProvider language="en-US">
+        <AgentApprovalPanel
+          cwd={baseContext.cwd}
+          initialSnapshot={snapshot}
+          currentRunId="run_curr"
+          resetApprovalsOnRunStart={false}
+        />
+      </I18nProvider>
+    );
+    expect(htmlOff).toContain('apr_curr');
+    expect(htmlOff).toContain('apr_old');
+    expect(htmlOff).toContain('apr_pipe_active');
+    expect(htmlOff).toContain('apr_pipe_done');
+    expect(htmlOff).toContain('blk_old');
   });
 });

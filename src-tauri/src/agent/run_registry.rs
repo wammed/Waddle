@@ -393,6 +393,33 @@ impl AgentRunRegistry {
         self.order.lock().clone()
     }
 
+    /// Sweeps overdue Pending approvals with audit logging, then purges terminal tickets
+    /// and non-terminal Agent tickets belonging to inactive runs (`agent_reset_approvals_on_run_start`).
+    ///
+    /// Must run before any ticket for `new_run_id` is submitted. Never removes SQLite audit rows
+    /// or non-terminal Pipeline (`pipe_*`) approvals.
+    pub async fn reset_inactive_approvals(
+        &self,
+        new_run_id: &str,
+        approval_registry: &Arc<tokio::sync::Mutex<ApprovalRegistry>>,
+        history_store: &HistoryStore,
+        now_ms: i64,
+    ) -> Result<usize, RunRegistryError> {
+        let active_run_ids: std::collections::HashSet<String> = self
+            .runs
+            .lock()
+            .iter()
+            .filter(|(_, handle)| !handle.cached_snapshot().state.is_terminal())
+            .map(|(rid, _)| rid.clone())
+            .collect();
+        let mut reg = approval_registry.lock().await;
+        reg.sweep_timeouts_with_audit(now_ms, Some(history_store))
+            .map_err(|e| RunRegistryError::WiringFailed {
+                detail: format!("failed to sweep timed-out approvals before reset: {e:?}"),
+            })?;
+        Ok(reg.purge_requests_for_inactive_runs(new_run_id, &active_run_ids))
+    }
+
     /// Builds default `ApprovalSubmissionSpec` values for every `RequiresApprovalNotExecuted`
     /// step in `plan`, preserving exact command strings for Phase 6 live re-evaluation.
     pub fn build_approval_specs(
@@ -2516,6 +2543,115 @@ mod tests {
 
         // (3) Watchdog: exactly 1 Engine event
         assert_eq!(wd_service.metrics().total_events, 1);
+
+        let _ = pty.close(&sid).await;
+    }
+
+    #[tokio::test]
+    async fn step2_reset_inactive_approvals_sweeps_purges_and_preserves_active_and_pipeline() {
+        use crate::agent_review::approval::ApprovalRequestParams;
+
+        let ws = TempWorkspace::new("step2_reset_inactive");
+        let pty = Arc::new(PtyManager::new());
+        let approvals = Arc::new(tokio::sync::Mutex::new(ApprovalRegistry::new()));
+        let store = Arc::new(HistoryStore::open_in_memory().unwrap());
+        let supervisor = Arc::new(ProcessSupervisor::with_timeouts(
+            Duration::from_secs(10),
+            Duration::from_secs(3),
+        ));
+        let registry = AgentRunRegistry::with_components(
+            supervisor,
+            Arc::new(Mutex::new(ExecutionContextRegistry::new())),
+        );
+
+        // Start one active (AwaitingApproval) Agent run so it stays non-terminal in `registry`.
+        let sid = provision_bash(&registry, &pty, &ws, "run-active").await;
+        let plan = make_plan(vec![review_step(1, "printf ACTIVE_RUN", ws.path())]);
+        let specs = AgentRunRegistry::build_approval_specs(
+            "run-active",
+            &plan,
+            Some(&ws.path_str()),
+            &ws.path_str(),
+        );
+        registry
+            .start_registered_run(
+                "run-active".to_string(),
+                sid.clone(),
+                sample_analysis(),
+                plan,
+                "active".to_string(),
+                Some(ws.path_str()),
+                Some(ws.path_str()),
+                None,
+                specs,
+                DelegationConfig::default(),
+                RunDriverSource::MockDriver(Arc::new(ScriptedDriver { fail_message: None })),
+                Arc::clone(&pty),
+                Arc::clone(&approvals),
+                Arc::clone(&store),
+                None,
+                1_000,
+            )
+            .await
+            .unwrap();
+
+        // Seed stale overdue Agent ticket (absent from registry) and non-terminal Pipeline ticket.
+        {
+            let ctx = AgentNormalizationContext::from_workspace_path_opt(Some(ws.path()), true);
+            let mut reg = approvals.lock().await;
+            reg.submit_step_command_with_audit(
+                ApprovalRequestParams {
+                    approval_id: "apr_stale_old".to_string(),
+                    run_id: "run-stale-old".to_string(),
+                    step_index: 1,
+                    session_id: sid.clone(),
+                    pane_id: None,
+                    workspace_root: Some(ws.path_str()),
+                    cwd: ws.path_str(),
+                    raw_command: "cargo test".to_string(),
+                    created_at_ms: 1_000,
+                    timeout_ms: Some(1_000),
+                },
+                &ctx,
+                Some(&store),
+            )
+            .unwrap();
+            reg.submit_step_command_with_audit(
+                ApprovalRequestParams {
+                    approval_id: "apr_pipe_live".to_string(),
+                    run_id: "pipe_live_1".to_string(),
+                    step_index: 0,
+                    session_id: sid.clone(),
+                    pane_id: None,
+                    workspace_root: Some(ws.path_str()),
+                    cwd: ws.path_str(),
+                    raw_command: "cargo test".to_string(),
+                    created_at_ms: 1_000,
+                    timeout_ms: Some(60_000),
+                },
+                &ctx,
+                Some(&store),
+            )
+            .unwrap();
+        }
+
+        // Sweep (now=3_000 expires apr_stale_old with timeout audit) -> purge inactive Agent tickets.
+        let purged = registry
+            .reset_inactive_approvals("run-new", &approvals, &store, 3_000)
+            .await
+            .unwrap();
+        assert_eq!(purged, 1);
+
+        let reg = approvals.lock().await;
+        assert!(reg.get("apr_stale_old").is_none());
+        assert!(reg.get("apr_run-active_1").is_some());
+        assert!(reg.get("apr_pipe_live").is_some());
+        drop(reg);
+
+        let stale_audit = store
+            .query_audit_entries(Some("run-stale-old"), Some(10))
+            .unwrap();
+        assert!(stale_audit.iter().any(|e| e.approval_status == "timeout"));
 
         let _ = pty.close(&sid).await;
     }

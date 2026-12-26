@@ -1230,6 +1230,44 @@ impl ApprovalRegistry {
         Ok(count)
     }
 
+    /// Removes stale in-memory approval requests when starting a new Agent run (Step 2).
+    ///
+    /// - Always removes requests whose own state is terminal (`Consumed`, `Denied`, `TimedOut`).
+    /// - For non-terminal requests (`Pending`, `ApprovedNotExecuted`), preserves:
+    ///   - Pipeline approvals (`run_id.starts_with("pipe_")`), which are not tracked in `AgentRunRegistry`.
+    ///   - Requests belonging to `new_run_id`.
+    ///   - Requests whose `run_id` is in `active_agent_run_ids` (non-terminal Agent runs).
+    /// - Removes all other non-terminal Agent requests (terminal or absent from `AgentRunRegistry`).
+    /// - Never modifies SQLite audit logs or `blocked_notices`.
+    pub fn purge_requests_for_inactive_runs(
+        &mut self,
+        new_run_id: &str,
+        active_agent_run_ids: &std::collections::HashSet<String>,
+    ) -> usize {
+        let to_remove: Vec<String> = self
+            .requests
+            .iter()
+            .filter_map(|(approval_id, req)| {
+                if req.state.is_terminal() {
+                    return Some(approval_id.clone());
+                }
+                if req.run_id == new_run_id
+                    || req.run_id.starts_with("pipe_")
+                    || active_agent_run_ids.contains(&req.run_id)
+                {
+                    None
+                } else {
+                    Some(approval_id.clone())
+                }
+            })
+            .collect();
+        for id in &to_remove {
+            self.requests.remove(id);
+            self.issued_tickets.remove(id);
+        }
+        to_remove.len()
+    }
+
     /// Returns deterministically ordered Step 6.6 display snapshot after sweeping timeouts.
     pub fn list_snapshot(&mut self, now_ms: i64, run_id: Option<&str>) -> AgentApprovalSnapshot {
         let _ = self.sweep_timeouts(now_ms);
@@ -3459,5 +3497,131 @@ mod tests {
             rollback_err,
             ApprovalModelError::RequestTimedOut { .. }
         ));
+    }
+
+    #[test]
+    fn purge_requests_for_inactive_runs_sweeps_then_preserves_active_new_and_pipeline() {
+        let ws = TempCwdGuard::new("purge_inactive");
+        let ctx = AgentNormalizationContext::with_workspace_and_cwd_paths(None, None, false);
+        let store = HistoryStore::open_in_memory().unwrap();
+        let mut registry = ApprovalRegistry::new();
+        let base_t = 1_766_000_000_000i64;
+
+        let mk = |id: &str, run_id: &str, cmd: &str, timeout_ms: Option<i64>| {
+            let mut p = base_params(id, 1, cmd);
+            p.run_id = run_id.to_string();
+            p.cwd = ws.path_str();
+            p.created_at_ms = base_t;
+            p.timeout_ms = timeout_ms;
+            p
+        };
+
+        // 1. Overdue Pending on inactive run -> swept to TimedOut (with audit row) then purged
+        registry
+            .submit_step_command_with_audit(
+                mk("apr_old_exp", "run_old_exp", "cargo test", Some(1_000)),
+                &ctx,
+                Some(&store),
+            )
+            .unwrap();
+        // 2. Active non-terminal Agent run Pending -> kept
+        registry
+            .submit_step_command_with_audit(
+                mk("apr_active", "run_active", "cargo test", Some(60_000)),
+                &ctx,
+                Some(&store),
+            )
+            .unwrap();
+        // 3. New Agent run Pending -> kept
+        registry
+            .submit_step_command_with_audit(
+                mk("apr_new", "run_new", "cargo test", Some(60_000)),
+                &ctx,
+                Some(&store),
+            )
+            .unwrap();
+        // 4. Terminal (Denied) on active run -> purged (terminal ticket itself)
+        registry
+            .submit_step_command_with_audit(
+                mk("apr_active_deny", "run_active", "git push", Some(60_000)),
+                &ctx,
+                Some(&store),
+            )
+            .unwrap();
+        registry
+            .deny_single_step_display_with_audit("apr_active_deny", base_t + 10, None, Some(&store))
+            .unwrap();
+        // 5. Inactive run ApprovedNotExecuted -> purged
+        registry
+            .submit_step_command_with_audit(
+                mk("apr_done_ok", "run_done", "npm run build", Some(60_000)),
+                &ctx,
+                Some(&store),
+            )
+            .unwrap();
+        registry
+            .approve_single_step_display_with_audit(
+                "apr_done_ok",
+                base_t + 10,
+                None,
+                &ctx,
+                Some(&store),
+            )
+            .unwrap();
+        // 6. Pipeline non-terminal Pending -> preserved even though not in active_agent_run_ids
+        registry
+            .submit_step_command_with_audit(
+                mk("apr_pipe_pending", "pipe_123", "cargo test", Some(60_000)),
+                &ctx,
+                Some(&store),
+            )
+            .unwrap();
+        // 7. Pipeline terminal (Denied) -> purged
+        registry
+            .submit_step_command_with_audit(
+                mk("apr_pipe_denied", "pipe_456", "git push", Some(60_000)),
+                &ctx,
+                Some(&store),
+            )
+            .unwrap();
+        registry
+            .deny_single_step_display_with_audit("apr_pipe_denied", base_t + 10, None, Some(&store))
+            .unwrap();
+        // 8. Blocked notice -> untouched
+        registry
+            .submit_step_command_with_audit(
+                mk("apr_blk_old", "run_old_exp", "rm -rf /", Some(60_000)),
+                &ctx,
+                Some(&store),
+            )
+            .unwrap();
+
+        let swept = registry
+            .sweep_timeouts_with_audit(base_t + 5_000, Some(&store))
+            .unwrap();
+        assert_eq!(swept, 1);
+
+        let mut active = std::collections::HashSet::new();
+        active.insert("run_active".to_string());
+        let purged = registry.purge_requests_for_inactive_runs("run_new", &active);
+        assert_eq!(purged, 4); // apr_old_exp, apr_active_deny, apr_done_ok, apr_pipe_denied
+
+        assert!(registry.get("apr_old_exp").is_none());
+        assert!(registry.get("apr_active_deny").is_none());
+        assert!(registry.get("apr_done_ok").is_none());
+        assert!(registry.get("apr_pipe_denied").is_none());
+        assert!(registry.get("apr_active").is_some());
+        assert!(registry.get("apr_new").is_some());
+        assert!(registry.get("apr_pipe_pending").is_some());
+        assert!(!registry
+            .list_snapshot(base_t + 5_000, None)
+            .blocked_notices
+            .is_empty());
+
+        // Timeout audit row written before purge remains intact in SQLite
+        let exp_audit = store
+            .query_audit_entries(Some("run_old_exp"), Some(10))
+            .unwrap();
+        assert!(exp_audit.iter().any(|e| e.approval_status == "timeout"));
     }
 }

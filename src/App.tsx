@@ -39,6 +39,7 @@ const DEFAULT_CONFIG: AppConfig = {
     openai_compat_endpoint: 'http://127.0.0.1:1234/v1',
     openai_compat_model: '',
     temperature: 0.2,
+    agent_reset_approvals_on_run_start: true,
   },
   terminal: {
     font_family: "'JetBrainsMono Nerd Font', 'JetBrains Mono', 'Symbols Nerd Font Mono', monospace",

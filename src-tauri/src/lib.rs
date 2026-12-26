@@ -988,6 +988,19 @@ async fn agent_start_run(
         history_store: Arc::clone(&state.history_store),
     };
 
+    if cfg.ai.agent_reset_approvals_on_run_start {
+        state
+            .agent_run_registry
+            .reset_inactive_approvals(
+                &run_id,
+                &state.approval_registry,
+                &state.history_store,
+                now_ms,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+
     state
         .agent_run_registry
         .start_registered_run(

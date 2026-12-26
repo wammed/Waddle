@@ -850,6 +850,8 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({
             activeSessionId={activeSessionId}
             initialSnapshot={initialAgentSnapshot}
             refreshTrigger={approvalRefreshTrigger}
+            currentRunId={agentRunSnapshot?.run_id ?? null}
+            resetApprovalsOnRunStart={aiConfig?.agent_reset_approvals_on_run_start !== false}
           />
         </div>
       )}
