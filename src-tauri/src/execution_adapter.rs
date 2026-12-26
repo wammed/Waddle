@@ -506,6 +506,7 @@ pub(crate) fn validate_pipeline_safe_request(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn validate_pipeline_approved_request(
     pipeline_run_id: &str,
+    expected_session_id: &str,
     approval_id: &str,
     expected_raw_command: &str,
     expected_cwd: &str,
@@ -535,6 +536,14 @@ pub(crate) fn validate_pipeline_approved_request(
     if request.session_id.trim().is_empty() {
         return Err(SupervisorError::RequestMismatch {
             detail: "CommandRequest.session_id must not be empty".to_string(),
+        });
+    }
+    if request.session_id != expected_session_id {
+        return Err(SupervisorError::RequestMismatch {
+            detail: format!(
+                "CommandRequest.session_id '{}' does not match approved pipeline session '{}'",
+                request.session_id, expected_session_id
+            ),
         });
     }
     if request.run_id.as_deref() != Some(pipeline_run_id) {

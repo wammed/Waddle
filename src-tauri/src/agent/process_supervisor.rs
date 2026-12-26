@@ -1051,24 +1051,38 @@ impl ExecutionAdapter for ProcessSupervisor {
                 });
             }
 
-            // Validate CommandRequest against stored ApprovalRequest BEFORE consuming ticket.
-            let permit: Phase7ApprovedExecutionPermit = {
+            // 1. Validate CommandRequest against stored ApprovalRequest BEFORE locking or
+            //    consuming the single-use ticket (REV-01).
+            let (expected_session_id, expected_raw_command, expected_cwd) = {
+                let reg_guard = registry.lock().await;
+                let approval_req = reg_guard.get(approval_id).ok_or_else(|| {
+                    ApprovalModelError::UnknownApprovalId {
+                        approval_id: approval_id.to_string(),
+                    }
+                })?;
+                (
+                    approval_req.session_id.clone(),
+                    approval_req.raw_command.clone(),
+                    approval_req.cwd.clone(),
+                )
+            };
+            validate_pipeline_approved_request(
+                pipeline_run_id,
+                &expected_session_id,
+                approval_id,
+                &expected_raw_command,
+                &expected_cwd,
+                request,
+            )?;
+
+            // 2. Acquire PTY session lock BEFORE consuming the ticket so contention or a
+            //    missing session never burns a single-use approval (REV-02).
+            pty.lock_session_for_run(&request.session_id, pipeline_run_id)
+                .await?;
+
+            // 3. Consume single-use ticket; unlock on any failure before returning.
+            let consume_res = {
                 let mut reg_guard = registry.lock().await;
-                let (expected_raw_command, expected_cwd) = {
-                    let approval_req = reg_guard.get(approval_id).ok_or_else(|| {
-                        ApprovalModelError::UnknownApprovalId {
-                            approval_id: approval_id.to_string(),
-                        }
-                    })?;
-                    (approval_req.raw_command.clone(), approval_req.cwd.clone())
-                };
-                validate_pipeline_approved_request(
-                    pipeline_run_id,
-                    approval_id,
-                    &expected_raw_command,
-                    &expected_cwd,
-                    request,
-                )?;
                 reg_guard.consume_issued_ticket_for_phase7_with_audit(
                     approval_id,
                     pipeline_run_id,
@@ -1077,20 +1091,46 @@ impl ExecutionAdapter for ProcessSupervisor {
                     now_ms,
                     ctx,
                     Some(history_store),
-                )?
+                )
+            };
+            let permit: Phase7ApprovedExecutionPermit = match consume_res {
+                Ok(permit) => permit,
+                Err(err) => {
+                    if let Err(unlock_err) = pty
+                        .unlock_session_for_run(&request.session_id, pipeline_run_id)
+                        .await
+                    {
+                        eprintln!(
+                            "[pipeline] failed to unlock session '{}' for run '{}' after ticket consume failure: {}",
+                            request.session_id, pipeline_run_id, unlock_err
+                        );
+                    }
+                    return Err(err.into());
+                }
             };
 
-            // Second fail-closed check against the consumed permit itself.
-            validate_pipeline_approved_request(
+            // 4. Second fail-closed check against the consumed permit itself (reusing
+            //    expected_session_id read from ApprovalRequest; permit does not store it).
+            if let Err(err) = validate_pipeline_approved_request(
                 pipeline_run_id,
+                &expected_session_id,
                 approval_id,
                 permit.raw_command(),
                 permit.cwd(),
                 request,
-            )?;
+            ) {
+                if let Err(unlock_err) = pty
+                    .unlock_session_for_run(&request.session_id, pipeline_run_id)
+                    .await
+                {
+                    eprintln!(
+                        "[pipeline] failed to unlock session '{}' for run '{}' after permit validation failure: {}",
+                        request.session_id, pipeline_run_id, unlock_err
+                    );
+                }
+                return Err(err);
+            }
 
-            pty.lock_session_for_run(&request.session_id, pipeline_run_id)
-                .await?;
             let exec_res = self
                 .execute_pipeline_in_session(
                     pty,
@@ -1101,9 +1141,15 @@ impl ExecutionAdapter for ProcessSupervisor {
                     Some(permit.cwd()),
                 )
                 .await;
-            let _ = pty
+            if let Err(unlock_err) = pty
                 .unlock_session_for_run(&request.session_id, pipeline_run_id)
-                .await;
+                .await
+            {
+                eprintln!(
+                    "[pipeline] failed to unlock session '{}' for run '{}' after execution: {}",
+                    request.session_id, pipeline_run_id, unlock_err
+                );
+            }
             let result = exec_res?;
 
             {
@@ -2794,6 +2840,345 @@ mod tests {
         );
         // Failed insert must not have added a 5th row.
         assert_eq!(query_session(&info.id).len(), 4);
+
+        let _ = pty.close(&info.id).await;
+    }
+
+    #[tokio::test]
+    async fn rev01_pipeline_approved_rejects_session_mismatch_without_consuming_or_executing() {
+        use crate::agent_review::approval::{ApprovalRequestParams, ApprovalState};
+        use crate::execution_adapter::build_pipeline_approved_command_request;
+        use crate::pty::PtyCreateOptions;
+        use crate::shell_integration::{ShellIntegrationManager, ShellIntegrationMode};
+
+        let ws = TempWorkspace::new("rev01_session_mismatch");
+        let marker = ws.path().join("should_not_exist.marker");
+        let cmd = format!("sh -c 'echo RAN > {}'", marker.display());
+        let pty = PtyManager::new();
+        let si_mgr = ShellIntegrationManager::with_base_dir(ws.path().join("si"));
+        let opts_a = PtyCreateOptions {
+            rows: 24,
+            cols: 80,
+            cwd: Some(ws.path_str()),
+            shell: Some("/bin/bash".to_string()),
+        };
+        let opts_b = PtyCreateOptions {
+            rows: 24,
+            cols: 80,
+            cwd: Some(ws.path_str()),
+            shell: Some("/bin/bash".to_string()),
+        };
+        let session_a = pty
+            .create_pty_internal(None, opts_a, &si_mgr, ShellIntegrationMode::Auto)
+            .await
+            .unwrap();
+        let session_b = pty
+            .create_pty_internal(None, opts_b, &si_mgr, ShellIntegrationMode::Auto)
+            .await
+            .unwrap();
+
+        let supervisor =
+            ProcessSupervisor::with_timeouts(Duration::from_secs(10), Duration::from_secs(3));
+        supervisor
+            .wait_for_shell_prompt(&pty, &session_a.id, Duration::from_secs(5))
+            .await
+            .unwrap();
+        supervisor
+            .wait_for_shell_prompt(&pty, &session_b.id, Duration::from_secs(5))
+            .await
+            .unwrap();
+
+        let ctx = AgentNormalizationContext::with_workspace_and_cwd_paths(
+            Some(ws.path()),
+            Some(ws.path()),
+            false,
+        );
+        let store = HistoryStore::open_in_memory().unwrap();
+        let apr_registry = tokio::sync::Mutex::new(ApprovalRegistry::new());
+        {
+            let mut reg = apr_registry.lock().await;
+            reg.submit_step_command_with_audit(
+                ApprovalRequestParams {
+                    approval_id: "apr_pipe_rev01_0".to_string(),
+                    run_id: "pipe_rev01".to_string(),
+                    step_index: 0,
+                    session_id: session_a.id.clone(),
+                    pane_id: Some("pane-a".to_string()),
+                    workspace_root: Some(ws.path_str()),
+                    cwd: ws.path_str(),
+                    raw_command: cmd.clone(),
+                    created_at_ms: 1_000,
+                    timeout_ms: Some(60_000),
+                },
+                &ctx,
+                Some(&store),
+            )
+            .unwrap();
+            reg.approve_single_step_display_with_audit(
+                "apr_pipe_rev01_0",
+                1_100,
+                None,
+                &ctx,
+                Some(&store),
+            )
+            .unwrap();
+        }
+
+        // Attempt to execute approval issued for session_a on session_b.
+        let mismatched_req = build_pipeline_approved_command_request(
+            "pipe_rev01",
+            "apr_pipe_rev01_0",
+            &session_b.id,
+            Some("pane-b".to_string()),
+            vec![cmd],
+            &apr_registry,
+        )
+        .await
+        .unwrap();
+        let err = supervisor
+            .execute_pipeline_approved_request(
+                &pty,
+                &apr_registry,
+                &store,
+                &ctx,
+                "pipe_rev01",
+                "apr_pipe_rev01_0",
+                &mismatched_req,
+                1_200,
+            )
+            .await
+            .unwrap_err();
+        match err {
+            SupervisorError::RequestMismatch { detail } => {
+                assert!(
+                    detail.contains(&session_b.id) && detail.contains(&session_a.id),
+                    "expected both session ids in detail, got: {detail}"
+                );
+            }
+            other => panic!("expected RequestMismatch, got: {other:?}"),
+        }
+
+        // (a) Command must NOT have been executed.
+        assert!(!marker.exists());
+        // (b) Ticket must NOT have been consumed.
+        {
+            let reg = apr_registry.lock().await;
+            let req = reg.get("apr_pipe_rev01_0").unwrap();
+            assert_eq!(req.state, ApprovalState::ApprovedNotExecuted);
+            assert!(!req.executed);
+        }
+        // Neither session should hold a lingering lock.
+        assert_eq!(pty.session_lock_holder(&session_a.id).await.unwrap(), None);
+        assert_eq!(pty.session_lock_holder(&session_b.id).await.unwrap(), None);
+
+        let _ = pty.close(&session_a.id).await;
+        let _ = pty.close(&session_b.id).await;
+    }
+
+    #[tokio::test]
+    async fn rev02_pipeline_approved_rejects_locked_session_without_consuming_ticket() {
+        use crate::agent_review::approval::{ApprovalRequestParams, ApprovalState};
+        use crate::execution_adapter::build_pipeline_approved_command_request;
+        use crate::pty::PtyCreateOptions;
+        use crate::shell_integration::{ShellIntegrationManager, ShellIntegrationMode};
+
+        let ws = TempWorkspace::new("rev02_locked");
+        let marker = ws.path().join("should_not_exist.marker");
+        let cmd = format!("sh -c 'echo RAN > {}'", marker.display());
+        let pty = PtyManager::new();
+        let si_mgr = ShellIntegrationManager::with_base_dir(ws.path().join("si"));
+        let opts = PtyCreateOptions {
+            rows: 24,
+            cols: 80,
+            cwd: Some(ws.path_str()),
+            shell: Some("/bin/bash".to_string()),
+        };
+        let info = pty
+            .create_pty_internal(None, opts, &si_mgr, ShellIntegrationMode::Auto)
+            .await
+            .unwrap();
+        let supervisor =
+            ProcessSupervisor::with_timeouts(Duration::from_secs(10), Duration::from_secs(3));
+        supervisor
+            .wait_for_shell_prompt(&pty, &info.id, Duration::from_secs(5))
+            .await
+            .unwrap();
+
+        let ctx = AgentNormalizationContext::with_workspace_and_cwd_paths(
+            Some(ws.path()),
+            Some(ws.path()),
+            false,
+        );
+        let store = HistoryStore::open_in_memory().unwrap();
+        let apr_registry = tokio::sync::Mutex::new(ApprovalRegistry::new());
+        {
+            let mut reg = apr_registry.lock().await;
+            reg.submit_step_command_with_audit(
+                ApprovalRequestParams {
+                    approval_id: "apr_pipe_rev02_lock_0".to_string(),
+                    run_id: "pipe_rev02_lock".to_string(),
+                    step_index: 0,
+                    session_id: info.id.clone(),
+                    pane_id: Some("pane-lock".to_string()),
+                    workspace_root: Some(ws.path_str()),
+                    cwd: ws.path_str(),
+                    raw_command: cmd.clone(),
+                    created_at_ms: 1_000,
+                    timeout_ms: Some(60_000),
+                },
+                &ctx,
+                Some(&store),
+            )
+            .unwrap();
+            reg.approve_single_step_display_with_audit(
+                "apr_pipe_rev02_lock_0",
+                1_100,
+                None,
+                &ctx,
+                Some(&store),
+            )
+            .unwrap();
+        }
+
+        // Another run holds the session lock.
+        pty.lock_session_for_run(&info.id, "other-holder-run")
+            .await
+            .unwrap();
+        let req = build_pipeline_approved_command_request(
+            "pipe_rev02_lock",
+            "apr_pipe_rev02_lock_0",
+            &info.id,
+            Some("pane-lock".to_string()),
+            vec![cmd],
+            &apr_registry,
+        )
+        .await
+        .unwrap();
+        let err = supervisor
+            .execute_pipeline_approved_request(
+                &pty,
+                &apr_registry,
+                &store,
+                &ctx,
+                "pipe_rev02_lock",
+                "apr_pipe_rev02_lock_0",
+                &req,
+                1_200,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            SupervisorError::SessionLock(SessionLockError::AlreadyLocked { .. })
+        ));
+        assert!(!marker.exists());
+        {
+            let reg = apr_registry.lock().await;
+            let saved = reg.get("apr_pipe_rev02_lock_0").unwrap();
+            assert_eq!(saved.state, ApprovalState::ApprovedNotExecuted);
+            assert!(!saved.executed);
+        }
+        assert_eq!(
+            pty.session_lock_holder(&info.id).await.unwrap().as_deref(),
+            Some("other-holder-run")
+        );
+
+        pty.unlock_session_for_run(&info.id, "other-holder-run")
+            .await
+            .unwrap();
+        let _ = pty.close(&info.id).await;
+    }
+
+    #[tokio::test]
+    async fn rev02_pipeline_approved_releases_lock_when_ticket_consume_fails() {
+        use crate::agent_review::approval::{ApprovalRequestParams, ApprovalState};
+        use crate::execution_adapter::build_pipeline_approved_command_request;
+        use crate::pty::PtyCreateOptions;
+        use crate::shell_integration::{ShellIntegrationManager, ShellIntegrationMode};
+
+        let ws = TempWorkspace::new("rev02_consume_fail");
+        let marker = ws.path().join("should_not_exist.marker");
+        let cmd = format!("sh -c 'echo RAN > {}'", marker.display());
+        let pty = PtyManager::new();
+        let si_mgr = ShellIntegrationManager::with_base_dir(ws.path().join("si"));
+        let opts = PtyCreateOptions {
+            rows: 24,
+            cols: 80,
+            cwd: Some(ws.path_str()),
+            shell: Some("/bin/bash".to_string()),
+        };
+        let info = pty
+            .create_pty_internal(None, opts, &si_mgr, ShellIntegrationMode::Auto)
+            .await
+            .unwrap();
+        let supervisor =
+            ProcessSupervisor::with_timeouts(Duration::from_secs(10), Duration::from_secs(3));
+        supervisor
+            .wait_for_shell_prompt(&pty, &info.id, Duration::from_secs(5))
+            .await
+            .unwrap();
+
+        let ctx = AgentNormalizationContext::with_workspace_and_cwd_paths(
+            Some(ws.path()),
+            Some(ws.path()),
+            false,
+        );
+        let store = HistoryStore::open_in_memory().unwrap();
+        let apr_registry = tokio::sync::Mutex::new(ApprovalRegistry::new());
+        {
+            let mut reg = apr_registry.lock().await;
+            // Intentionally leave ticket in Pending state so pre-validation passes,
+            // lock_session_for_run succeeds, and consume_issued_ticket_for_phase7_with_audit fails.
+            reg.submit_step_command_with_audit(
+                ApprovalRequestParams {
+                    approval_id: "apr_pipe_rev02_fail_0".to_string(),
+                    run_id: "pipe_rev02_fail".to_string(),
+                    step_index: 0,
+                    session_id: info.id.clone(),
+                    pane_id: Some("pane-fail".to_string()),
+                    workspace_root: Some(ws.path_str()),
+                    cwd: ws.path_str(),
+                    raw_command: cmd.clone(),
+                    created_at_ms: 1_000,
+                    timeout_ms: Some(60_000),
+                },
+                &ctx,
+                Some(&store),
+            )
+            .unwrap();
+        }
+        let req = build_pipeline_approved_command_request(
+            "pipe_rev02_fail",
+            "apr_pipe_rev02_fail_0",
+            &info.id,
+            Some("pane-fail".to_string()),
+            vec![cmd],
+            &apr_registry,
+        )
+        .await
+        .unwrap();
+        let err = supervisor
+            .execute_pipeline_approved_request(
+                &pty,
+                &apr_registry,
+                &store,
+                &ctx,
+                "pipe_rev02_fail",
+                "apr_pipe_rev02_fail_0",
+                &req,
+                1_200,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            SupervisorError::ApprovalConsume(ApprovalModelError::InvalidStateTransition {
+                current_state: ApprovalState::Pending,
+                ..
+            })
+        ));
+        assert!(!marker.exists());
+        assert_eq!(pty.session_lock_holder(&info.id).await.unwrap(), None);
 
         let _ = pty.close(&info.id).await;
     }
