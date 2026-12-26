@@ -34,6 +34,12 @@ import { maskSecrets } from '../services/secretMasker';
 import { attachOscHandlers, OscExecutionTracker } from '../services/oscParser';
 import { ExecutionTracker } from '../services/executionTracker';
 import {
+  appendPastedText,
+  consumeTerminalInput,
+  createInputLineState,
+  type InputLineState,
+} from '../services/inputLineTracker';
+import {
   isWatchdogEnabled,
   processCompletedRecordForWatchdog,
   processTerminalEventForWatchdog,
@@ -83,6 +89,7 @@ export const SingleTerminalView: React.FC<SingleTerminalViewProps> = ({
   const searchAddonRef = useRef<SearchAddon | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const outputBufferRef = useRef<string>('');
+  const inputLineStateRef = useRef<InputLineState>(createInputLineState());
 
   const [isSearchOpen, setIsSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
@@ -116,6 +123,7 @@ export const SingleTerminalView: React.FC<SingleTerminalViewProps> = ({
   const handleTerminalPaste = useCallback(async () => {
     const text = await readClipboardText();
     if (text) {
+      inputLineStateRef.current = appendPastedText(inputLineStateRef.current, text);
       TauriApi.writePty(pane.sessionId, text);
     }
   }, [pane.sessionId]);
@@ -625,6 +633,7 @@ export const SingleTerminalView: React.FC<SingleTerminalViewProps> = ({
           if (event.type === 'keydown') {
             readClipboardText().then((text) => {
               if (text) {
+                inputLineStateRef.current = appendPastedText(inputLineStateRef.current, text);
                 TauriApi.writePty(pane.sessionId, text);
               }
             });
@@ -706,21 +715,20 @@ export const SingleTerminalView: React.FC<SingleTerminalViewProps> = ({
     window.addEventListener('focus', handleWindowFocus);
 
     // Send user input to PTY
-    let inputLine = '';
+    inputLineStateRef.current = createInputLineState();
     const onDataDisposable = term.onData((data) => {
       TauriApi.writePty(pane.sessionId, data);
 
-      if (data === '\r' || data === '\n') {
-        if (inputLine.trim().length > 0) {
-          const executedCmd = inputLine.trim();
-          executionTracker.noteManualCommandInput(executedCmd);
-          onUpdatePaneRef.current({ lastCommand: executedCmd });
+      const { state: nextState, event } = consumeTerminalInput(inputLineStateRef.current, data);
+      inputLineStateRef.current = nextState;
+
+      if (event.type === 'submit') {
+        if (event.command) {
+          executionTracker.noteManualCommandInput(event.command);
+          onUpdatePaneRef.current({ lastCommand: event.command });
         }
-        inputLine = '';
         setTimeout(fetchCwdAndGit, 400);
-      } else if (data === '\u007f' || data === '\b') {
-        inputLine = inputLine.slice(0, -1);
-      } else if (data.includes('\x03')) {
+      } else if (event.type === 'interrupt') {
         // Ctrl+C pressed: clear pending debounces, mark active command interrupted, and reset inputLine immediately
         interruptedAt = Date.now();
         executionTracker.markInterrupted();
@@ -728,7 +736,6 @@ export const SingleTerminalView: React.FC<SingleTerminalViewProps> = ({
           clearTimeout(ptyOutputDebounce);
           ptyOutputDebounce = null;
         }
-        inputLine = '';
 
         // Instantly purge xterm's internal write buffer to cancel backlogged rendering in 0ms
         const wb = (term as any)?._core?._writeBuffer;
@@ -744,9 +751,6 @@ export const SingleTerminalView: React.FC<SingleTerminalViewProps> = ({
           isPtyPaused = false;
           TauriApi.resumePty(pane.sessionId);
         }
-      } else if (!data.startsWith('\x1b')) {
-        // Multi-character pasted text or normal character input
-        inputLine += data.replace(/[\r\n]/g, ' ');
       }
     });
 
@@ -880,6 +884,7 @@ export const SingleTerminalView: React.FC<SingleTerminalViewProps> = ({
         kittyManagerRef.current = null;
       }
       cwdRequestSeqRef.current += 1;
+      inputLineStateRef.current = createInputLineState();
       executionTrackerRef.current = null;
       oscTrackerRef.current = null;
       oscCwdObservedRef.current = false;
