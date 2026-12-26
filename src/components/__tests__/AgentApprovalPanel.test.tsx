@@ -314,20 +314,21 @@ describe('Phase 6 Step 6.6: AgentApprovalPanel & strict per-step approval UI', (
     expect(formatRemainingTtl(70_500, 10_000)).toBe('1:01');
 
     const now = Date.now();
+    const pendingItem = makeDisplayInfo({
+      approval_id: 'apr_ttl_1',
+      state: 'pending',
+      expires_at_ms: now + 272_000,
+    });
+    const approvedItem = makeDisplayInfo({
+      approval_id: 'apr_ttl_2',
+      step_index: 2,
+      state: 'approved_not_executed',
+      expires_at_ms: now - 1_000,
+    });
+
+    // Plan C: approved tickets do not expire once decided, so TTL countdown is hidden on them.
     const snapshot: AgentApprovalSnapshot = {
-      items: [
-        makeDisplayInfo({
-          approval_id: 'apr_ttl_1',
-          state: 'pending',
-          expires_at_ms: now + 272_000,
-        }),
-        makeDisplayInfo({
-          approval_id: 'apr_ttl_2',
-          step_index: 2,
-          state: 'approved_not_executed',
-          expires_at_ms: now - 1_000,
-        }),
-      ],
+      items: [pendingItem, approvedItem],
       blocked_notices: [],
       allows_batch_approval: false,
       allows_preapproval_list: false,
@@ -339,7 +340,7 @@ describe('Phase 6 Step 6.6: AgentApprovalPanel & strict per-step approval UI', (
       </I18nProvider>
     );
     expect(htmlEn).toContain('Expires in ');
-    expect(htmlEn).toContain('Expired');
+    expect(htmlEn).not.toContain('Expired');
     expect(htmlEn).not.toContain('Phase 6');
 
     const htmlJa = renderToStaticMarkup(
@@ -348,7 +349,18 @@ describe('Phase 6 Step 6.6: AgentApprovalPanel & strict per-step approval UI', (
       </I18nProvider>
     );
     expect(htmlJa).toContain('有効期限まで ');
-    expect(htmlJa).toContain('期限切れ');
+    expect(htmlJa).not.toContain('期限切れ');
     expect(htmlJa).not.toContain('Phase 6');
+
+    // Approved card alone must render no TTL element at all.
+    const approvedOnlyHtml = renderToStaticMarkup(
+      <I18nProvider language="en-US">
+        <AgentApprovalPanel
+          cwd={baseContext.cwd}
+          initialSnapshot={{ ...snapshot, items: [approvedItem] }}
+        />
+      </I18nProvider>
+    );
+    expect(approvedOnlyHtml).not.toContain('data-testid="agent-approval-ttl"');
   });
 });

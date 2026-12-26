@@ -1053,7 +1053,7 @@ impl AgentRun {
                 scope_mismatch_count += 1;
                 continue;
             }
-            if req.expires_at_ms <= at_ms {
+            if req.state == ApprovalState::Pending && req.expires_at_ms <= at_ms {
                 timed_out_count += 1;
                 continue;
             }
@@ -1425,6 +1425,14 @@ mod tests {
                 ..
             })
         ));
+        // Expired Pending approval must fail with timed_out_count
+        assert!(matches!(
+            run.resume_from_approval_registry(&registry, &["apr-1".to_string()], 70_000),
+            Err(RunStateError::ApprovalsNotReady {
+                timed_out_count: 1,
+                ..
+            })
+        ));
         assert_eq!(run.state(), AgentRunState::AwaitingApproval);
 
         // Wrong session must fail with scope_mismatch_count
@@ -1454,17 +1462,8 @@ mod tests {
             })
         ));
 
-        // Expired at_ms must fail
-        assert!(matches!(
-            run.resume_from_approval_registry(&registry, &["apr-1".to_string()], 70_000),
-            Err(RunStateError::ApprovalsNotReady {
-                timed_out_count: 1,
-                ..
-            })
-        ));
-
-        // Valid ApprovedNotExecuted + matching scope + unexpired resumes Running
-        run.resume_from_approval_registry(&registry, &["apr-1".to_string()], 400)
+        // ApprovedNotExecuted + matching scope resumes Running even past Pending's expires_at_ms (Plan C)
+        run.resume_from_approval_registry(&registry, &["apr-1".to_string()], 70_000)
             .unwrap();
         assert_eq!(run.state(), AgentRunState::Running);
     }

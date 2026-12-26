@@ -74,7 +74,7 @@ pub enum ApprovalGateReadiness {
         approval_id: String,
         step_index: u32,
     },
-    /// At least one submitted approval is `TimedOut` or past `expires_at_ms` (`Failed` / `ApprovalExpired`).
+    /// At least one submitted approval is `TimedOut`, or `Pending` and past `expires_at_ms` (`Failed` / `ApprovalExpired`).
     TimedOut {
         approval_id: String,
         step_index: u32,
@@ -478,7 +478,9 @@ impl ApprovalGate {
                     step_index,
                 });
             }
-            if req.state == ApprovalState::TimedOut || req.expires_at_ms <= now_ms {
+            if req.state == ApprovalState::TimedOut
+                || (req.state == ApprovalState::Pending && req.expires_at_ms <= now_ms)
+            {
                 return Ok(ApprovalGateReadiness::TimedOut {
                     approval_id: binding.approval_id.clone(),
                     step_index,
@@ -1122,5 +1124,40 @@ mod tests {
             dup_err,
             ApprovalGateError::DuplicateSubmission { .. }
         ));
+    }
+
+    #[test]
+    fn approved_past_pending_deadline_is_ready_and_resumes_run() {
+        let ws = TempWorkspace::new("approved_ready_late");
+        let ctx = AgentNormalizationContext::from_workspace_path_opt(Some(ws.path()), true);
+        let (mut run, mgr) = setup_awaiting_approval(
+            "run-late-ok",
+            vec![make_step(1, PlannedStepGate::RequiresApprovalNotExecuted)],
+        );
+        let mut registry = ApprovalRegistry::new();
+        let store = HistoryStore::open_in_memory().unwrap();
+        let mut gate = ApprovalGate::new();
+
+        gate.submit_step_approval(
+            &run,
+            &mgr,
+            &mut registry,
+            &store,
+            &ctx,
+            spec(&ws, 1, "apr-late-ok", "cargo test"),
+            1_000,
+        )
+        .unwrap();
+        registry
+            .approve_single_step_display_with_audit("apr-late-ok", 1_500, None, &ctx, Some(&store))
+            .unwrap();
+
+        // Past expires_at_ms (61_000) must still be Ready and resume to Running
+        let readiness = gate.check_readiness(&run, &mgr, &registry, 70_000).unwrap();
+        assert!(matches!(readiness, ApprovalGateReadiness::Ready { .. }));
+
+        gate.apply_approval_outcome(&mut run, &mgr, &registry, 70_000)
+            .unwrap();
+        assert_eq!(run.state(), AgentRunState::Running);
     }
 }

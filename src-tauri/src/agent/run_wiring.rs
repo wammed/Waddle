@@ -2243,8 +2243,117 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wired_expired_approved_request_logs_timeout_audit_row() {
-        let ws = TempWorkspace::new("expired_approved");
+    async fn wired_approved_request_executes_after_pending_deadline_without_timeout_audit() {
+        let ws = TempWorkspace::new("approved_after_deadline");
+        let init_run = AgentRun::new_default("run-90-late", "init").unwrap();
+        let (pty, supervisor, contexts, sid) = setup_bash(&ws, &init_run).await;
+        let mut run = AgentRun::new_default("run-90-late", &sid).unwrap();
+        let mut plan_manager = ManagedTaskPlan::new();
+        let mut approval_gate = ApprovalGate::new();
+        let registry = tokio::sync::Mutex::new(ApprovalRegistry::new());
+        let store = HistoryStore::open_in_memory().unwrap();
+        let norm_ctx = AgentNormalizationContext::from_workspace_path_opt(Some(ws.path()), true);
+
+        let plan = make_plan(vec![review_exec_step(
+            1,
+            "printf APPROVED_AFTER_DEADLINE",
+            ws.path(),
+        )]);
+        let input = make_delegation_input(&run, &sid, &ws, plan);
+        let driver = ScriptedDriver {
+            step_delay: Duration::ZERO,
+        };
+        let config = DelegationConfig::default();
+        let specs = vec![ApprovalSubmissionSpec {
+            step_index: 1,
+            approval_id: "apr-90-late".to_string(),
+            pane_id: None,
+            workspace_root: Some(ws.path_str()),
+            cwd: ws.path_str(),
+            raw_command: "printf APPROVED_AFTER_DEADLINE".to_string(),
+            timeout_ms: Some(1_000),
+        }];
+        let mut handles = RunRuntimeHandles {
+            pty: Arc::clone(&pty),
+            supervisor,
+            contexts: Arc::clone(&contexts),
+            plan_manager: &mut plan_manager,
+            approval_gate: &mut approval_gate,
+            registry: &registry,
+            history_store: &store,
+            norm_ctx: &norm_ctx,
+        };
+
+        start_wired_run(
+            &mut run,
+            &sid,
+            &driver,
+            &config,
+            input.clone(),
+            specs,
+            &mut handles,
+            200,
+        )
+        .await
+        .unwrap();
+        handles
+            .registry
+            .lock()
+            .await
+            .approve_single_step_display_with_audit(
+                "apr-90-late",
+                250,
+                None,
+                &norm_ctx,
+                Some(&store),
+            )
+            .unwrap();
+
+        // Resume after Pending deadline (expires_at_ms = 1_200, now_ms = 2_000) -> executes cleanly
+        let outcome = resume_wired_run_after_approvals(
+            &mut run,
+            &sid,
+            &driver,
+            &config,
+            input,
+            &mut handles,
+            2_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.final_state, AgentRunState::Completed);
+        assert_eq!(outcome.executed_results.len(), 1);
+        assert_eq!(outcome.executed_results[0].0, 1);
+        let exec_res = &outcome.executed_results[0].1;
+        assert_eq!(exec_res.status, CommandState::Completed);
+        assert_eq!(exec_res.exit_code, Some(0));
+        assert!(exec_res.output_masked.contains("APPROVED_AFTER_DEADLINE"));
+        assert!(outcome.lock_released);
+        assert_eq!(
+            handles
+                .registry
+                .lock()
+                .await
+                .get("apr-90-late")
+                .unwrap()
+                .state,
+            ApprovalState::Consumed
+        );
+
+        let entries = store
+            .query_audit_entries(Some("run-90-late"), Some(20))
+            .unwrap();
+        assert!(
+            entries.iter().all(|e| e.approval_status != "timeout"),
+            "approved request past Pending deadline must not log timeout audit row: {entries:?}"
+        );
+
+        let _ = pty.close(&sid).await;
+    }
+
+    #[tokio::test]
+    async fn wired_expired_pending_request_logs_timeout_audit_row() {
+        let ws = TempWorkspace::new("expired_pending");
         let init_run = AgentRun::new_default("run-90-exp", "init").unwrap();
         let (pty, supervisor, contexts, sid) = setup_bash(&ws, &init_run).await;
         let mut run = AgentRun::new_default("run-90-exp", &sid).unwrap();
@@ -2296,20 +2405,8 @@ mod tests {
         )
         .await
         .unwrap();
-        handles
-            .registry
-            .lock()
-            .await
-            .approve_single_step_display_with_audit(
-                "apr-90-exp",
-                250,
-                None,
-                &norm_ctx,
-                Some(&store),
-            )
-            .unwrap();
 
-        // Resume after expiry (expires_at_ms = 1_200, now_ms = 2_000)
+        // Resume after expiry while still Pending (expires_at_ms = 1_200, now_ms = 2_000)
         let outcome = resume_wired_run_after_approvals(
             &mut run,
             &sid,
@@ -2353,7 +2450,7 @@ mod tests {
         let timeout_row = entries
             .iter()
             .find(|e| e.approval_status == "timeout")
-            .expect("expected timeout audit row for expired approved request");
+            .expect("expected timeout audit row for expired pending request");
         assert!(timeout_row.policy_reason.contains("expires_at_ms=1200"));
         assert!(timeout_row.policy_reason.contains("observed_at_ms=2000"));
         assert_eq!(timeout_row.created_at, 2_000);

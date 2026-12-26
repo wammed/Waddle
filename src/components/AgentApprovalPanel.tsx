@@ -40,7 +40,7 @@ export function formatRemainingTtl(expiresAtMs: number, nowMs: number): string {
 
 export function shouldShowApprovalTtl(item: ApprovalDisplayInfo): boolean {
   return (
-    (item.state === 'pending' || item.state === 'approved_not_executed') &&
+    item.state === 'pending' &&
     typeof item.expires_at_ms === 'number' &&
     Number.isFinite(item.expires_at_ms)
   );
@@ -119,7 +119,7 @@ export const AgentApprovalPanel: React.FC<AgentApprovalPanelProps> = ({
     void refreshSnapshot();
   }, [refreshTrigger, refreshSnapshot]);
 
-  // Local 1s countdown tick while any pending / approved-unexecuted item has expires_at_ms.
+  // Local 1s countdown tick while any pending item has expires_at_ms.
   const hasActiveTtl = snapshot.items.some(shouldShowApprovalTtl);
   useEffect(() => {
     if (!hasActiveTtl) return;

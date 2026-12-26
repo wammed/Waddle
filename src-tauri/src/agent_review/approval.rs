@@ -492,14 +492,10 @@ impl ApprovalRequest {
         })
     }
 
-    /// Transitions non-terminal unconsumed states (`Pending` or `ApprovedNotExecuted`) to
-    /// `TimedOut` if `now_ms > expires_at_ms`.
+    /// Transitions `Pending` to `TimedOut` if `now_ms > expires_at_ms`.
+    /// Approved tickets (`ApprovedNotExecuted`) do not expire once decided.
     pub fn expire_if_timed_out(&mut self, now_ms: i64) -> bool {
-        if matches!(
-            self.state,
-            ApprovalState::Pending | ApprovalState::ApprovedNotExecuted
-        ) && now_ms > self.expires_at_ms
-        {
+        if self.state == ApprovalState::Pending && now_ms > self.expires_at_ms {
             self.state = ApprovalState::TimedOut;
             self.decided_at_ms = Some(now_ms);
             return true;
@@ -717,7 +713,7 @@ impl ApprovalRequest {
                 reason: "command SHA-256 mismatch".to_string(),
             });
         }
-        if now_ms > ticket.expires_at_ms || now_ms < ticket.issued_at_ms {
+        if now_ms < ticket.issued_at_ms {
             return Err(ApprovalModelError::RequestTimedOut {
                 approval_id: self.approval_id.clone(),
                 expired_at_ms: ticket.expires_at_ms,
@@ -2579,11 +2575,11 @@ mod tests {
             AuditApprovalVocabulary::Timeout
         );
 
-        // 3. Approved ticket also expires if consumed past expires_at_ms
+        // 3. Approved ticket remains consumable past Pending's expires_at_ms (Plan C)
         let mut late_req =
             ApprovalRequest::create(base_params("apr_late", 1, "npm run build")).unwrap();
         let late_ticket = late_req.approve(1_766_000_010_000, None).unwrap();
-        let late_err = late_req
+        late_req
             .consume_ticket(
                 &late_ticket,
                 "run-61",
@@ -2591,12 +2587,8 @@ mod tests {
                 "npm run build",
                 late_req.expires_at_ms + 1,
             )
-            .unwrap_err();
-        assert!(matches!(
-            late_err,
-            ApprovalModelError::RequestTimedOut { .. }
-        ));
-        assert_eq!(late_req.state, ApprovalState::TimedOut);
+            .expect("approved ticket must not expire past Pending deadline");
+        assert_eq!(late_req.state, ApprovalState::Consumed);
     }
 
     #[test]
@@ -3051,6 +3043,7 @@ mod tests {
         ));
 
         // 6. Expired ticket rejected at consumption time even after valid prior approval
+        // 6. Approved ticket remains consumable past Pending's expires_at_ms (Plan C)
         registry
             .submit_step_command(
                 mk_params("apr_exp_67", 3, "npm run build", Some(1_000)),
@@ -3060,17 +3053,20 @@ mod tests {
         registry
             .approve_single_step_display("apr_exp_67", base_t + 100, None, &ctx_a)
             .unwrap();
-        assert!(matches!(
-            registry.consume_issued_ticket_for_phase7(
+        registry
+            .consume_issued_ticket_for_phase7(
                 "apr_exp_67",
                 "run_s67",
                 3,
                 "npm run build",
                 base_t + 2_000,
-                &ctx_a
-            ),
-            Err(ApprovalModelError::RequestTimedOut { .. })
-        ));
+                &ctx_a,
+            )
+            .expect("approved ticket must remain consumable after Pending deadline");
+        assert_eq!(
+            registry.get("apr_exp_67").unwrap().state,
+            ApprovalState::Consumed
+        );
 
         // 7. Denied request cannot be approved or consumed
         registry
@@ -3408,5 +3404,60 @@ mod tests {
         let after_entries = store.query_audit_entries(Some("run_s68"), None).unwrap();
         // Only the one successful `apr_s68_tx_ok` await row was added (+1 over pre_count)
         assert_eq!(after_entries.len(), pre_count + 1);
+    }
+
+    #[test]
+    fn approved_ticket_does_not_expire_on_sweep_and_writes_no_timeout_audit() {
+        let ws = TempCwdGuard::new("approved_no_expire");
+        let ctx = AgentNormalizationContext::with_workspace_and_cwd_paths(None, None, false);
+        let store = HistoryStore::open_in_memory().unwrap();
+        let mut registry = ApprovalRegistry::new();
+        let base_t = 1_766_000_000_000i64;
+
+        let mut params = base_params("apr_no_exp", 1, "npm run build");
+        params.cwd = ws.path_str();
+        params.timeout_ms = Some(1_000);
+        registry
+            .submit_step_command_with_audit(params, &ctx, Some(&store))
+            .unwrap();
+        registry
+            .approve_single_step_display_with_audit(
+                "apr_no_exp",
+                base_t + 100,
+                None,
+                &ctx,
+                Some(&store),
+            )
+            .unwrap();
+
+        let swept = registry
+            .sweep_timeouts_with_audit(base_t + 10_000, Some(&store))
+            .unwrap();
+        assert_eq!(swept, 0);
+        assert_eq!(
+            registry.get("apr_no_exp").unwrap().state,
+            ApprovalState::ApprovedNotExecuted
+        );
+        let entries = store.query_audit_entries(Some("run-61"), Some(20)).unwrap();
+        assert!(
+            entries.iter().all(|e| e.approval_status != "timeout"),
+            "approved ticket sweep must not write a timeout audit row: {entries:?}"
+        );
+
+        // Clock rollback check (now_ms < issued_at_ms) must remain enforced
+        let rollback_err = registry
+            .consume_issued_ticket_for_phase7(
+                "apr_no_exp",
+                "run-61",
+                1,
+                "npm run build",
+                base_t + 50,
+                &ctx,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            rollback_err,
+            ApprovalModelError::RequestTimedOut { .. }
+        ));
     }
 }
