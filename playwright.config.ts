@@ -12,7 +12,7 @@ export default defineConfig({
     screenshot: 'only-on-failure',
     viewport: { width: 1024, height: 768 },
     launchOptions: {
-      executablePath: '/usr/bin/google-chrome-stable',
+      executablePath: process.env.PLAYWRIGHT_CHROME_PATH || '/usr/bin/google-chrome-stable',
       args: [
         '--no-sandbox',
         '--disable-setuid-sandbox',
