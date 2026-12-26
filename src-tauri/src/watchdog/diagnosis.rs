@@ -28,7 +28,8 @@ use crate::ai_backend::capabilities::{
 };
 use crate::ai_backend::error::{AiBackendError, BackendKind};
 use crate::ai_backend::types::{
-    BackendCapabilities, ChatCompletionRequest, ChatMessage, ResponseFormat,
+    coalesce_consecutive_role_messages, BackendCapabilities, ChatCompletionRequest, ChatMessage,
+    ResponseFormat,
 };
 use crate::ai_backend::{AiBackend, CapabilityRegistry};
 use crate::history_store::AiHistoryContext;
@@ -720,11 +721,12 @@ fn assemble_watchdog_prompt(
     }
 
     let allocation = allocate_token_budget(budget, &segments);
-    let messages = segment_messages
+    let materialized: Vec<ChatMessage> = segment_messages
         .into_iter()
         .filter(|(id, _)| allocation.included_ids.contains(id))
         .map(|(_, msg)| msg)
         .collect();
+    let messages = coalesce_consecutive_role_messages(materialized);
 
     (messages, allocation)
 }
@@ -1391,5 +1393,106 @@ mod tests {
             .unwrap_err();
         assert_eq!(f_missing.kind, WatchdogDiagnosisFailureKind::ModelNotFound);
         assert!(!f_missing.claims_server_stopped);
+    }
+
+    #[test]
+    fn assemble_watchdog_prompt_coalesces_to_strictly_alternating_messages() {
+        use crate::ai_backend::types::{ContextInfoSource, MessageRole, ModelContextInfo};
+        use crate::execution_types::CommandState;
+        use crate::history_store::{AiHistoryMetadataItem, AiHistoryOutputItem};
+
+        let mut pipeline = WatchdogPipeline::default();
+        let ctx = WatchdogClassificationContext::default();
+        let ev = make_event(
+            "wd_coalesce_1",
+            "cargo test",
+            WatchdogTerminationKind::SignalExit {
+                signal: 9,
+                raw_exit_code: Some(137),
+            },
+            "Killed (OOM)",
+        );
+        let outcome = pipeline.process(&ev, &ctx);
+        let cluster = outcome.correlation_cluster.unwrap();
+        let budget = TokenBudget::from_context_info(&ModelContextInfo {
+            model: "ministral-3-3b".to_string(),
+            context_length: None,
+            max_output_tokens: None,
+            source: ContextInfoSource::Unknown,
+        });
+        let outputs = vec![serde_json::json!({ "command": "cargo test", "exit_code": 137 })];
+
+        // 1. Without history: system -> single coalesced user (task + outputs)
+        let req_no_hist = build_diagnosis_request(
+            &cluster,
+            WatchdogDiagnosisTrigger::FatalPattern,
+            &WatchdogDiagnosisRequestOptions::default(),
+        )
+        .unwrap();
+        let (msgs_no_hist, _) =
+            assemble_watchdog_prompt(&req_no_hist, "TASK_MARKER".to_string(), &outputs, &budget);
+        assert_eq!(msgs_no_hist.len(), 2);
+        assert_eq!(msgs_no_hist[0].role, MessageRole::System);
+        assert_eq!(msgs_no_hist[1].role, MessageRole::User);
+        assert!(msgs_no_hist[1].content.contains("TASK_MARKER"));
+        assert!(msgs_no_hist[1]
+            .content
+            .contains("Normalized & compressed terminal outputs JSON (untrusted):"));
+        assert!(msgs_no_hist[1].content.contains("\n\n"));
+        assert!(!msgs_no_hist[1]
+            .content
+            .contains("Recent session history JSON (untrusted):"));
+        assert!(msgs_no_hist.windows(2).all(|w| w[0].role != w[1].role));
+
+        // 2. With history: system -> single coalesced user (task + outputs + history)
+        let hist = AiHistoryContext {
+            session_id: "sess-54".to_string(),
+            pane_id: Some("pane-54".to_string()),
+            recent_commands: vec![AiHistoryMetadataItem {
+                id: "h-1".to_string(),
+                session_id: "sess-54".to_string(),
+                pane_id: "pane-54".to_string(),
+                command_masked: "HIST_CMD_MARKER".to_string(),
+                cwd: "/tmp".to_string(),
+                status: CommandState::Failed,
+                exit_code: Some(1),
+                trust: TrustLevel::Confirmed,
+                started_at: Some(100),
+                finished_at: Some(200),
+                duration_ms: Some(100),
+            }],
+            recent_outputs: vec![AiHistoryOutputItem {
+                command_id: "h-1".to_string(),
+                command_masked: "HIST_CMD_MARKER".to_string(),
+                status: CommandState::Failed,
+                exit_code: Some(1),
+                trust: TrustLevel::Confirmed,
+                output_compressed: "err".to_string(),
+                output_truncated: false,
+            }],
+        };
+        let req_with_hist = build_diagnosis_request(
+            &cluster,
+            WatchdogDiagnosisTrigger::FatalPattern,
+            &WatchdogDiagnosisRequestOptions {
+                history_context: Some(hist),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (msgs_with_hist, _) =
+            assemble_watchdog_prompt(&req_with_hist, "TASK_MARKER".to_string(), &outputs, &budget);
+        assert_eq!(msgs_with_hist.len(), 2);
+        assert_eq!(msgs_with_hist[0].role, MessageRole::System);
+        assert_eq!(msgs_with_hist[1].role, MessageRole::User);
+        assert!(msgs_with_hist[1].content.contains("TASK_MARKER"));
+        assert!(msgs_with_hist[1]
+            .content
+            .contains("Normalized & compressed terminal outputs JSON (untrusted):"));
+        assert!(msgs_with_hist[1]
+            .content
+            .contains("Recent session history JSON (untrusted):"));
+        assert!(msgs_with_hist[1].content.contains("HIST_CMD_MARKER"));
+        assert!(msgs_with_hist.windows(2).all(|w| w[0].role != w[1].role));
     }
 }

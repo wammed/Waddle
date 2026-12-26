@@ -42,13 +42,13 @@ pub use transport::{
     LocalHttpTransport, ReqwestLocalTransport, TransportByteStream,
 };
 pub use types::{
-    ApiAuth, AuthSchemeKind, AuthStatus, BackendCapabilities, BackendConfig, CapabilitySupport,
-    ChatCompletionRequest, ChatCompletionResponse, ChatMessage, ChatStream, ChatStreamChunk,
-    ConnectionState, ConnectionStatus, ContextInfoSource, FinishReason, LocalAiEndpoint,
-    LocalAiPort, LocalAiScheme, MessageRole, ModelContextInfo, ModelInfo, ResponseFormat,
-    SecretString, StreamTermination, TokenUsage, ToolCall, ToolCallDelta, ToolChoice,
-    ToolDefinition, CONTEXT_INPUT_BUDGET_PERCENT, DEFAULT_OLLAMA_PORT, DEFAULT_OPENAI_COMPAT_PORT,
-    UNKNOWN_CONTEXT_INPUT_TOKEN_LIMIT,
+    coalesce_consecutive_role_messages, ApiAuth, AuthSchemeKind, AuthStatus, BackendCapabilities,
+    BackendConfig, CapabilitySupport, ChatCompletionRequest, ChatCompletionResponse, ChatMessage,
+    ChatStream, ChatStreamChunk, ConnectionState, ConnectionStatus, ContextInfoSource,
+    FinishReason, LocalAiEndpoint, LocalAiPort, LocalAiScheme, MessageRole, ModelContextInfo,
+    ModelInfo, ResponseFormat, SecretString, StreamTermination, TokenUsage, ToolCall,
+    ToolCallDelta, ToolChoice, ToolDefinition, CONTEXT_INPUT_BUDGET_PERCENT, DEFAULT_OLLAMA_PORT,
+    DEFAULT_OPENAI_COMPAT_PORT, UNKNOWN_CONTEXT_INPUT_TOKEN_LIMIT,
 };
 
 use futures_util::future::BoxFuture;

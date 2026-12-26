@@ -723,6 +723,34 @@ impl ChatMessage {
     }
 }
 
+fn is_plain_message(msg: &ChatMessage) -> bool {
+    msg.name.is_none() && msg.tool_call_id.is_none() && msg.tool_calls.is_empty()
+}
+
+/// Coalesces consecutive plain messages that share the same role by joining their contents
+/// with `"\n\n"` while preserving order.
+///
+/// Messages carrying `name`, `tool_call_id`, or non-empty `tool_calls` are never merged
+/// and act as boundaries so structured/tool messages remain intact.
+pub fn coalesce_consecutive_role_messages(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
+    let mut result: Vec<ChatMessage> = Vec::with_capacity(messages.len());
+    for msg in messages {
+        let can_merge = is_plain_message(&msg)
+            && result
+                .last()
+                .is_some_and(|prev| is_plain_message(prev) && prev.role == msg.role);
+        if can_merge {
+            if let Some(prev) = result.last_mut() {
+                prev.content.push_str("\n\n");
+                prev.content.push_str(&msg.content);
+            }
+        } else {
+            result.push(msg);
+        }
+    }
+    result
+}
+
 /// Common chat completion request (§6.1).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChatCompletionRequest {
