@@ -980,7 +980,11 @@ async fn e2e_phase4_malformed_model_output_fails_closed_at_each_stage() {
     let route = routing();
 
     // Case A: Request Analysis schema validation failure stops before Task Planner
-    let bad_req_backend = MockE2eBackend::new(vec![Ok("not json at all".to_string())]);
+    // (queued twice for R1's single output retry)
+    let bad_req_backend = MockE2eBackend::new(vec![
+        Ok("not json at all".to_string()),
+        Ok("not json at all".to_string()),
+    ]);
     let req_err = analyze_request(
         &bad_req_backend,
         &registry,
@@ -995,9 +999,12 @@ async fn e2e_phase4_malformed_model_output_fails_closed_at_each_stage() {
     ));
 
     // Case B: Task Planner schema validation failure stops before Delegation
+    // (bad plan queued twice for R1's single output retry)
+    let bad_plan = serde_json::json!({ "goal_summary": "empty steps", "steps": [] }).to_string();
     let bad_plan_backend = MockE2eBackend::new(vec![
         Ok(json_request_analysis(vec![])),
-        Ok(serde_json::json!({ "goal_summary": "empty steps", "steps": [] }).to_string()),
+        Ok(bad_plan.clone()),
+        Ok(bad_plan),
     ]);
     let ok_req = analyze_request(
         &bad_plan_backend,
@@ -1021,6 +1028,16 @@ async fn e2e_phase4_malformed_model_output_fails_closed_at_each_stage() {
     ));
 
     // Case C: Analysis step emits unsupported conclusion (empty evidence) mid-delegation -> Failed, step 3 Pending
+    // (bad analysis queued twice for R1's single output retry)
+    let bad_analysis = serde_json::json!({
+        "root_cause_analysis": "guessed",
+        "conclusion": "unsupported claim without evidence",
+        "findings": [],
+        "evidence": [],
+        "uncertainties": [],
+        "confidence_sufficient": true
+    })
+    .to_string();
     let bad_step_backend = MockE2eBackend::new(vec![
         Ok(json_request_analysis(vec![])),
         Ok(json_task_plan(
@@ -1032,15 +1049,8 @@ async fn e2e_phase4_malformed_model_output_fails_closed_at_each_stage() {
             ],
         )),
         Ok(json_investigation(true)),
-        Ok(serde_json::json!({
-            "root_cause_analysis": "guessed",
-            "conclusion": "unsupported claim without evidence",
-            "findings": [],
-            "evidence": [],
-            "uncertainties": [],
-            "confidence_sufficient": true
-        })
-        .to_string()),
+        Ok(bad_analysis.clone()),
+        Ok(bad_analysis),
     ]);
     let req_mid = analyze_request(
         &bad_step_backend,

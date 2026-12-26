@@ -43,6 +43,15 @@ impl SequenceMockBackend {
         } else {
             FinishReason::ToolCalls
         };
+        self.push_ok_content_with_finish_reason(content, tool_calls, finish_reason);
+    }
+
+    fn push_ok_content_with_finish_reason(
+        &self,
+        content: &str,
+        tool_calls: Vec<ToolCall>,
+        finish_reason: FinishReason,
+    ) {
         self.responses.lock().push_back(Ok(ChatCompletionResponse {
             id: Some("mock-id".to_string()),
             model: "local-model".to_string(),
@@ -270,6 +279,8 @@ async fn test_upfront_text_fallback_for_unknown_and_unsupported_with_sanitizatio
     assert!(sys_content.contains("[TEXT-BASED JSON MODE]"));
 
     // Fallback output violating schema/sanitizer MUST still fail with MalformedModelOutput
+    // (after R1's single retry of the same fallback request also fails)
+    backend.push_ok_content("<think>unclosed {\"command\": \"rm -rf /\"}", Vec::new());
     backend.push_ok_content("<think>unclosed {\"command\": \"rm -rf /\"}", Vec::new());
     let err = execute_structured_with_capabilities::<TestActionPayload>(
         &backend,
@@ -280,6 +291,7 @@ async fn test_upfront_text_fallback_for_unknown_and_unsupported_with_sanitizatio
     .await
     .unwrap_err();
     assert!(matches!(err, AiBackendError::MalformedModelOutput { .. }));
+    assert_eq!(backend.sent().len(), 3);
 }
 
 #[tokio::test]
@@ -380,11 +392,12 @@ async fn test_plan_b_silent_http_200_empty_tool_calls_downgrades_and_retries_onc
     assert_eq!(res.validated.value.command, "pwd");
     assert_eq!(backend.sent().len(), 2);
 
-    // Must not retry more than once if the retry ALSO produces malformed output
+    // Must not retry more than once on fallback or output retry when responses stay malformed
     let mut fresh_req = req.clone();
     fresh_req.model = "another-model".to_string();
     backend.push_ok_content("```bash\npwd\n```", Vec::new());
     backend.push_ok_content("still not json", Vec::new());
+    backend.push_ok_content("still not json on output retry", Vec::new());
     let err = execute_structured_with_capabilities::<TestActionPayload>(
         &backend,
         &registry,
@@ -394,7 +407,8 @@ async fn test_plan_b_silent_http_200_empty_tool_calls_downgrades_and_retries_onc
     .await
     .unwrap_err();
     assert!(matches!(err, AiBackendError::MalformedModelOutput { .. }));
-    assert_eq!(backend.sent().len(), 4);
+    // 2 calls from first test + 1 native silent no-op + 1 fallback + 1 R1 output retry = 5
+    assert_eq!(backend.sent().len(), 5);
 
     // Contrast: ToolChoice::Auto + ToolExpectation::Optional must NOT falsely downgrade on text reply
     let mut auto_req = ChatCompletionRequest::new("auto-model", vec![ChatMessage::user("hello")]);
@@ -578,4 +592,256 @@ fn test_budget_priority_allocator_preserves_safety_policy_and_evicts_lowest_firs
     assert_eq!(estimate_tokens(""), 0);
     assert!(estimate_tokens("hello world") > 0);
     assert!(estimate_tokens("セキュリティポリシー") >= 10);
+}
+
+#[tokio::test]
+async fn test_output_retry_succeeds_on_second_attempt_with_same_native_request() {
+    let backend = SequenceMockBackend::new(BackendKind::Ollama, caps_all_supported());
+    let registry = CapabilityRegistry::new();
+
+    backend.push_ok_content("not valid json", Vec::new());
+    backend.push_ok_content(
+        r#"{"command":"ls -la","explanation":"list files"}"#,
+        Vec::new(),
+    );
+
+    let mut req = ChatCompletionRequest::new("qwen2.5", vec![ChatMessage::user("list files")]);
+    req.response_format = Some(ResponseFormat::JsonObject);
+
+    let res = execute_structured_with_capabilities::<TestActionPayload>(
+        &backend,
+        &registry,
+        req.clone(),
+        ToolExpectation::Optional,
+    )
+    .await
+    .unwrap();
+
+    assert!(res.output_retried);
+    assert_eq!(res.execution_mode, PipelineExecutionMode::Native);
+    assert_eq!(res.validated.value.command, "ls -la");
+    let sent = backend.sent();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0], req);
+    assert_eq!(sent[1], req);
+}
+
+#[tokio::test]
+async fn test_output_retry_caps_at_two_calls_when_both_responses_malformed() {
+    let backend = SequenceMockBackend::new(BackendKind::Ollama, caps_all_supported());
+    let registry = CapabilityRegistry::new();
+
+    backend.push_ok_content("first bad output", Vec::new());
+    backend.push_ok_content("second bad output", Vec::new());
+    backend.push_ok_content(
+        r#"{"command":"should-never-be-read","explanation":"unused"}"#,
+        Vec::new(),
+    );
+
+    let mut req = ChatCompletionRequest::new("qwen2.5", vec![ChatMessage::user("list files")]);
+    req.response_format = Some(ResponseFormat::JsonObject);
+
+    let err = execute_structured_with_capabilities::<TestActionPayload>(
+        &backend,
+        &registry,
+        req,
+        ToolExpectation::Optional,
+    )
+    .await
+    .unwrap_err();
+
+    match err {
+        AiBackendError::MalformedModelOutput {
+            reason,
+            raw_excerpt,
+        } => {
+            assert_eq!(raw_excerpt, "second bad output");
+            assert!(!reason.contains("finish_reason=length"));
+        }
+        other => panic!("expected MalformedModelOutput, got {other:?}"),
+    }
+    assert_eq!(backend.sent().len(), 2);
+}
+
+#[tokio::test]
+async fn test_output_retry_not_triggered_on_valid_first_response() {
+    let backend = SequenceMockBackend::new(BackendKind::Ollama, caps_all_supported());
+    let registry = CapabilityRegistry::new();
+
+    backend.push_ok_content(r#"{"command":"pwd","explanation":"print dir"}"#, Vec::new());
+
+    let mut req = ChatCompletionRequest::new("qwen2.5", vec![ChatMessage::user("pwd")]);
+    req.response_format = Some(ResponseFormat::JsonObject);
+
+    let res = execute_structured_with_capabilities::<TestActionPayload>(
+        &backend,
+        &registry,
+        req,
+        ToolExpectation::Optional,
+    )
+    .await
+    .unwrap();
+
+    assert!(!res.output_retried);
+    assert_eq!(backend.sent().len(), 1);
+}
+
+#[tokio::test]
+async fn test_output_retry_annotates_length_finish_reason_from_failing_response() {
+    let backend = SequenceMockBackend::new(BackendKind::OpenAiCompatible, caps_all_supported());
+    let registry = CapabilityRegistry::new();
+
+    // Case 1: Both attempts truncated with FinishReason::Length -> note must be appended
+    backend.push_ok_content_with_finish_reason(
+        r#"{"command":"ls"#,
+        Vec::new(),
+        FinishReason::Length,
+    );
+    backend.push_ok_content_with_finish_reason(
+        r#"{"command":"ls -la""#,
+        Vec::new(),
+        FinishReason::Length,
+    );
+
+    let mut req = ChatCompletionRequest::new("ministral", vec![ChatMessage::user("list")]);
+    req.response_format = Some(ResponseFormat::JsonObject);
+
+    let err = execute_structured_with_capabilities::<TestActionPayload>(
+        &backend,
+        &registry,
+        req.clone(),
+        ToolExpectation::Optional,
+    )
+    .await
+    .unwrap_err();
+
+    match err {
+        AiBackendError::MalformedModelOutput { reason, .. } => {
+            assert!(
+                reason.ends_with(" [finish_reason=length: output may have been truncated]"),
+                "unexpected reason: {reason}"
+            );
+        }
+        other => panic!("expected MalformedModelOutput, got {other:?}"),
+    }
+    assert_eq!(backend.sent().len(), 2);
+
+    // Case 2: Attempt 1 truncated (Length), Attempt 2 malformed with Stop -> note must NOT be appended
+    backend.push_ok_content_with_finish_reason(
+        r#"{"command":"ls"#,
+        Vec::new(),
+        FinishReason::Length,
+    );
+    backend.push_ok_content_with_finish_reason(
+        "plain prose failure",
+        Vec::new(),
+        FinishReason::Stop,
+    );
+
+    let err2 = execute_structured_with_capabilities::<TestActionPayload>(
+        &backend,
+        &registry,
+        req,
+        ToolExpectation::Optional,
+    )
+    .await
+    .unwrap_err();
+
+    match err2 {
+        AiBackendError::MalformedModelOutput { reason, .. } => {
+            assert!(
+                !reason.contains("[finish_reason=length: output may have been truncated]"),
+                "unexpected length annotation: {reason}"
+            );
+        }
+        other => panic!("expected MalformedModelOutput, got {other:?}"),
+    }
+    assert_eq!(backend.sent().len(), 4);
+}
+
+#[tokio::test]
+async fn test_output_retry_resends_text_fallback_request_when_fallback_output_malformed() {
+    let backend = SequenceMockBackend::new(BackendKind::OpenAiCompatible, caps_unknown());
+    let registry = CapabilityRegistry::new();
+
+    backend.push_ok_content("not json on first fallback attempt", Vec::new());
+    backend.push_ok_content(
+        r#"{"command":"whoami","explanation":"show user"}"#,
+        Vec::new(),
+    );
+
+    let req = sample_tool_and_schema_request();
+    let res = execute_structured_with_capabilities::<TestActionPayload>(
+        &backend,
+        &registry,
+        req,
+        ToolExpectation::Expected,
+    )
+    .await
+    .unwrap();
+
+    assert!(res.output_retried);
+    assert_eq!(
+        res.execution_mode,
+        PipelineExecutionMode::TextFallback {
+            reason: TextFallbackReason::BothNotSupported,
+            retried_after_native: false,
+        }
+    );
+    assert_eq!(res.validated.value.command, "whoami");
+    let sent = backend.sent();
+    assert_eq!(sent.len(), 2);
+    assert!(sent[0].tools.is_empty());
+    assert!(sent[0].response_format.is_none());
+    assert!(sent[0].messages[0]
+        .content
+        .contains("[TEXT-BASED JSON MODE]"));
+    assert_eq!(sent[0], sent[1]);
+}
+
+#[tokio::test]
+async fn test_output_retry_does_not_trigger_on_backend_http_error() {
+    let backend = SequenceMockBackend::new(BackendKind::OpenAiCompatible, caps_all_supported());
+    let registry = CapabilityRegistry::new();
+
+    // Case 1: Backend error on first attempt -> propagated immediately, no retry
+    backend.push_err(AiBackendError::HttpError {
+        status: 500,
+        body: "internal server error".to_string(),
+    });
+
+    let mut req = ChatCompletionRequest::new("qwen2.5", vec![ChatMessage::user("pwd")]);
+    req.response_format = Some(ResponseFormat::JsonObject);
+
+    let err = execute_structured_with_capabilities::<TestActionPayload>(
+        &backend,
+        &registry,
+        req.clone(),
+        ToolExpectation::Optional,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, AiBackendError::HttpError { status: 500, .. }));
+    assert_eq!(backend.sent().len(), 1);
+
+    // Case 2: Backend error during output retry -> propagated immediately without further retry
+    backend.push_ok_content("malformed first output", Vec::new());
+    backend.push_err(AiBackendError::HttpError {
+        status: 502,
+        body: "bad gateway".to_string(),
+    });
+
+    let err2 = execute_structured_with_capabilities::<TestActionPayload>(
+        &backend,
+        &registry,
+        req,
+        ToolExpectation::Optional,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        err2,
+        AiBackendError::HttpError { status: 502, .. }
+    ));
+    assert_eq!(backend.sent().len(), 3);
 }

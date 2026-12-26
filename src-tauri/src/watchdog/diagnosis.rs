@@ -1236,11 +1236,11 @@ mod tests {
         let caps = MockWatchdogBackend::all_supported_caps();
         let registry = CapabilityRegistry::new();
 
-        // 1. Unverified claims_server_stopped=true must fail closed
+        // 1. Unverified claims_server_stopped=true must fail closed (even after R1 single retry)
         let backend1 = MockWatchdogBackend::new(BackendKind::Ollama, caps.clone());
-        backend1.push_ok(
-            "{\"probable_cause\":\"Local Ollama server stopped\",\"evidence_facts\":[\"Connection refused\"],\"suggested_actions\":[],\"uncertainties\":[],\"confidence_sufficient\":true,\"claims_server_stopped\":true}",
-        );
+        let bad1 = "{\"probable_cause\":\"Local Ollama server stopped\",\"evidence_facts\":[\"Connection refused\"],\"suggested_actions\":[],\"uncertainties\":[],\"confidence_sufficient\":true,\"claims_server_stopped\":true}";
+        backend1.push_ok(bad1);
+        backend1.push_ok(bad1);
         let err1 = run_watchdog_diagnosis(&backend1, &registry, "qwen2.5:7b", &req)
             .await
             .unwrap_err();
@@ -1252,9 +1252,9 @@ mod tests {
 
         // 2. Model asserting requires_user_execution=false must fail closed (D-C4)
         let backend2 = MockWatchdogBackend::new(BackendKind::Ollama, caps.clone());
-        backend2.push_ok(
-            "{\"probable_cause\":\"Port 11434 refused\",\"evidence_facts\":[\"exit 7\"],\"suggested_actions\":[{\"title\":\"Start\",\"command_suggestion\":\"ollama serve\",\"rationale\":\"retry\",\"requires_user_execution\":false}],\"uncertainties\":[\"Server health unverified\"],\"confidence_sufficient\":false,\"claims_server_stopped\":false}",
-        );
+        let bad2 = "{\"probable_cause\":\"Port 11434 refused\",\"evidence_facts\":[\"exit 7\"],\"suggested_actions\":[{\"title\":\"Start\",\"command_suggestion\":\"ollama serve\",\"rationale\":\"retry\",\"requires_user_execution\":false}],\"uncertainties\":[\"Server health unverified\"],\"confidence_sufficient\":false,\"claims_server_stopped\":false}";
+        backend2.push_ok(bad2);
+        backend2.push_ok(bad2);
         let err2 = run_watchdog_diagnosis(&backend2, &registry, "qwen2.5:7b", &req)
             .await
             .unwrap_err();
@@ -1266,6 +1266,7 @@ mod tests {
         // 3. Invalid / non-JSON output must fail closed
         let backend3 = MockWatchdogBackend::new(BackendKind::Ollama, caps.clone());
         backend3.push_ok("Here is plain prose instead of JSON.");
+        backend3.push_ok("Here is plain prose instead of JSON.");
         let err3 = run_watchdog_diagnosis(&backend3, &registry, "qwen2.5:7b", &req)
             .await
             .unwrap_err();
@@ -1276,9 +1277,9 @@ mod tests {
 
         // 4. Unverified prose asserting server stopped even with claims_server_stopped=false must fail closed
         let backend4 = MockWatchdogBackend::new(BackendKind::Ollama, caps.clone());
-        backend4.push_ok(
-            "{\"probable_cause\":\"The Ollama server stopped unexpectedly\",\"evidence_facts\":[\"Connection refused\"],\"suggested_actions\":[],\"uncertainties\":[\"unverified\"],\"confidence_sufficient\":false,\"claims_server_stopped\":false}",
-        );
+        let bad4 = "{\"probable_cause\":\"The Ollama server stopped unexpectedly\",\"evidence_facts\":[\"Connection refused\"],\"suggested_actions\":[],\"uncertainties\":[\"unverified\"],\"confidence_sufficient\":false,\"claims_server_stopped\":false}";
+        backend4.push_ok(bad4);
+        backend4.push_ok(bad4);
         let err4 = run_watchdog_diagnosis(&backend4, &registry, "qwen2.5:7b", &req)
             .await
             .unwrap_err();

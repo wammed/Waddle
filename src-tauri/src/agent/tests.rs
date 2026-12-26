@@ -547,7 +547,7 @@ async fn test_request_analysis_fails_closed_on_malformed_or_invalid_schema_outpu
     for bad_payload in malformed_cases {
         let backend = MockAgentBackend::new(
             caps_structured_supported(),
-            vec![Ok(bad_payload.to_string())],
+            vec![Ok(bad_payload.to_string()), Ok(bad_payload.to_string())],
         );
         let err = analyze_request(&backend, &registry, &routing, &input)
             .await
@@ -920,7 +920,7 @@ async fn test_task_planner_text_fallback_and_fails_closed_on_malformed_plan() {
     for bad_payload in malformed_cases {
         let bad_backend = MockAgentBackend::new(
             caps_structured_supported(),
-            vec![Ok(bad_payload.to_string())],
+            vec![Ok(bad_payload.to_string()), Ok(bad_payload.to_string())],
         );
         let err = create_task_plan(&bad_backend, &registry, &routing, &input)
             .await
@@ -1331,7 +1331,7 @@ async fn test_investigation_subagent_schema_validation_text_fallback_and_fail_cl
     for bad_payload in malformed_cases {
         let bad_backend = MockAgentBackend::new(
             caps_structured_supported(),
-            vec![Ok(bad_payload.to_string())],
+            vec![Ok(bad_payload.to_string()), Ok(bad_payload.to_string())],
         );
         let err = run_investigation(&bad_backend, &registry, &routing, &input, None, None)
             .await
@@ -1562,7 +1562,7 @@ async fn test_analysis_subagent_schema_validation_text_fallback_and_rejects_unsu
     for bad_payload in invalid_cases {
         let bad_backend = MockAgentBackend::new(
             caps_structured_supported(),
-            vec![Ok(bad_payload.to_string())],
+            vec![Ok(bad_payload.to_string()), Ok(bad_payload.to_string())],
         );
         let err = run_analysis(&bad_backend, &registry, &routing, &input)
             .await
@@ -1955,8 +1955,10 @@ async fn test_review_subagent_isolates_untrusted_injection_and_rejects_unsupport
     ];
 
     for bad in bad_verdicts {
-        let bad_backend =
-            MockAgentBackend::new(caps_structured_supported(), vec![Ok(bad.to_string())]);
+        let bad_backend = MockAgentBackend::new(
+            caps_structured_supported(),
+            vec![Ok(bad.to_string()), Ok(bad.to_string())],
+        );
         let err = run_review(&bad_backend, &registry, &routing, &input)
             .await
             .expect_err("invalid review verdict must fail closed");

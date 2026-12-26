@@ -4,7 +4,7 @@ use crate::ai_backend::sanitizer::{
 };
 use crate::ai_backend::types::{
     BackendCapabilities, CapabilitySupport, ChatCompletionRequest, ChatCompletionResponse,
-    ChatMessage, LocalAiEndpoint, MessageRole, ResponseFormat, ToolChoice,
+    ChatMessage, FinishReason, LocalAiEndpoint, MessageRole, ResponseFormat, ToolChoice,
 };
 use crate::ai_backend::AiBackend;
 use parking_lot::RwLock;
@@ -188,6 +188,9 @@ pub struct PipelineStructuredResult<T> {
     pub validated: ValidatedModelOutput<T>,
     pub execution_mode: PipelineExecutionMode,
     pub effective_capabilities: BackendCapabilities,
+    /// `true` when extraction/validation returned `MalformedModelOutput` on the first response
+    /// and the same effective request was resent once (R1).
+    pub output_retried: bool,
 }
 
 /// Executes a chat request through the common capability-aware pipeline (§6.2, §6.4, Plan B + 1 retry).
@@ -330,9 +333,10 @@ where
 
     if let Some(reason) = upfront_fallback_reason(&request, &caps) {
         let fallback_req = build_text_fallback_request(&request, reason);
-        let response = backend.chat_completion(fallback_req).await?;
-        let validated =
-            extract_structured_output_with::<T, _>(&response.message.content, &validator)?;
+        let response = backend.chat_completion(fallback_req.clone()).await?;
+        let (response, validated, output_retried) =
+            extract_with_single_output_retry::<T, _>(backend, &fallback_req, response, &validator)
+                .await?;
         return Ok(PipelineStructuredResult {
             response,
             validated,
@@ -341,6 +345,7 @@ where
                 retried_after_native: false,
             },
             effective_capabilities: caps,
+            output_retried,
         });
     }
 
@@ -353,11 +358,15 @@ where
                     registry.record_silent_tool_calling_noop(backend, &request.model);
                 let retry_reason = TextFallbackReason::SilentToolCallingNoOp;
                 let fallback_req = build_text_fallback_request(&request, retry_reason);
-                let retry_resp = backend.chat_completion(fallback_req).await?;
-                let validated = extract_structured_output_with::<T, _>(
-                    &retry_resp.message.content,
-                    &validator,
-                )?;
+                let retry_resp = backend.chat_completion(fallback_req.clone()).await?;
+                let (retry_resp, validated, output_retried) =
+                    extract_with_single_output_retry::<T, _>(
+                        backend,
+                        &fallback_req,
+                        retry_resp,
+                        &validator,
+                    )
+                    .await?;
                 return Ok(PipelineStructuredResult {
                     response: retry_resp,
                     validated,
@@ -366,6 +375,7 @@ where
                         retried_after_native: true,
                     },
                     effective_capabilities: updated_caps,
+                    output_retried,
                 });
             }
 
@@ -374,8 +384,9 @@ where
                 updated_caps =
                     registry.record_supported(backend, &request.model, BackendFeature::ToolCalling);
             }
-            let validated =
-                extract_structured_output_with::<T, _>(&response.message.content, &validator)?;
+            let (response, validated, output_retried) =
+                extract_with_single_output_retry::<T, _>(backend, &request, response, &validator)
+                    .await?;
             if request.requires_structured_output() {
                 updated_caps = registry.record_supported(
                     backend,
@@ -388,15 +399,21 @@ where
                 validated,
                 execution_mode: PipelineExecutionMode::Native,
                 effective_capabilities: updated_caps,
+                output_retried,
             })
         }
         Err(err) if is_fallback_recoverable_error(&err) => {
             let updated_caps = registry.record_error(backend, &request.model, &err);
             let reason = reason_from_error(&err);
             let fallback_req = build_text_fallback_request(&request, reason);
-            let retry_resp = backend.chat_completion(fallback_req).await?;
-            let validated =
-                extract_structured_output_with::<T, _>(&retry_resp.message.content, &validator)?;
+            let retry_resp = backend.chat_completion(fallback_req.clone()).await?;
+            let (retry_resp, validated, output_retried) = extract_with_single_output_retry::<T, _>(
+                backend,
+                &fallback_req,
+                retry_resp,
+                &validator,
+            )
+            .await?;
             Ok(PipelineStructuredResult {
                 response: retry_resp,
                 validated,
@@ -405,12 +422,62 @@ where
                     retried_after_native: true,
                 },
                 effective_capabilities: updated_caps,
+                output_retried,
             })
         }
         Err(err) => {
             registry.record_error(backend, &request.model, &err);
             Err(err)
         }
+    }
+}
+
+const LENGTH_TRUNCATION_NOTE: &str = " [finish_reason=length: output may have been truncated]";
+
+fn annotate_malformed_for_finish_reason(
+    err: AiBackendError,
+    finish_reason: FinishReason,
+) -> AiBackendError {
+    if finish_reason != FinishReason::Length {
+        return err;
+    }
+    match err {
+        AiBackendError::MalformedModelOutput {
+            mut reason,
+            raw_excerpt,
+        } => {
+            reason.push_str(LENGTH_TRUNCATION_NOTE);
+            AiBackendError::MalformedModelOutput {
+                reason,
+                raw_excerpt,
+            }
+        }
+        other => other,
+    }
+}
+
+async fn extract_with_single_output_retry<T, F>(
+    backend: &dyn AiBackend,
+    effective_request: &ChatCompletionRequest,
+    response: ChatCompletionResponse,
+    validator: &F,
+) -> AiResult<(ChatCompletionResponse, ValidatedModelOutput<T>, bool)>
+where
+    T: DeserializeOwned,
+    F: Fn(&T) -> Result<(), String>,
+{
+    match extract_structured_output_with::<T, _>(&response.message.content, validator) {
+        Ok(validated) => Ok((response, validated, false)),
+        Err(AiBackendError::MalformedModelOutput { .. }) => {
+            let retry_resp = backend.chat_completion(effective_request.clone()).await?;
+            let validated =
+                extract_structured_output_with::<T, _>(&retry_resp.message.content, validator)
+                    .map_err(|err| {
+                        annotate_malformed_for_finish_reason(err, retry_resp.finish_reason)
+                    })?;
+            Ok((retry_resp, validated, true))
+        }
+        Err(err) => Err(err),
     }
 }
 

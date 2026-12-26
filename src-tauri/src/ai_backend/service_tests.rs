@@ -320,7 +320,8 @@ async fn test_generate_command_with_backend_success_guardrail_and_error_cases() 
     assert!(joined.contains("\"trust_level\":\"untrusted\""));
     assert!(joined.contains("SECURITY GUARDRAILS"));
 
-    // 2. Malformed output must NOT fall back to executing plain text lines
+    // 2. Malformed output must NOT fall back to executing plain text lines (even after R1 single retry)
+    backend.push_chat_ok("rm -rf /");
     backend.push_chat_ok("rm -rf /");
     let err =
         generate_command_with_backend(&backend, &registry, "qwen2.5-coder:7b", "clean", &ctx, &cfg)
@@ -385,7 +386,8 @@ async fn test_explain_error_with_backend_success_fallback_and_errors() {
     // Text fallback stripped response_format
     assert!(backend.captured_requests()[0].response_format.is_none());
 
-    // Malformed output fails closed
+    // Malformed output fails closed (even after R1 single retry)
+    backend.push_chat_ok("<think>unclosed");
     backend.push_chat_ok("<think>unclosed");
     let err = explain_error_with_backend(
         &backend,
