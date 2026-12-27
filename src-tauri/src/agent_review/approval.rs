@@ -29,8 +29,8 @@ use crate::execution_types::{CommandState, MeasurementProvenance};
 use crate::history_store::{AgentAuditEntry, HistoryStore};
 use crate::secret_masker::mask_all;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 /// Default bounded approval timeout: 5 minutes in milliseconds.
 pub const DEFAULT_APPROVAL_TIMEOUT_MS: i64 = 5 * 60 * 1000;
@@ -429,6 +429,7 @@ impl ApprovalRequest {
             allow_file_creation: ctx.allow_file_creation,
             allow_tee: ctx.allow_tee,
             home_dir: ctx.home_dir.clone(),
+            same_run_created_paths: ctx.same_run_created_paths.clone(),
         };
 
         let boundary_verdict = evaluate_workspace_boundary(&[], &boundary_ctx);
@@ -449,6 +450,7 @@ impl ApprovalRequest {
             allow_file_creation: ctx.allow_file_creation,
             allow_tee: ctx.allow_tee,
             home_dir: ctx.home_dir.clone(),
+            same_run_created_paths: ctx.same_run_created_paths.clone(),
         };
 
         let evaluation =
@@ -862,6 +864,7 @@ fn verify_file_write_targets_unchanged(
     approval_id: &str,
     prior_targets: &[RelaxedFileWriteTarget],
     live_targets: &[RelaxedFileWriteTarget],
+    same_run_created_paths: &BTreeSet<PathBuf>,
 ) -> Result<(), ApprovalModelError> {
     if prior_targets.is_empty() {
         return Ok(());
@@ -906,20 +909,23 @@ fn verify_file_write_targets_unchanged(
                 }
             }
             Ok(meta) => {
-                if !prior.expected_exists {
-                    return Err(ApprovalModelError::FileWriteStateChanged {
-                        approval_id: approval_id.to_string(),
-                        reason: format!(
-                            "Expected new destination '{}' now exists (fail-closed)",
-                            prior.resolved_path.display()
-                        ),
-                    });
-                }
                 if meta.file_type().is_symlink() || !meta.file_type().is_file() {
                     return Err(ApprovalModelError::FileWriteStateChanged {
                         approval_id: approval_id.to_string(),
                         reason: format!(
                             "Expected regular non-symlink file '{}' changed file type (fail-closed)",
+                            prior.resolved_path.display()
+                        ),
+                    });
+                }
+                // D-P10-18: Allow an existing regular non-symlink file when the prior target was
+                // planned as new AND an earlier consumed step of the same run created it.
+                if !prior.expected_exists && !same_run_created_paths.contains(&prior.resolved_path)
+                {
+                    return Err(ApprovalModelError::FileWriteStateChanged {
+                        approval_id: approval_id.to_string(),
+                        reason: format!(
+                            "Expected new destination '{}' now exists (fail-closed)",
                             prior.resolved_path.display()
                         ),
                     });
@@ -1009,6 +1015,7 @@ fn verify_live_policy_and_toctou_anchors(
         allow_file_creation: ctx.allow_file_creation,
         allow_tee: ctx.allow_tee,
         home_dir: ctx.home_dir.clone(),
+        same_run_created_paths: ctx.same_run_created_paths.clone(),
     };
     let live_eval = CommandPolicy::evaluate_for_agent_with_context(raw_command, &eval_ctx);
     if live_eval.action == AgentPolicyAction::AgentBlock {
@@ -1021,6 +1028,7 @@ fn verify_live_policy_and_toctou_anchors(
         approval_id,
         prior_file_write_targets,
         &live_eval.file_write_targets,
+        &ctx.same_run_created_paths,
     )?;
     Ok(live_eval.file_write_targets)
 }
@@ -1327,6 +1335,29 @@ impl ApprovalRegistry {
             }
             Err(err) => Err(err),
         }
+    }
+
+    /// D-P10-18: Returns resolved paths created by earlier consumed steps of the same run
+    /// (`expected_exists == false` in stored evaluation). Never infers from filesystem state.
+    fn same_run_created_paths_for(
+        &self,
+        run_id: &str,
+        current_step_index: u32,
+    ) -> BTreeSet<PathBuf> {
+        let mut set = BTreeSet::new();
+        for req in self.requests.values() {
+            if req.run_id == run_id
+                && req.step_index < current_step_index
+                && req.state == ApprovalState::Consumed
+            {
+                for target in &req.evaluation.file_write_targets {
+                    if !target.expected_exists {
+                        set.insert(target.resolved_path.clone());
+                    }
+                }
+            }
+        }
+        set
     }
 
     /// Expires any overdue non-terminal requests as of `now_ms`.
@@ -1738,13 +1769,19 @@ impl ApprovalRegistry {
                 reason: "No Rust-issued approval ticket exists for this request".to_string(),
             })?;
 
+        // D-P10-18: Gather resolved paths created by earlier consumed steps of the same run
+        // strictly from this registry's own approval/consumption records.
+        let same_run_created =
+            self.same_run_created_paths_for(expected_run_id, expected_step_index);
+        let consume_ctx = ctx.clone().with_same_run_created_paths(same_run_created);
+
         match candidate.consume_ticket_with_context(
             &ticket,
             expected_run_id,
             expected_step_index,
             expected_raw_command,
             now_ms,
-            ctx,
+            &consume_ctx,
         ) {
             Ok(()) => {
                 if let Some(store) = history_store {
@@ -4148,5 +4185,398 @@ mod tests {
         assert!(audit_5.iter().any(|e| e.approval_status == "blocked"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dp10_18_same_run_file_creation_continuation_matrix() {
+        let root = std::env::temp_dir().join(format!(
+            "waddle_dp10_18_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let fake_home = root.join("home");
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&fake_home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for d in [&root, &fake_home, &ws] {
+                std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        }
+        let store = HistoryStore::open_at(root.join("audit.db")).unwrap();
+
+        let ctx_create =
+            AgentNormalizationContext::with_workspace_and_cwd_paths(Some(&ws), Some(&ws), false)
+                .with_file_write_policy(true, false)
+                .with_home_dir(Some(fake_home.clone()));
+        let ctx_both =
+            AgentNormalizationContext::with_workspace_and_cwd_paths(Some(&ws), Some(&ws), false)
+                .with_file_write_policy(true, true)
+                .with_home_dir(Some(fake_home.clone()));
+        let ctx_off =
+            AgentNormalizationContext::with_workspace_and_cwd_paths(Some(&ws), Some(&ws), false)
+                .with_home_dir(Some(fake_home.clone()));
+
+        let mut reg = ApprovalRegistry::new();
+        let t0 = 1_766_000_000_000;
+        let mk = |id: &str, run_id: &str, step_index: u32, cmd: &str| ApprovalRequestParams {
+            approval_id: id.to_string(),
+            run_id: run_id.to_string(),
+            step_index,
+            session_id: "sess_dp10_18".to_string(),
+            pane_id: None,
+            workspace_root: Some(ws.to_string_lossy().to_string()),
+            cwd: ws.to_string_lossy().to_string(),
+            raw_command: cmd.to_string(),
+            created_at_ms: t0,
+            timeout_ms: Some(60_000),
+        };
+
+        // 1. Multi-step completion in same run: touch -> echo >> -> echo > -> echo >>
+        for (id, idx, cmd) in [
+            ("apr_s1", 1, "touch ~/flow.txt"),
+            ("apr_s2", 2, "echo first >> ~/flow.txt"),
+            ("apr_s3", 3, "echo overwrite > ~/flow.txt"),
+            ("apr_s4", 4, "echo second >> ~/flow.txt"),
+        ] {
+            reg.submit_step_command_with_audit(
+                mk(id, "run_flow", idx, cmd),
+                &ctx_create,
+                Some(&store),
+            )
+            .unwrap();
+            reg.approve_single_step_display_with_ack_and_audit(
+                id,
+                t0 + 10,
+                None,
+                false,
+                &ctx_create,
+                Some(&store),
+            )
+            .unwrap();
+        }
+        reg.consume_issued_ticket_for_phase7_with_audit(
+            "apr_s1",
+            "run_flow",
+            1,
+            "touch ~/flow.txt",
+            t0 + 20,
+            &ctx_create,
+            Some(&store),
+        )
+        .unwrap();
+        std::fs::write(fake_home.join("flow.txt"), b"").unwrap();
+        for (id, idx, cmd) in [
+            ("apr_s2", 2, "echo first >> ~/flow.txt"),
+            ("apr_s3", 3, "echo overwrite > ~/flow.txt"),
+            ("apr_s4", 4, "echo second >> ~/flow.txt"),
+        ] {
+            reg.consume_issued_ticket_for_phase7_with_audit(
+                id,
+                "run_flow",
+                idx,
+                cmd,
+                t0 + 30,
+                &ctx_create,
+                Some(&store),
+            )
+            .unwrap();
+        }
+
+        // 2. External file with no prior creation in run -> rejected
+        reg.submit_step_command_with_audit(
+            mk("apr_ext", "run_ext", 1, "echo hi >> ~/ext.txt"),
+            &ctx_create,
+            Some(&store),
+        )
+        .unwrap();
+        reg.approve_single_step_display_with_ack_and_audit(
+            "apr_ext",
+            t0 + 10,
+            None,
+            false,
+            &ctx_create,
+            Some(&store),
+        )
+        .unwrap();
+        std::fs::write(fake_home.join("ext.txt"), b"external").unwrap();
+        let ext_err = reg
+            .consume_issued_ticket_for_phase7_with_audit(
+                "apr_ext",
+                "run_ext",
+                1,
+                "echo hi >> ~/ext.txt",
+                t0 + 20,
+                &ctx_create,
+                Some(&store),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            ext_err,
+            ApprovalModelError::BlockedPolicyCannotBeApproved { .. }
+        ));
+
+        // 3. Creation in another run cannot be reused
+        reg.submit_step_command_with_audit(
+            mk("apr_other_1", "run_other_a", 1, "touch ~/shared.txt"),
+            &ctx_create,
+            Some(&store),
+        )
+        .unwrap();
+        reg.submit_step_command_with_audit(
+            mk("apr_other_2", "run_other_b", 2, "echo hi >> ~/shared.txt"),
+            &ctx_create,
+            Some(&store),
+        )
+        .unwrap();
+        reg.approve_single_step_display_with_ack_and_audit(
+            "apr_other_1",
+            t0 + 10,
+            None,
+            false,
+            &ctx_create,
+            Some(&store),
+        )
+        .unwrap();
+        reg.approve_single_step_display_with_ack_and_audit(
+            "apr_other_2",
+            t0 + 10,
+            None,
+            false,
+            &ctx_create,
+            Some(&store),
+        )
+        .unwrap();
+        reg.consume_issued_ticket_for_phase7_with_audit(
+            "apr_other_1",
+            "run_other_a",
+            1,
+            "touch ~/shared.txt",
+            t0 + 20,
+            &ctx_create,
+            Some(&store),
+        )
+        .unwrap();
+        std::fs::write(fake_home.join("shared.txt"), b"from_a").unwrap();
+        let cross_run_err = reg
+            .consume_issued_ticket_for_phase7_with_audit(
+                "apr_other_2",
+                "run_other_b",
+                2,
+                "echo hi >> ~/shared.txt",
+                t0 + 30,
+                &ctx_create,
+                Some(&store),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            cross_run_err,
+            ApprovalModelError::BlockedPolicyCannotBeApproved { .. }
+        ));
+
+        // 4. Flag switched OFF before consume -> STILL Blocked even with same-run creation
+        reg.submit_step_command_with_audit(
+            mk("apr_off_1", "run_flag_off", 1, "touch ~/flag_off.txt"),
+            &ctx_create,
+            Some(&store),
+        )
+        .unwrap();
+        reg.submit_step_command_with_audit(
+            mk("apr_off_2", "run_flag_off", 2, "echo x >> ~/flag_off.txt"),
+            &ctx_create,
+            Some(&store),
+        )
+        .unwrap();
+        reg.approve_single_step_display_with_ack_and_audit(
+            "apr_off_1",
+            t0 + 10,
+            None,
+            false,
+            &ctx_create,
+            Some(&store),
+        )
+        .unwrap();
+        reg.approve_single_step_display_with_ack_and_audit(
+            "apr_off_2",
+            t0 + 10,
+            None,
+            false,
+            &ctx_create,
+            Some(&store),
+        )
+        .unwrap();
+        reg.consume_issued_ticket_for_phase7_with_audit(
+            "apr_off_1",
+            "run_flag_off",
+            1,
+            "touch ~/flag_off.txt",
+            t0 + 20,
+            &ctx_create,
+            Some(&store),
+        )
+        .unwrap();
+        std::fs::write(fake_home.join("flag_off.txt"), b"").unwrap();
+        let off_err = reg
+            .consume_issued_ticket_for_phase7_with_audit(
+                "apr_off_2",
+                "run_flag_off",
+                2,
+                "echo x >> ~/flag_off.txt",
+                t0 + 30,
+                &ctx_off,
+                Some(&store),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            off_err,
+            ApprovalModelError::BlockedPolicyCannotBeApproved { .. }
+        ));
+
+        // 5. Symlink replacement rejected even for same-run creation
+        #[cfg(unix)]
+        {
+            let target_real = fake_home.join("real_target.txt");
+            std::fs::write(&target_real, b"secret").unwrap();
+            reg.submit_step_command_with_audit(
+                mk("apr_sym_1", "run_sym", 1, "touch ~/sym.txt"),
+                &ctx_create,
+                Some(&store),
+            )
+            .unwrap();
+            reg.submit_step_command_with_audit(
+                mk("apr_sym_2", "run_sym", 2, "echo x >> ~/sym.txt"),
+                &ctx_create,
+                Some(&store),
+            )
+            .unwrap();
+            reg.approve_single_step_display_with_ack_and_audit(
+                "apr_sym_1",
+                t0 + 10,
+                None,
+                false,
+                &ctx_create,
+                Some(&store),
+            )
+            .unwrap();
+            reg.approve_single_step_display_with_ack_and_audit(
+                "apr_sym_2",
+                t0 + 10,
+                None,
+                false,
+                &ctx_create,
+                Some(&store),
+            )
+            .unwrap();
+            reg.consume_issued_ticket_for_phase7_with_audit(
+                "apr_sym_1",
+                "run_sym",
+                1,
+                "touch ~/sym.txt",
+                t0 + 20,
+                &ctx_create,
+                Some(&store),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(&target_real, fake_home.join("sym.txt")).unwrap();
+            let sym_err = reg
+                .consume_issued_ticket_for_phase7_with_audit(
+                    "apr_sym_2",
+                    "run_sym",
+                    2,
+                    "echo x >> ~/sym.txt",
+                    t0 + 30,
+                    &ctx_create,
+                    Some(&store),
+                )
+                .unwrap_err();
+            assert!(matches!(
+                sym_err,
+                ApprovalModelError::BlockedPolicyCannotBeApproved { .. }
+            ));
+        }
+
+        // 6. tee continuation (both append and overwrite + workspace-relative single-segment tee)
+        for (id, idx, cmd) in [
+            ("apr_t1", 1, "touch ~/tee_same.txt"),
+            ("apr_t2", 2, "tee -a ~/tee_same.txt"),
+            ("apr_t3", 3, "tee ~/tee_same.txt"),
+            ("apr_tw1", 4, "touch ws_same.txt"),
+            ("apr_tw2", 5, "tee ws_same.txt"),
+        ] {
+            reg.submit_step_command_with_audit(
+                mk(id, "run_tee_flow", idx, cmd),
+                &ctx_both,
+                Some(&store),
+            )
+            .unwrap();
+            reg.approve_single_step_display_with_ack_and_audit(
+                id,
+                t0 + 10,
+                None,
+                false,
+                &ctx_both,
+                Some(&store),
+            )
+            .unwrap();
+        }
+        reg.consume_issued_ticket_for_phase7_with_audit(
+            "apr_t1",
+            "run_tee_flow",
+            1,
+            "touch ~/tee_same.txt",
+            t0 + 20,
+            &ctx_both,
+            Some(&store),
+        )
+        .unwrap();
+        std::fs::write(fake_home.join("tee_same.txt"), b"initial").unwrap();
+        reg.consume_issued_ticket_for_phase7_with_audit(
+            "apr_t2",
+            "run_tee_flow",
+            2,
+            "tee -a ~/tee_same.txt",
+            t0 + 30,
+            &ctx_both,
+            Some(&store),
+        )
+        .unwrap();
+        reg.consume_issued_ticket_for_phase7_with_audit(
+            "apr_t3",
+            "run_tee_flow",
+            3,
+            "tee ~/tee_same.txt",
+            t0 + 40,
+            &ctx_both,
+            Some(&store),
+        )
+        .unwrap();
+        reg.consume_issued_ticket_for_phase7_with_audit(
+            "apr_tw1",
+            "run_tee_flow",
+            4,
+            "touch ws_same.txt",
+            t0 + 50,
+            &ctx_both,
+            Some(&store),
+        )
+        .unwrap();
+        std::fs::write(ws.join("ws_same.txt"), b"ws").unwrap();
+        reg.consume_issued_ticket_for_phase7_with_audit(
+            "apr_tw2",
+            "run_tee_flow",
+            5,
+            "tee ws_same.txt",
+            t0 + 60,
+            &ctx_both,
+            Some(&store),
+        )
+        .unwrap();
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

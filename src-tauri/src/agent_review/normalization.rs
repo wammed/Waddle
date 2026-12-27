@@ -18,6 +18,7 @@
 //!   escalate to `AgentBlock`.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::ffi::{CStr, CString, OsStr};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -196,6 +197,9 @@ pub struct AgentNormalizationContext<'a> {
     /// D-P10-17: home directory used solely to expand unquoted leading `~/` on relaxed
     /// file-write destinations (defaults to `None`, fail-closed when missing).
     pub home_dir: Option<PathBuf>,
+    /// D-P10-18: resolved paths created by earlier consumed steps of the same run
+    /// (populated solely from the run's own approval/consumption records; defaults to empty).
+    pub same_run_created_paths: BTreeSet<PathBuf>,
 }
 
 impl<'a> AgentNormalizationContext<'a> {
@@ -212,6 +216,7 @@ impl<'a> AgentNormalizationContext<'a> {
             allow_file_creation: false,
             allow_tee: false,
             home_dir: None,
+            same_run_created_paths: BTreeSet::new(),
         }
     }
 
@@ -228,6 +233,7 @@ impl<'a> AgentNormalizationContext<'a> {
             allow_file_creation: false,
             allow_tee: false,
             home_dir: None,
+            same_run_created_paths: BTreeSet::new(),
         }
     }
 
@@ -245,6 +251,7 @@ impl<'a> AgentNormalizationContext<'a> {
             allow_file_creation: false,
             allow_tee: false,
             home_dir: None,
+            same_run_created_paths: BTreeSet::new(),
         }
     }
 
@@ -262,6 +269,7 @@ impl<'a> AgentNormalizationContext<'a> {
             allow_file_creation: false,
             allow_tee: false,
             home_dir: None,
+            same_run_created_paths: BTreeSet::new(),
         }
     }
 
@@ -277,6 +285,12 @@ impl<'a> AgentNormalizationContext<'a> {
     /// on relaxed file-write destinations.
     pub fn with_home_dir(mut self, home_dir: Option<PathBuf>) -> Self {
         self.home_dir = home_dir;
+        self
+    }
+
+    /// Returns a copy carrying paths created by earlier consumed steps in the same run (D-P10-18).
+    pub fn with_same_run_created_paths(mut self, paths: BTreeSet<PathBuf>) -> Self {
+        self.same_run_created_paths = paths;
         self
     }
 }
@@ -2461,7 +2475,24 @@ pub fn verify_workspace_boundary_unchanged(
             CwdAnchor::pin_under_workspace(ws_a, raw_cwd)?;
         }
         if !prior.verified_paths.is_empty() {
-            verify_path_records_unchanged(ws_a, &prior.verified_paths)?;
+            if ctx.same_run_created_paths.is_empty() {
+                verify_path_records_unchanged(ws_a, &prior.verified_paths)?;
+            } else {
+                // D-P10-18: Exclude paths created by earlier consumed steps of the same run
+                // (they are still strictly verified as regular non-symlink files during live
+                // policy evaluation and file-write target verification).
+                let remaining: Vec<VerifiedPathRecord> = prior
+                    .verified_paths
+                    .iter()
+                    .filter(|r| {
+                        !(!r.exists && ctx.same_run_created_paths.contains(&r.resolved_path))
+                    })
+                    .cloned()
+                    .collect();
+                if !remaining.is_empty() {
+                    verify_path_records_unchanged(ws_a, &remaining)?;
+                }
+            }
         }
     } else if let Some(raw_cwd) = ctx.cwd {
         check_cwd_lexical_boundary(raw_cwd, ctx.workspace_root)?;
@@ -2790,6 +2821,7 @@ impl TestTrustedBinEnv {
             allow_file_creation: false,
             allow_tee: false,
             home_dir: None,
+            same_run_created_paths: BTreeSet::new(),
         }
     }
 }
@@ -2855,6 +2887,7 @@ mod tests {
             allow_file_creation: false,
             allow_tee: false,
             home_dir: None,
+            same_run_created_paths: BTreeSet::new(),
         };
         let eval = CommandPolicy::evaluate_for_agent_with_context("ls -la 'hello world'", &ctx);
         assert_eq!(eval.action, AgentPolicyAction::AgentSafe);
@@ -2912,6 +2945,7 @@ mod tests {
                 allow_file_creation: false,
                 allow_tee: false,
                 home_dir: None,
+                same_run_created_paths: BTreeSet::new(),
             };
             let git_eval =
                 CommandPolicy::evaluate_for_agent_with_context("git status", &git_hook_ctx);
@@ -3796,6 +3830,7 @@ mod tests {
             allow_file_creation: false,
             allow_tee: false,
             home_dir: None,
+            same_run_created_paths: BTreeSet::new(),
         };
 
         // 1. Direct check of intermediate hop dir safety helper (simulates root-owned /etc/alternatives)

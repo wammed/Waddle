@@ -1427,15 +1427,33 @@ fn check_new_target_not_exists(
     resolved: &Path,
     is_mkdir_p: bool,
     block_pattern: &str,
+    same_run_created_paths: &std::collections::BTreeSet<PathBuf>,
 ) -> Result<(), Box<AgentPolicyEvaluation>> {
     match std::fs::symlink_metadata(resolved) {
-        Ok(_) => Err(Box::new(agent_block(
-            &format!(
-                "Destination '{}' already exists (including symlink); only new creation is allowed (D-B4)",
-                raw_target
-            ),
-            block_pattern,
-        ))),
+        Ok(meta) => {
+            // D-P10-18: If this exact path was created by an earlier consumed step of the same
+            // run and is still a regular non-symlink file, treat subsequent writes as continuing
+            // the creation flow. Directories (incl. mkdir targets) and symlinks stay blocked.
+            if !is_mkdir_p && same_run_created_paths.contains(resolved) {
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return Err(Box::new(agent_block(
+                        &format!(
+                            "Same-run destination '{}' is no longer a regular non-symlink file; blocked (D-P10-18)",
+                            raw_target
+                        ),
+                        block_pattern,
+                    )));
+                }
+                return Ok(());
+            }
+            Err(Box::new(agent_block(
+                &format!(
+                    "Destination '{}' already exists (including symlink); only new creation is allowed (D-B4)",
+                    raw_target
+                ),
+                block_pattern,
+            )))
+        }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             if is_mkdir_p {
                 // Verify every existing ancestor component along the path is a real non-symlink dir.
@@ -1745,7 +1763,13 @@ fn scan_agent_syntax_with_redirections(
                     ctx,
                     "file_redirection",
                 )?;
-                check_new_target_not_exists(&raw_target, &resolved, false, "file_redirection")?;
+                check_new_target_not_exists(
+                    &raw_target,
+                    &resolved,
+                    false,
+                    "file_redirection",
+                    &ctx.same_run_created_paths,
+                )?;
 
                 targets.push(RelaxedFileWriteTarget {
                     raw_target,
@@ -1985,7 +2009,13 @@ fn relax_new_file_cmd(
                 ctx,
                 "file_mutation",
             )?;
-            check_new_target_not_exists(&args[0].text, &resolved, false, "file_mutation")?;
+            check_new_target_not_exists(
+                &args[0].text,
+                &resolved,
+                false,
+                "file_mutation",
+                &ctx.same_run_created_paths,
+            )?;
             Ok(Some(vec![RelaxedFileWriteTarget {
                 raw_target: args[0].text.clone(),
                 resolved_path: resolved,
@@ -2008,7 +2038,13 @@ fn relax_new_file_cmd(
                 ctx,
                 "file_mutation",
             )?;
-            check_new_target_not_exists(&args[1].text, &resolved, false, "file_mutation")?;
+            check_new_target_not_exists(
+                &args[1].text,
+                &resolved,
+                false,
+                "file_mutation",
+                &ctx.same_run_created_paths,
+            )?;
             Ok(Some(vec![RelaxedFileWriteTarget {
                 raw_target: args[1].text.clone(),
                 resolved_path: resolved,
@@ -2038,7 +2074,13 @@ fn relax_new_file_cmd(
                 ctx,
                 "file_mutation",
             )?;
-            check_new_target_not_exists(&target.text, &resolved, is_p, "file_mutation")?;
+            check_new_target_not_exists(
+                &target.text,
+                &resolved,
+                is_p,
+                "file_mutation",
+                &ctx.same_run_created_paths,
+            )?;
             Ok(Some(vec![RelaxedFileWriteTarget {
                 raw_target: target.text.clone(),
                 resolved_path: resolved,
@@ -2129,6 +2171,17 @@ fn relax_tee_cmd(
                     ),
                     "file_mutation",
                 )));
+            }
+            Ok(_) if ctx.same_run_created_paths.contains(&resolved) => {
+                // D-P10-18: File was created by an earlier consumed step of the same run;
+                // emit NewFile so live re-evaluation matches the plan-time creation target.
+                targets.push(RelaxedFileWriteTarget {
+                    raw_target: op.text.clone(),
+                    resolved_path: resolved,
+                    kind: RelaxedFileWriteKind::NewFile,
+                    expected_exists: false,
+                    is_tee_overwrite: false,
+                });
             }
             Ok(meta) if append => {
                 targets.push(RelaxedFileWriteTarget {
