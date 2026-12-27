@@ -428,6 +428,7 @@ impl ApprovalRequest {
             exec_config: ctx.exec_config.clone(),
             allow_file_creation: ctx.allow_file_creation,
             allow_tee: ctx.allow_tee,
+            home_dir: ctx.home_dir.clone(),
         };
 
         let boundary_verdict = evaluate_workspace_boundary(&[], &boundary_ctx);
@@ -447,6 +448,7 @@ impl ApprovalRequest {
             exec_config: ctx.exec_config.clone(),
             allow_file_creation: ctx.allow_file_creation,
             allow_tee: ctx.allow_tee,
+            home_dir: ctx.home_dir.clone(),
         };
 
         let evaluation =
@@ -1006,6 +1008,7 @@ fn verify_live_policy_and_toctou_anchors(
         exec_config: ctx.exec_config.clone(),
         allow_file_creation: ctx.allow_file_creation,
         allow_tee: ctx.allow_tee,
+        home_dir: ctx.home_dir.clone(),
     };
     let live_eval = CommandPolicy::evaluate_for_agent_with_context(raw_command, &eval_ctx);
     if live_eval.action == AgentPolicyAction::AgentBlock {

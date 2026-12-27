@@ -389,7 +389,8 @@ pub async fn analyze_request(
         cwd_path.as_deref().or(workspace_path.as_deref()),
         false,
     )
-    .with_file_write_policy(input.allow_file_creation, input.allow_tee);
+    .with_file_write_policy(input.allow_file_creation, input.allow_tee)
+    .with_home_dir(dirs::home_dir());
 
     let evaluated_commands = analysis
         .extracted_entities

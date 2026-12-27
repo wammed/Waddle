@@ -584,7 +584,8 @@ pub async fn create_task_plan(
         cwd_path.as_deref().or(workspace_path.as_deref()),
         false,
     )
-    .with_file_write_policy(input.allow_file_creation, input.allow_tee);
+    .with_file_write_policy(input.allow_file_creation, input.allow_tee)
+    .with_home_dir(dirs::home_dir());
 
     let actual_steps = model_plan.steps.len();
     let exceeded = actual_steps > input.max_steps_per_run as usize;

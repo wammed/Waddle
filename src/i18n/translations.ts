@@ -226,6 +226,10 @@ export interface Translations {
       teeOverwriteWarning: (paths: string) => string;
       teeOverwriteSizeLabel: (bytes: number) => string;
       teeOverwriteAckLabel: string;
+      fileCreationFlagLabel: string;
+      teeFlagLabel: string;
+      flagOn: string;
+      flagOff: string;
       stateLabels: {
         pending: string;
         approved_not_executed: string;
@@ -608,6 +612,10 @@ export interface Translations {
     noSessionError: string;
     checkApprovalBtn: string;
     runApprovedBtn: string;
+    fileCreationFlagLabel: string;
+    teeFlagLabel: string;
+    flagOn: string;
+    flagOff: string;
   };
 }
 
@@ -843,6 +851,10 @@ export const translations: Record<Language, Translations> = {
         teeOverwriteWarning: (paths) => `This step overwrites existing file(s): ${paths}`,
         teeOverwriteSizeLabel: (bytes) => `current size: ${bytes} bytes`,
         teeOverwriteAckLabel: 'I understand this will overwrite',
+        fileCreationFlagLabel: 'New files',
+        teeFlagLabel: 'tee',
+        flagOn: 'ON',
+        flagOff: 'OFF',
         stateLabels: {
           pending: 'Pending Approval (Unexecuted)',
           approved_not_executed: 'Approved · Not Executed',
@@ -1249,6 +1261,10 @@ export const translations: Record<Language, Translations> = {
       noSessionError: 'No active terminal session is available.',
       checkApprovalBtn: 'Check Status',
       runApprovedBtn: 'Run Approved Pipeline',
+      fileCreationFlagLabel: 'New files',
+      teeFlagLabel: 'tee',
+      flagOn: 'ON',
+      flagOff: 'OFF',
     },
   },
 
@@ -1483,6 +1499,10 @@ export const translations: Record<Language, Translations> = {
         teeOverwriteWarning: (paths) => `This step overwrites existing file(s): ${paths}`,
         teeOverwriteSizeLabel: (bytes) => `current size: ${bytes} bytes`,
         teeOverwriteAckLabel: 'I understand this will overwrite',
+        fileCreationFlagLabel: 'New files',
+        teeFlagLabel: 'tee',
+        flagOn: 'ON',
+        flagOff: 'OFF',
         stateLabels: {
           pending: 'Pending Approval (Unexecuted)',
           approved_not_executed: 'Approved · Not Executed',
@@ -1889,6 +1909,10 @@ export const translations: Record<Language, Translations> = {
       noSessionError: 'No active terminal session is available.',
       checkApprovalBtn: 'Check Status',
       runApprovedBtn: 'Run Approved Pipeline',
+      fileCreationFlagLabel: 'New files',
+      teeFlagLabel: 'tee',
+      flagOn: 'ON',
+      flagOff: 'OFF',
     },
   },
 
@@ -2123,6 +2147,10 @@ export const translations: Record<Language, Translations> = {
         teeOverwriteWarning: (paths) => `このステップは既存ファイル ${paths} を上書きします`,
         teeOverwriteSizeLabel: (bytes) => `現在サイズ: ${bytes} bytes`,
         teeOverwriteAckLabel: '上書きを理解した',
+        fileCreationFlagLabel: '新規作成',
+        teeFlagLabel: 'tee',
+        flagOn: 'ON',
+        flagOff: 'OFF',
         stateLabels: {
           pending: '承認待ち（未実行）',
           approved_not_executed: '承認済み・未実行',
@@ -2530,6 +2558,10 @@ export const translations: Record<Language, Translations> = {
       noSessionError: 'アクティブなターミナルセッションがありません。',
       checkApprovalBtn: '状態を確認',
       runApprovedBtn: '承認済みを実行',
+      fileCreationFlagLabel: '新規作成',
+      teeFlagLabel: 'tee',
+      flagOn: 'ON',
+      flagOff: 'OFF',
     },
   },
 };

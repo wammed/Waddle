@@ -33,6 +33,10 @@ export interface AgentApprovalPanelProps {
   currentRunId?: string | null;
   /** Mirrors `ai.agent_reset_approvals_on_run_start` (defaults to true). */
   resetApprovalsOnRunStart?: boolean;
+  /** Mirrors `ai.agent_allow_file_creation` (read-only display; defaults to false). */
+  allowFileCreation?: boolean;
+  /** Mirrors `ai.agent_allow_tee` (read-only display; defaults to false). */
+  allowTee?: boolean;
 }
 
 export function filterApprovalSnapshotForDisplay(
@@ -103,6 +107,8 @@ export const AgentApprovalPanel: React.FC<AgentApprovalPanelProps> = ({
   refreshTrigger,
   currentRunId,
   resetApprovalsOnRunStart = true,
+  allowFileCreation = false,
+  allowTee = false,
 }) => {
   const { t } = useI18n();
   const a = t.copilot.agentTab;
@@ -528,6 +534,50 @@ export const AgentApprovalPanel: React.FC<AgentApprovalPanelProps> = ({
       <div className="agent-approval-meta-row">
         <span className="history-meta-chip">{a.statusBadge}</span>
         <span className="history-meta-chip">{a.phase6UnexecutedBadge}</span>
+      </div>
+
+      <div
+        className="agent-approval-meta-row"
+        data-testid="agent-policy-flags"
+        aria-label={t.settings.fileWritePolicyTitle}
+        style={{ justifyContent: 'flex-start', gap: 6, flexWrap: 'wrap' }}
+      >
+        <span
+          className="history-meta-chip"
+          data-testid="agent-flag-file-creation"
+          data-flag-enabled={String(allowFileCreation)}
+          title={t.settings.agentAllowFileCreationLabel}
+          style={
+            allowFileCreation
+              ? {
+                  background: 'rgba(16, 185, 129, 0.16)',
+                  borderColor: 'rgba(16, 185, 129, 0.45)',
+                  color: '#6ee7b7',
+                  fontWeight: 600,
+                }
+              : { opacity: 0.72 }
+          }
+        >
+          {a.fileCreationFlagLabel}: {allowFileCreation ? a.flagOn : a.flagOff}
+        </span>
+        <span
+          className="history-meta-chip"
+          data-testid="agent-flag-tee"
+          data-flag-enabled={String(allowTee)}
+          title={t.settings.agentAllowTeeLabel}
+          style={
+            allowTee
+              ? {
+                  background: 'rgba(16, 185, 129, 0.16)',
+                  borderColor: 'rgba(16, 185, 129, 0.45)',
+                  color: '#6ee7b7',
+                  fontWeight: 600,
+                }
+              : { opacity: 0.72 }
+          }
+        >
+          {a.teeFlagLabel}: {allowTee ? a.flagOn : a.flagOff}
+        </span>
       </div>
 
       <div className="policy-tier-banner neutral" role="note">

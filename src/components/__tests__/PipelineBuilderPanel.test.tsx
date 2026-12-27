@@ -560,4 +560,28 @@ describe('Phase 8 Step 8.5/8.8 & Phase 9 Step 9.4: PipelineBuilderPanel', () => 
     expect(oneStageHtml).not.toContain('data-testid="pipeline-result-last-stage-note"');
     expect(oneStageHtml).not.toContain(enNote);
   });
+
+  it('displays read-only Pipeline policy flag status chips reflecting allowFileCreation/allowTee', () => {
+    const htmlOff = renderToStaticMarkup(
+      <I18nProvider language="en-US">
+        <PipelineBuilderPanel />
+      </I18nProvider>
+    );
+    expect(htmlOff).toContain('data-testid="pipeline-policy-flags"');
+    expect(htmlOff).toContain('New files: OFF');
+    expect(htmlOff).toContain('tee: OFF');
+    expect(htmlOff).not.toContain('agent-flag-file-creation');
+    expect(htmlOff).toMatch(/data-testid="pipeline-flag-file-creation"[^>]*data-flag-enabled="false"/);
+    expect(htmlOff).toMatch(/data-testid="pipeline-flag-tee"[^>]*data-flag-enabled="false"/);
+
+    const htmlOnJa = renderToStaticMarkup(
+      <I18nProvider language="ja">
+        <PipelineBuilderPanel allowFileCreation={false} allowTee={true} />
+      </I18nProvider>
+    );
+    expect(htmlOnJa).toContain('新規作成: OFF');
+    expect(htmlOnJa).toContain('tee: ON');
+    expect(htmlOnJa).toMatch(/data-testid="pipeline-flag-file-creation"[^>]*data-flag-enabled="false"/);
+    expect(htmlOnJa).toMatch(/data-testid="pipeline-flag-tee"[^>]*data-flag-enabled="true"/);
+  });
 });

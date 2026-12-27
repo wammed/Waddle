@@ -193,6 +193,9 @@ pub struct AgentNormalizationContext<'a> {
     /// D-P10-16: allows relaxing `tee` invocations to `AgentReview` with distinct append/overwrite
     /// handling (defaults to `false`).
     pub allow_tee: bool,
+    /// D-P10-17: home directory used solely to expand unquoted leading `~/` on relaxed
+    /// file-write destinations (defaults to `None`, fail-closed when missing).
+    pub home_dir: Option<PathBuf>,
 }
 
 impl<'a> AgentNormalizationContext<'a> {
@@ -208,6 +211,7 @@ impl<'a> AgentNormalizationContext<'a> {
             exec_config: ExecutableResolutionConfig::from_env(require_abs_exec_path),
             allow_file_creation: false,
             allow_tee: false,
+            home_dir: None,
         }
     }
 
@@ -223,6 +227,7 @@ impl<'a> AgentNormalizationContext<'a> {
             exec_config,
             allow_file_creation: false,
             allow_tee: false,
+            home_dir: None,
         }
     }
 
@@ -239,6 +244,7 @@ impl<'a> AgentNormalizationContext<'a> {
             exec_config,
             allow_file_creation: false,
             allow_tee: false,
+            home_dir: None,
         }
     }
 
@@ -255,6 +261,7 @@ impl<'a> AgentNormalizationContext<'a> {
             exec_config: ExecutableResolutionConfig::from_env(require_abs_exec_path),
             allow_file_creation: false,
             allow_tee: false,
+            home_dir: None,
         }
     }
 
@@ -263,6 +270,13 @@ impl<'a> AgentNormalizationContext<'a> {
     pub fn with_file_write_policy(mut self, allow_file_creation: bool, allow_tee: bool) -> Self {
         self.allow_file_creation = allow_file_creation;
         self.allow_tee = allow_tee;
+        self
+    }
+
+    /// Returns a copy with an explicit home directory used solely for D-P10-17 `~/` expansion
+    /// on relaxed file-write destinations.
+    pub fn with_home_dir(mut self, home_dir: Option<PathBuf>) -> Self {
+        self.home_dir = home_dir;
         self
     }
 }
@@ -2775,6 +2789,7 @@ impl TestTrustedBinEnv {
             ),
             allow_file_creation: false,
             allow_tee: false,
+            home_dir: None,
         }
     }
 }
@@ -2839,6 +2854,7 @@ mod tests {
             exec_config: clean_cfg.clone(),
             allow_file_creation: false,
             allow_tee: false,
+            home_dir: None,
         };
         let eval = CommandPolicy::evaluate_for_agent_with_context("ls -la 'hello world'", &ctx);
         assert_eq!(eval.action, AgentPolicyAction::AgentSafe);
@@ -2895,6 +2911,7 @@ mod tests {
                 exec_config: git_hook_cfg,
                 allow_file_creation: false,
                 allow_tee: false,
+                home_dir: None,
             };
             let git_eval =
                 CommandPolicy::evaluate_for_agent_with_context("git status", &git_hook_ctx);
@@ -3778,6 +3795,7 @@ mod tests {
             exec_config: cfg.clone(),
             allow_file_creation: false,
             allow_tee: false,
+            home_dir: None,
         };
 
         // 1. Direct check of intermediate hop dir safety helper (simulates root-owned /etc/alternatives)

@@ -997,7 +997,8 @@ async fn drive_start_once(
     let ws_path = rec.workspace_root.clone();
     let (allow_create, allow_tee) = handle.current_file_write_policy();
     let norm_ctx = AgentNormalizationContext::from_workspace_path_opt(ws_path.as_deref(), true)
-        .with_file_write_policy(allow_create, allow_tee);
+        .with_file_write_policy(allow_create, allow_tee)
+        .with_home_dir(dirs::home_dir());
 
     let AgentRunRecord {
         run,
@@ -1088,7 +1089,8 @@ async fn drive_resume_once(
     let ws_path = rec.workspace_root.clone();
     let (allow_create, allow_tee) = handle.current_file_write_policy();
     let norm_ctx = AgentNormalizationContext::from_workspace_path_opt(ws_path.as_deref(), true)
-        .with_file_write_policy(allow_create, allow_tee);
+        .with_file_write_policy(allow_create, allow_tee)
+        .with_home_dir(dirs::home_dir());
 
     let AgentRunRecord {
         run,

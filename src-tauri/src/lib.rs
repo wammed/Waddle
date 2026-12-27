@@ -786,7 +786,8 @@ async fn agent_create_approval_request(
     .with_file_write_policy(
         cfg.ai.agent_allow_file_creation,
         cfg.ai.agent_allow_tee,
-    );
+    )
+    .with_home_dir(dirs::home_dir());
     let mut registry = state.approval_registry.lock().await;
     registry
         .submit_step_command_with_audit(
@@ -851,7 +852,8 @@ async fn agent_approve_approval_request(
     };
     let ctx =
         AgentNormalizationContext::with_workspace_and_cwd_paths(ws_path.as_deref(), cwd_opt, false)
-            .with_file_write_policy(allow_create, allow_tee);
+            .with_file_write_policy(allow_create, allow_tee)
+            .with_home_dir(dirs::home_dir());
     registry
         .approve_single_step_display_with_ack_and_audit(
             &approval_id,
@@ -1160,7 +1162,8 @@ pub(crate) async fn pipeline_evaluate_impl_with_policy(
         Some(cwd_path),
         false,
     )
-    .with_file_write_policy(allow_file_creation, allow_tee);
+    .with_file_write_policy(allow_file_creation, allow_tee)
+    .with_home_dir(dirs::home_dir());
     CommandPolicy::evaluate_pipeline_policy(segments, &ctx)
 }
 
@@ -1206,7 +1209,8 @@ pub(crate) async fn pipeline_execute_safe_impl_with_policy(
         Some(cwd_path),
         false,
     )
-    .with_file_write_policy(allow_file_creation, allow_tee);
+    .with_file_write_policy(allow_file_creation, allow_tee)
+    .with_home_dir(dirs::home_dir());
     // Always re-evaluate server-side; never trust a client-supplied evaluation result.
     let evaluation = CommandPolicy::evaluate_pipeline_policy(segments, &ctx)?;
     if evaluation.action != AgentPolicyAction::AgentSafe {
@@ -1293,7 +1297,8 @@ pub(crate) async fn pipeline_submit_approval_impl_with_policy(
         Some(cwd_path),
         false,
     )
-    .with_file_write_policy(allow_file_creation, allow_tee);
+    .with_file_write_policy(allow_file_creation, allow_tee)
+    .with_home_dir(dirs::home_dir());
     // Always re-evaluate server-side; only AgentReview pipelines may be submitted.
     let evaluation = CommandPolicy::evaluate_pipeline_policy(segments, &ctx)?;
     if evaluation.action != AgentPolicyAction::AgentReview {
@@ -1421,7 +1426,8 @@ pub(crate) async fn pipeline_execute_approved_impl_with_policy(
         Some(cwd_path),
         false,
     )
-    .with_file_write_policy(allow_file_creation, allow_tee);
+    .with_file_write_policy(allow_file_creation, allow_tee)
+    .with_home_dir(dirs::home_dir());
     supervisor
         .execute_pipeline_approved_request(
             pty,

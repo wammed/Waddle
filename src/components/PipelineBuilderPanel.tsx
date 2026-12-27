@@ -100,6 +100,10 @@ export interface PipelineBuilderPanelProps {
   activePaneId?: string;
   initialRunState?: PipelineRunState;
   onRunStateChange?: (state: PipelineRunState) => void;
+  /** Mirrors `ai.pipeline_allow_file_creation` (read-only display; defaults to false). */
+  allowFileCreation?: boolean;
+  /** Mirrors `ai.pipeline_allow_tee` (read-only display; defaults to false). */
+  allowTee?: boolean;
 }
 
 export const DEFAULT_PIPELINE_STAGES: PipelineStage[] = [
@@ -477,6 +481,8 @@ export const PipelineBuilderPanel: React.FC<PipelineBuilderPanelProps> = ({
   activePaneId,
   initialRunState,
   onRunStateChange,
+  allowFileCreation = false,
+  allowTee = false,
 }) => {
   const { language, t } = useI18n();
   const isJa = language === 'ja';
@@ -550,6 +556,51 @@ export const PipelineBuilderPanel: React.FC<PipelineBuilderPanelProps> = ({
 
   return (
     <div className="pipeline-panel" data-testid="pipeline-builder-panel">
+      {/* D-P10-17: Read-only Pipeline policy flag status (display only; toggle in Settings) */}
+      <div
+        className="agent-approval-meta-row"
+        data-testid="pipeline-policy-flags"
+        aria-label={t.settings.fileWritePolicyTitle}
+        style={{ justifyContent: 'flex-start', gap: 6, flexWrap: 'wrap', marginBottom: 8 }}
+      >
+        <span
+          className="history-meta-chip"
+          data-testid="pipeline-flag-file-creation"
+          data-flag-enabled={String(allowFileCreation)}
+          title={t.settings.pipelineAllowFileCreationLabel}
+          style={
+            allowFileCreation
+              ? {
+                  background: 'rgba(16, 185, 129, 0.16)',
+                  borderColor: 'rgba(16, 185, 129, 0.45)',
+                  color: '#6ee7b7',
+                  fontWeight: 600,
+                }
+              : { opacity: 0.72 }
+          }
+        >
+          {t.pipeline.fileCreationFlagLabel}: {allowFileCreation ? t.pipeline.flagOn : t.pipeline.flagOff}
+        </span>
+        <span
+          className="history-meta-chip"
+          data-testid="pipeline-flag-tee"
+          data-flag-enabled={String(allowTee)}
+          title={t.settings.pipelineAllowTeeLabel}
+          style={
+            allowTee
+              ? {
+                  background: 'rgba(16, 185, 129, 0.16)',
+                  borderColor: 'rgba(16, 185, 129, 0.45)',
+                  color: '#6ee7b7',
+                  fontWeight: 600,
+                }
+              : { opacity: 0.72 }
+          }
+        >
+          {t.pipeline.teeFlagLabel}: {allowTee ? t.pipeline.flagOn : t.pipeline.flagOff}
+        </span>
+      </div>
+
       {/* Presets Bar */}
       <div className="pipeline-presets-bar">
         <span className="pipeline-presets-label">

@@ -1302,6 +1302,7 @@ fn has_unresolvable_expansion_char_unquoted(ch: char) -> bool {
 fn resolve_and_check_d_p0_08_target(
     raw_target: &str,
     unresolvable_meta: bool,
+    tilde_prefix: bool,
     ctx: &AgentNormalizationContext<'_>,
     block_pattern: &str,
 ) -> Result<PathBuf, AgentPolicyEvaluation> {
@@ -1320,7 +1321,45 @@ fn resolve_and_check_d_p0_08_target(
             block_pattern,
         ));
     }
-    let candidate = Path::new(raw_target);
+    // D-P10-17: Expand unquoted leading `~/` (and bare `~`) strictly via ctx.home_dir.
+    // Reject `~user/` and quoted leading `~` (e.g. "~/x") as non-relaxable.
+    let expanded_buf: PathBuf;
+    let candidate = if tilde_prefix {
+        let Some(home) = ctx.home_dir.as_deref() else {
+            return Err(agent_block(
+                &format!(
+                    "Home directory is unavailable to expand '{}' (fail-closed, D-P10-17)",
+                    raw_target
+                ),
+                block_pattern,
+            ));
+        };
+        if raw_target == "~" {
+            expanded_buf = home.to_path_buf();
+            expanded_buf.as_path()
+        } else if let Some(rest) = raw_target.strip_prefix("~/") {
+            expanded_buf = home.join(rest);
+            expanded_buf.as_path()
+        } else {
+            return Err(agent_block(
+                &format!(
+                    "Unsupported tilde destination '{}' (only '~/' is eligible under D-P10-17)",
+                    raw_target
+                ),
+                block_pattern,
+            ));
+        }
+    } else if raw_target.starts_with('~') {
+        return Err(agent_block(
+            &format!(
+                "Quoted tilde destination '{}' is not expanded and cannot be relaxed (D-P10-17)",
+                raw_target
+            ),
+            block_pattern,
+        ));
+    } else {
+        Path::new(raw_target)
+    };
     let resolved = if candidate.is_absolute() {
         lexical_normalize_path(candidate)
     } else if let Some(base) = ctx.cwd.or(ctx.workspace_root) {
@@ -1457,12 +1496,14 @@ fn check_new_target_not_exists(
 struct LooseTokenMeta {
     text: String,
     unresolvable_meta: bool,
+    tilde_prefix: bool,
 }
 
 fn extract_tokens_with_quote_meta(segment: &str) -> Vec<LooseTokenMeta> {
     let mut tokens = Vec::new();
     let mut cur = String::new();
     let mut unresolvable_meta = false;
+    let mut tilde_prefix = false;
     let mut in_single = false;
     let mut in_double = false;
     let mut chars = segment.chars().peekable();
@@ -1489,16 +1530,18 @@ fn extract_tokens_with_quote_meta(segment: &str) -> Vec<LooseTokenMeta> {
                 tokens.push(LooseTokenMeta {
                     text: std::mem::take(&mut cur),
                     unresolvable_meta,
+                    tilde_prefix,
                 });
                 unresolvable_meta = false;
+                tilde_prefix = false;
             }
             continue;
         }
         if !in_single && !in_double {
-            if has_unresolvable_expansion_char_unquoted(c)
-                || (cur.is_empty() && c == '~')
-            {
+            if has_unresolvable_expansion_char_unquoted(c) {
                 unresolvable_meta = true;
+            } else if cur.is_empty() && c == '~' {
+                tilde_prefix = true;
             }
         } else if in_double && (c == '$' || c == '`') {
             unresolvable_meta = true;
@@ -1509,6 +1552,7 @@ fn extract_tokens_with_quote_meta(segment: &str) -> Vec<LooseTokenMeta> {
         tokens.push(LooseTokenMeta {
             text: cur,
             unresolvable_meta,
+            tilde_prefix,
         });
     }
     tokens
@@ -1629,6 +1673,7 @@ fn scan_agent_syntax_with_redirections(
                 // Parse single target token strictly
                 let mut raw_target = String::new();
                 let mut unresolvable_meta = false;
+                let mut tilde_prefix = false;
                 let mut t_single = false;
                 let mut t_double = false;
                 let mut started = false;
@@ -1666,10 +1711,10 @@ fn scan_agent_syntax_with_redirections(
                         continue;
                     }
                     if !t_single && !t_double {
-                        if has_unresolvable_expansion_char_unquoted(nc)
-                            || (raw_target.is_empty() && nc == '~')
-                        {
+                        if has_unresolvable_expansion_char_unquoted(nc) {
                             unresolvable_meta = true;
+                        } else if raw_target.is_empty() && nc == '~' {
+                            tilde_prefix = true;
                         }
                     } else if t_double && (nc == '$' || nc == '`') {
                         unresolvable_meta = true;
@@ -1690,6 +1735,7 @@ fn scan_agent_syntax_with_redirections(
                 let resolved = resolve_and_check_d_p0_08_target(
                     &raw_target,
                     unresolvable_meta,
+                    tilde_prefix,
                     ctx,
                     "file_redirection",
                 )
@@ -1931,6 +1977,7 @@ fn relax_new_file_cmd(
             let resolved = resolve_and_check_d_p0_08_target(
                 &args[0].text,
                 args[0].unresolvable_meta,
+                args[0].tilde_prefix,
                 ctx,
                 "file_mutation",
             )?;
@@ -1956,6 +2003,7 @@ fn relax_new_file_cmd(
             let resolved = resolve_and_check_d_p0_08_target(
                 &args[1].text,
                 args[1].unresolvable_meta,
+                args[1].tilde_prefix,
                 ctx,
                 "file_mutation",
             )?;
@@ -1985,6 +2033,7 @@ fn relax_new_file_cmd(
             let resolved = resolve_and_check_d_p0_08_target(
                 &target.text,
                 target.unresolvable_meta,
+                target.tilde_prefix,
                 ctx,
                 "file_mutation",
             )?;
@@ -2048,6 +2097,7 @@ fn relax_tee_cmd(
         let resolved = resolve_and_check_d_p0_08_target(
             &op.text,
             op.unresolvable_meta,
+            op.tilde_prefix,
             ctx,
             "file_mutation",
         )?;
@@ -4876,5 +4926,147 @@ mod tests {
         assert!(pipe_append_on.safe_command().is_none());
 
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn test_dp10_17_tilde_expansion_for_relaxed_file_writes() {
+        let unique = format!(
+            "waddle_dp10_17_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        let fake_home = root.join("home");
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&fake_home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        let existing_in_home = fake_home.join("existing.txt");
+        std::fs::write(&existing_in_home, b"abcde").unwrap();
+
+        let ctx_off =
+            AgentNormalizationContext::with_workspace_and_cwd_paths(Some(&ws), Some(&ws), false)
+                .with_home_dir(Some(fake_home.clone()));
+        let ctx_create = ctx_off.clone().with_file_write_policy(true, false);
+        let ctx_tee = ctx_off.clone().with_file_write_policy(false, true);
+        let ctx_both = ctx_off.clone().with_file_write_policy(true, true);
+        let ctx_no_home =
+            AgentNormalizationContext::with_workspace_and_cwd_paths(Some(&ws), Some(&ws), false)
+                .with_file_write_policy(true, true);
+
+        // 1. touch ~/new.txt -> Review with expanded absolute resolved_path
+        let touch_new = CommandPolicy::evaluate_for_agent_with_context("touch ~/new.txt", &ctx_create);
+        assert_eq!(touch_new.action, AgentPolicyAction::AgentReview);
+        assert_eq!(
+            touch_new.file_write_targets[0].resolved_path,
+            fake_home.join("new.txt")
+        );
+
+        // 2. mkdir -p ~/a/b (all new) -> Review with expanded path
+        let mkdir_p = CommandPolicy::evaluate_for_agent_with_context("mkdir -p ~/a/b", &ctx_create);
+        assert_eq!(mkdir_p.action, AgentPolicyAction::AgentReview);
+        assert_eq!(
+            mkdir_p.file_write_targets[0].resolved_path,
+            fake_home.join("a/b")
+        );
+
+        // 3. Redirection echo hi > ~/new.txt -> Review with expanded path
+        let redir_new =
+            CommandPolicy::evaluate_for_agent_with_context("echo hi > ~/new.txt", &ctx_create);
+        assert_eq!(redir_new.action, AgentPolicyAction::AgentReview);
+        assert_eq!(
+            redir_new.file_write_targets[0].resolved_path,
+            fake_home.join("new.txt")
+        );
+
+        // 4. tee ~/new.txt (new) & tee ~/existing.txt (overwrite requires ack)
+        let tee_new = CommandPolicy::evaluate_for_agent_with_context("tee ~/new.txt", &ctx_tee);
+        assert_eq!(tee_new.action, AgentPolicyAction::AgentReview);
+        assert!(!tee_new.file_write_targets[0].is_tee_overwrite);
+        assert_eq!(
+            tee_new.file_write_targets[0].resolved_path,
+            fake_home.join("new.txt")
+        );
+
+        let tee_ov = CommandPolicy::evaluate_for_agent_with_context("tee ~/existing.txt", &ctx_tee);
+        assert_eq!(tee_ov.action, AgentPolicyAction::AgentReview);
+        assert!(tee_ov.file_write_targets[0].is_tee_overwrite);
+        assert_eq!(tee_ov.file_write_targets[0].resolved_path, existing_in_home);
+
+        // 5. Blocked cases under flags ON
+        for blocked in [
+            "touch ~/existing.txt",       // already exists
+            "echo hi > ~/existing.txt",   // already exists
+            "touch ~",                    // bare tilde (home dir exists)
+            "tee ~",                      // bare tilde (not a regular file)
+            "touch ~user/x",              // ~user/ excluded
+            "touch \"~/x\"",              // quoted tilde excluded
+            "touch '~/x'",                // single-quoted tilde excluded
+            "echo hi > \"~/x\"",          // quoted redir tilde excluded
+            "touch ~/$x",                 // mixed with var expansion
+            "echo hi > ~/$x",             // mixed redir with var expansion
+            "touch ~/.ssh/x",             // D-P0-08 sensitive credential path
+            "echo hi > ~/.ssh/x",         // D-P0-08 sensitive credential path
+            "tee ~/.ssh/authorized_keys", // D-P0-08 sensitive credential path
+        ] {
+            let eval = CommandPolicy::evaluate_for_agent_with_context(blocked, &ctx_both);
+            assert_eq!(
+                eval.action,
+                AgentPolicyAction::AgentBlock,
+                "expected '{}' to remain AgentBlock, got {:?}",
+                blocked,
+                eval
+            );
+        }
+
+        // 6. Missing home_dir -> fail-closed Block
+        assert_eq!(
+            CommandPolicy::evaluate_for_agent_with_context("touch ~/new.txt", &ctx_no_home).action,
+            AgentPolicyAction::AgentBlock
+        );
+
+        // 7. Flags OFF -> tilde creation stays Block
+        assert_eq!(
+            CommandPolicy::evaluate_for_agent_with_context("touch ~/new.txt", &ctx_off).action,
+            AgentPolicyAction::AgentBlock
+        );
+        assert_eq!(
+            CommandPolicy::evaluate_for_agent_with_context("tee ~/new.txt", &ctx_off).action,
+            AgentPolicyAction::AgentBlock
+        );
+
+        // 8. Pipeline tilde creation/tee stays Review (never Safe)
+        let pipe_redir = CommandPolicy::evaluate_pipeline_policy(
+            &["echo hi > ~/pipe_new.txt".to_string()],
+            &ctx_create,
+        )
+        .unwrap();
+        assert_eq!(pipe_redir.action, AgentPolicyAction::AgentReview);
+        assert!(pipe_redir.safe_command().is_none());
+        assert_eq!(
+            pipe_redir.file_write_targets[0].resolved_path,
+            fake_home.join("pipe_new.txt")
+        );
+
+        let pipe_tee = CommandPolicy::evaluate_pipeline_policy(
+            &["ls".to_string(), "tee ~/pipe_tee.txt".to_string()],
+            &ctx_tee,
+        )
+        .unwrap();
+        assert_eq!(pipe_tee.action, AgentPolicyAction::AgentReview);
+        assert!(pipe_tee.safe_command().is_none());
+        assert_eq!(
+            pipe_tee.file_write_targets[0].resolved_path,
+            fake_home.join("pipe_tee.txt")
+        );
+
+        // 9. Strict grammar behavior for non-relaxed command with `~` is unchanged
+        let strict_ls = CommandPolicy::evaluate_for_agent_with_context("ls ~/foo", &ctx_both);
+        assert_eq!(strict_ls.action, AgentPolicyAction::AgentReview);
+        assert_eq!(strict_ls.matched_pattern.as_deref(), Some("strict_grammar"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

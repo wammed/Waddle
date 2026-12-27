@@ -852,6 +852,8 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({
             refreshTrigger={approvalRefreshTrigger}
             currentRunId={agentRunSnapshot?.run_id ?? null}
             resetApprovalsOnRunStart={aiConfig?.agent_reset_approvals_on_run_start !== false}
+            allowFileCreation={aiConfig?.agent_allow_file_creation === true}
+            allowTee={aiConfig?.agent_allow_tee === true}
           />
         </div>
       )}
@@ -864,6 +866,8 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({
           activePaneId={activePaneId}
           initialRunState={pipelineRunState}
           onRunStateChange={setPipelineRunState}
+          allowFileCreation={aiConfig?.pipeline_allow_file_creation === true}
+          allowTee={aiConfig?.pipeline_allow_tee === true}
         />
       )}
 

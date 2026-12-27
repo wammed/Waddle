@@ -586,4 +586,72 @@ describe('Phase 6 Step 6.6: AgentApprovalPanel & strict per-step approval UI', (
       overwriteAcknowledged: true,
     });
   });
+
+  it('displays read-only Agent policy flag status chips reflecting allowFileCreation/allowTee and isolates from Pipeline flags', () => {
+    const htmlOff = renderToStaticMarkup(
+      <I18nProvider language="en-US">
+        <AgentApprovalPanel
+          cwd={baseContext.cwd}
+          initialSnapshot={{
+            items: [],
+            blocked_notices: [],
+            allows_batch_approval: false,
+            allows_preapproval_list: false,
+          }}
+        />
+      </I18nProvider>
+    );
+    expect(htmlOff).toContain('data-testid="agent-policy-flags"');
+    expect(htmlOff).toContain('New files: OFF');
+    expect(htmlOff).toContain('tee: OFF');
+    expect(htmlOff).not.toContain('pipeline-flag-file-creation');
+    expect(htmlOff).toMatch(/data-testid="agent-flag-file-creation"[^>]*data-flag-enabled="false"/);
+    expect(htmlOff).toMatch(/data-testid="agent-flag-tee"[^>]*data-flag-enabled="false"/);
+
+    const htmlOnJa = renderToStaticMarkup(
+      <I18nProvider language="ja">
+        <AgentApprovalPanel
+          cwd={baseContext.cwd}
+          allowFileCreation={true}
+          allowTee={false}
+          initialSnapshot={{
+            items: [],
+            blocked_notices: [],
+            allows_batch_approval: false,
+            allows_preapproval_list: false,
+          }}
+        />
+      </I18nProvider>
+    );
+    expect(htmlOnJa).toContain('新規作成: ON');
+    expect(htmlOnJa).toContain('tee: OFF');
+    expect(htmlOnJa).toMatch(/data-testid="agent-flag-file-creation"[^>]*data-flag-enabled="true"/);
+    expect(htmlOnJa).toMatch(/data-testid="agent-flag-tee"[^>]*data-flag-enabled="false"/);
+
+    // Verify AiSidebar routes only agent_allow_* to AgentApprovalPanel (not pipeline_allow_*)
+    const sidebarHtml = renderToStaticMarkup(
+      <I18nProvider language="en-US">
+        <AiSidebar
+          isOpen={true}
+          onClose={() => {}}
+          context={baseContext}
+          onInsertCommand={() => {}}
+          onExecuteCommand={() => {}}
+          activeTab="agent"
+          aiConfig={{
+            provider: 'ollama',
+            ollama_endpoint: 'http://127.0.0.1:11434',
+            ollama_model: 'llama3.2',
+            temperature: 0.2,
+            agent_allow_file_creation: true,
+            agent_allow_tee: false,
+            pipeline_allow_file_creation: false,
+            pipeline_allow_tee: true,
+          }}
+        />
+      </I18nProvider>
+    );
+    expect(sidebarHtml).toMatch(/data-testid="agent-flag-file-creation"[^>]*data-flag-enabled="true"/);
+    expect(sidebarHtml).toMatch(/data-testid="agent-flag-tee"[^>]*data-flag-enabled="false"/);
+  });
 });
