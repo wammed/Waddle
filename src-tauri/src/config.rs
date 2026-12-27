@@ -21,6 +21,14 @@ pub struct AiConfig {
     pub enable_project_rules: bool,
     #[serde(default = "default_true")]
     pub agent_reset_approvals_on_run_start: bool,
+    #[serde(default)]
+    pub agent_allow_file_creation: bool,
+    #[serde(default)]
+    pub agent_allow_tee: bool,
+    #[serde(default)]
+    pub pipeline_allow_file_creation: bool,
+    #[serde(default)]
+    pub pipeline_allow_tee: bool,
 }
 
 fn default_true() -> bool {
@@ -66,6 +74,10 @@ impl Default for AiConfig {
             custom_system_prompt: None,
             enable_project_rules: true,
             agent_reset_approvals_on_run_start: true,
+            agent_allow_file_creation: false,
+            agent_allow_tee: false,
+            pipeline_allow_file_creation: false,
+            pipeline_allow_tee: false,
         }
     }
 }
@@ -945,6 +957,21 @@ mod tests {
         let loaded_legacy_off = manager.load();
         assert!(loaded_legacy_off.terminal.watchdog_enabled);
         assert!(!loaded_legacy_off.terminal.watchdog_auto_analyze);
+        assert!(!loaded_legacy_off.ai.agent_allow_file_creation);
+        assert!(!loaded_legacy_off.ai.agent_allow_tee);
+        assert!(!loaded_legacy_off.ai.pipeline_allow_file_creation);
+        assert!(!loaded_legacy_off.ai.pipeline_allow_tee);
+
+        // Explicit D-P10-16 toggles round-trip independently.
+        let mut custom = loaded_legacy_off.clone();
+        custom.ai.agent_allow_file_creation = true;
+        custom.ai.pipeline_allow_tee = true;
+        manager.save(&custom).unwrap();
+        let reloaded_custom = manager.load();
+        assert!(reloaded_custom.ai.agent_allow_file_creation);
+        assert!(!reloaded_custom.ai.agent_allow_tee);
+        assert!(!reloaded_custom.ai.pipeline_allow_file_creation);
+        assert!(reloaded_custom.ai.pipeline_allow_tee);
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

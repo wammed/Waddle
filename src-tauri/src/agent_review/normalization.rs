@@ -187,6 +187,12 @@ pub struct AgentNormalizationContext<'a> {
     pub cwd_anchor: Option<&'a CwdAnchor>,
     pub cwd: Option<&'a Path>,
     pub exec_config: ExecutableResolutionConfig,
+    /// D-P10-16: allows relaxing specific new-file creation forms (`touch`/`cp`/`mkdir`/redirection)
+    /// to `AgentReview` when destinations do not exist (defaults to `false`).
+    pub allow_file_creation: bool,
+    /// D-P10-16: allows relaxing `tee` invocations to `AgentReview` with distinct append/overwrite
+    /// handling (defaults to `false`).
+    pub allow_tee: bool,
 }
 
 impl<'a> AgentNormalizationContext<'a> {
@@ -200,6 +206,8 @@ impl<'a> AgentNormalizationContext<'a> {
             cwd_anchor: None,
             cwd: None,
             exec_config: ExecutableResolutionConfig::from_env(require_abs_exec_path),
+            allow_file_creation: false,
+            allow_tee: false,
         }
     }
 
@@ -213,6 +221,8 @@ impl<'a> AgentNormalizationContext<'a> {
             cwd_anchor: None,
             cwd: None,
             exec_config,
+            allow_file_creation: false,
+            allow_tee: false,
         }
     }
 
@@ -227,6 +237,8 @@ impl<'a> AgentNormalizationContext<'a> {
             cwd_anchor: Some(cwd_anchor),
             cwd: Some(cwd_anchor.canonical_path.as_path()),
             exec_config,
+            allow_file_creation: false,
+            allow_tee: false,
         }
     }
 
@@ -241,7 +253,17 @@ impl<'a> AgentNormalizationContext<'a> {
             cwd_anchor: None,
             cwd,
             exec_config: ExecutableResolutionConfig::from_env(require_abs_exec_path),
+            allow_file_creation: false,
+            allow_tee: false,
         }
+    }
+
+    /// Returns a copy with explicit D-P10-16 file-write relaxation flags for a single route
+    /// (either Agent's pair or Pipeline's pair; never mixed).
+    pub fn with_file_write_policy(mut self, allow_file_creation: bool, allow_tee: bool) -> Self {
+        self.allow_file_creation = allow_file_creation;
+        self.allow_tee = allow_tee;
+        self
     }
 }
 
@@ -2751,6 +2773,8 @@ impl TestTrustedBinEnv {
                 Some(self.sys_bin.display().to_string()),
                 false,
             ),
+            allow_file_creation: false,
+            allow_tee: false,
         }
     }
 }
@@ -2813,6 +2837,8 @@ mod tests {
             cwd_anchor: None,
             cwd: None,
             exec_config: clean_cfg.clone(),
+            allow_file_creation: false,
+            allow_tee: false,
         };
         let eval = CommandPolicy::evaluate_for_agent_with_context("ls -la 'hello world'", &ctx);
         assert_eq!(eval.action, AgentPolicyAction::AgentSafe);
@@ -2867,6 +2893,8 @@ mod tests {
                 cwd_anchor: None,
                 cwd: None,
                 exec_config: git_hook_cfg,
+                allow_file_creation: false,
+                allow_tee: false,
             };
             let git_eval =
                 CommandPolicy::evaluate_for_agent_with_context("git status", &git_hook_ctx);
@@ -3748,6 +3776,8 @@ mod tests {
             cwd_anchor: None,
             cwd: None,
             exec_config: cfg.clone(),
+            allow_file_creation: false,
+            allow_tee: false,
         };
 
         // 1. Direct check of intermediate hop dir safety helper (simulates root-owned /etc/alternatives)

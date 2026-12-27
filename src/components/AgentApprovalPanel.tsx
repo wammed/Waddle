@@ -114,6 +114,7 @@ export const AgentApprovalPanel: React.FC<AgentApprovalPanelProps> = ({
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [ipcError, setIpcError] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const [overwriteAckById, setOverwriteAckById] = useState<Record<string, boolean>>({});
   const lastRefreshTriggerRef = useRef<number>(refreshTrigger ?? 0);
 
   const updateSnapshot = useCallback(
@@ -170,13 +171,32 @@ export const AgentApprovalPanel: React.FC<AgentApprovalPanelProps> = ({
     };
   }, [hasActiveTtl]);
 
-  const handleApproveStep = async (approvalId: string) => {
+  const handleApproveStep = async (item: ApprovalDisplayInfo) => {
     if (inFlightApprovalId) return;
+    const approvalId = item.approval_id;
+    const requiresAck =
+      Boolean(item.requires_overwrite_ack) ||
+      Boolean(
+        item.file_write_targets?.some(
+          (target) => target.is_tee_overwrite || target.kind.kind === 'tee_overwrite_existing'
+        )
+      );
+    const acknowledged = Boolean(overwriteAckById[approvalId]);
+    if (requiresAck && !acknowledged) {
+      return;
+    }
     setInFlightApprovalId(approvalId);
     setIpcError(null);
     try {
       const next = await approveSingleStepViaIpc(snapshot, approvalId, {
         workspaceRoot: cwd || null,
+        overwriteAcknowledged: requiresAck ? acknowledged : undefined,
+      });
+      setOverwriteAckById((prev) => {
+        if (!(approvalId in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[approvalId];
+        return copy;
       });
       updateSnapshot(next);
     } catch (err) {
@@ -248,6 +268,15 @@ export const AgentApprovalPanel: React.FC<AgentApprovalPanelProps> = ({
     const toneClass = getBannerToneClass(item.state);
     const showDecisionButtons = canShowPerStepDecisionButtons(item);
     const busy = inFlightApprovalId === item.approval_id;
+    const appendTargets = (item.file_write_targets ?? []).filter(
+      (target) => target.kind.kind === 'tee_append_existing'
+    );
+    const overwriteTargets = (item.file_write_targets ?? []).filter(
+      (target) => target.is_tee_overwrite || target.kind.kind === 'tee_overwrite_existing'
+    );
+    const requiresOverwriteAck =
+      Boolean(item.requires_overwrite_ack) || overwriteTargets.length > 0;
+    const overwriteAckChecked = Boolean(overwriteAckById[item.approval_id]);
     const StateIcon =
       item.state === 'approved_not_executed' || item.state === 'consumed'
         ? CheckCircle2
@@ -333,6 +362,97 @@ export const AgentApprovalPanel: React.FC<AgentApprovalPanelProps> = ({
           </div>
         )}
 
+        {appendTargets.length > 0 && (
+          <div
+            className="agent-approval-detail-line"
+            data-testid="tee-append-banner"
+            style={{
+              padding: '6px 8px',
+              borderRadius: '6px',
+              background: 'rgba(56, 189, 248, 0.1)',
+              border: '1px solid rgba(56, 189, 248, 0.35)',
+            }}
+          >
+            <strong>{a.teeAppendTitle}:</strong>{' '}
+            {appendTargets.map((target, idx) => (
+              <span key={`${target.resolved_path}-${idx}`}>
+                {idx > 0 ? ', ' : ''}
+                <code>{target.resolved_path}</code>{' '}
+                {target.kind.kind === 'tee_append_existing'
+                  ? `(${a.teeAppendSizeLabel(target.kind.size_bytes)})`
+                  : null}
+              </span>
+            ))}
+          </div>
+        )}
+
+        {requiresOverwriteAck && (
+          <div
+            className="agent-approval-detail-line"
+            data-testid="tee-overwrite-banner"
+            style={{
+              padding: '8px',
+              borderRadius: '6px',
+              background: 'rgba(245, 158, 11, 0.12)',
+              border: '1px solid rgba(245, 158, 11, 0.45)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '6px',
+            }}
+          >
+            <div>
+              <strong>
+                {a.teeOverwriteWarning(
+                  overwriteTargets.map((target) => target.resolved_path).join(', ') ||
+                    item.full_command
+                )}
+              </strong>
+              {overwriteTargets.some(
+                (target) => target.kind.kind === 'tee_overwrite_existing'
+              ) && (
+                <span>
+                  {' '}
+                  (
+                  {overwriteTargets
+                    .filter((target) => target.kind.kind === 'tee_overwrite_existing')
+                    .map((target) =>
+                      target.kind.kind === 'tee_overwrite_existing'
+                        ? `${target.resolved_path}: ${a.teeOverwriteSizeLabel(target.kind.size_bytes)}`
+                        : ''
+                    )
+                    .join(', ')}
+                  )
+                </span>
+              )}
+            </div>
+            {showDecisionButtons && (
+              <label
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '6px',
+                  cursor: 'pointer',
+                  fontWeight: 600,
+                }}
+              >
+                <input
+                  type="checkbox"
+                  data-testid="tee-overwrite-ack-checkbox"
+                  checked={overwriteAckChecked}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setOverwriteAckById((prev) => ({
+                      ...prev,
+                      [item.approval_id]: checked,
+                    }));
+                  }}
+                />
+                <span>{a.teeOverwriteAckLabel}</span>
+              </label>
+            )}
+          </div>
+        )}
+
         <div className="agent-approval-detail-line" role="status">
           {item.state_notice}
         </div>
@@ -343,9 +463,9 @@ export const AgentApprovalPanel: React.FC<AgentApprovalPanelProps> = ({
               type="button"
               className="history-action-btn primary review"
               data-testid="agent-approve-btn"
-              disabled={busy}
+              disabled={busy || (requiresOverwriteAck && !overwriteAckChecked)}
               onClick={() => {
-                void handleApproveStep(item.approval_id);
+                void handleApproveStep(item);
               }}
             >
               {busy ? a.approvingBtn : a.approveStepBtn}

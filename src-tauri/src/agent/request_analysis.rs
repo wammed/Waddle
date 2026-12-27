@@ -3,8 +3,8 @@ use crate::agent::context::{
     AgentStepLogContext, AgentStepSummaryContext, DEFAULT_AGENT_SAFETY_POLICY_PROMPT,
 };
 use crate::agent::types::{
-    evaluate_phase4_command_gate, AgentModelRouting, AgentSafeCommand, EvaluatedAgentCommand,
-    ModelTarget, OrchestratorStage, Phase4ExecutionGate, SubagentRole,
+    AgentModelRouting, AgentSafeCommand, EvaluatedAgentCommand, ModelTarget, OrchestratorStage,
+    Phase4ExecutionGate, SubagentRole,
 };
 use crate::ai_backend::budget::BudgetAllocation;
 use crate::ai_backend::capabilities::{
@@ -86,6 +86,8 @@ pub struct RequestAnalysisInput {
     pub history_context: Option<AiHistoryContext>,
     pub recent_step_logs: Vec<AgentStepLogContext>,
     pub older_step_summaries: Vec<AgentStepSummaryContext>,
+    pub allow_file_creation: bool,
+    pub allow_tee: bool,
 }
 
 impl RequestAnalysisInput {
@@ -102,6 +104,8 @@ impl RequestAnalysisInput {
             history_context: None,
             recent_step_logs: Vec::new(),
             older_step_summaries: Vec::new(),
+            allow_file_creation: false,
+            allow_tee: false,
         }
     }
 }
@@ -374,11 +378,26 @@ pub async fn analyze_request(
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
 
+    let cwd_path = input
+        .cwd
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let norm_ctx = crate::agent_review::normalization::AgentNormalizationContext::with_workspace_and_cwd_paths(
+        workspace_path.as_deref(),
+        cwd_path.as_deref().or(workspace_path.as_deref()),
+        false,
+    )
+    .with_file_write_policy(input.allow_file_creation, input.allow_tee);
+
     let evaluated_commands = analysis
         .extracted_entities
         .target_commands
         .iter()
-        .map(|cmd| evaluate_phase4_command_gate(cmd, workspace_path.as_deref()))
+        .map(|cmd| {
+            crate::agent::types::evaluate_phase4_command_gate_with_context(cmd, &norm_ctx)
+        })
         .collect();
 
     Ok(RequestAnalysisResult {

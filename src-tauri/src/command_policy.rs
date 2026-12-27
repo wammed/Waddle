@@ -6,13 +6,14 @@ use crate::agent_review::git_isolation::verify_git_repo_isolation;
 use crate::agent_review::normalization::{
     build_normalized_command_string, check_cwd_lexical_boundary,
     check_lexical_d_p0_08_block_targets, check_workspace_paths_d_p0_08,
-    evaluate_workspace_boundary, normalize_allowlisted_executable, verify_executable_unchanged,
-    verify_path_records_unchanged, AgentNormalizationContext, BoundaryDecision, CwdAnchor,
-    NormalizedExecutable, PathNormalizationError, VerifiedPathRecord, WorkspaceAnchor,
+    evaluate_workspace_boundary, is_virtual_fs_path, matches_sensitive_credential_path,
+    normalize_allowlisted_executable, verify_executable_unchanged, verify_path_records_unchanged,
+    AgentNormalizationContext, BoundaryDecision, CwdAnchor, NormalizedExecutable,
+    PathNormalizationError, VerifiedPathRecord, WorkspaceAnchor,
 };
 use crate::execution_types::PolicyDecision;
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 pub const AGENT_SAFE_INITIAL_ALLOWLIST: &[&str] = &[
     "ls", "pwd", "cat", "head", "tail", "wc", "file", "stat", "which", "rg", "grep", "find", "git",
@@ -39,6 +40,64 @@ pub enum AgentPolicyAction {
     AgentBlock,
 }
 
+/// Classification of a file-write destination relaxed from `AgentBlock` to `AgentReview`
+/// under D-P10-16 (opt-in settings for new file creation and `tee`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RelaxedFileWriteKind {
+    NewFile,
+    NewDir,
+    TeeAppendExisting { size_bytes: u64 },
+    TeeOverwriteExisting { size_bytes: u64 },
+}
+
+/// Destination record captured during policy evaluation for live TOCTOU/state re-verification
+/// and approval-card rendering (D-P10-16).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelaxedFileWriteTarget {
+    pub raw_target: String,
+    pub resolved_path: PathBuf,
+    pub kind: RelaxedFileWriteKind,
+    pub expected_exists: bool,
+    #[serde(default)]
+    pub is_tee_overwrite: bool,
+}
+
+impl RelaxedFileWriteTarget {
+    pub fn is_tee_append(&self) -> bool {
+        matches!(self.kind, RelaxedFileWriteKind::TeeAppendExisting { .. })
+    }
+
+    pub fn existing_size_bytes(&self) -> Option<u64> {
+        match self.kind {
+            RelaxedFileWriteKind::TeeAppendExisting { size_bytes }
+            | RelaxedFileWriteKind::TeeOverwriteExisting { size_bytes } => Some(size_bytes),
+            RelaxedFileWriteKind::NewFile | RelaxedFileWriteKind::NewDir => None,
+        }
+    }
+
+    pub fn format_reason_ja(&self) -> String {
+        let p = self.resolved_path.display();
+        match self.kind {
+            RelaxedFileWriteKind::NewFile => {
+                format!("新規作成（宛先は存在しない）: {}", p)
+            }
+            RelaxedFileWriteKind::NewDir => {
+                format!("新規ディレクトリ作成（宛先は存在しない）: {}", p)
+            }
+            RelaxedFileWriteKind::TeeAppendExisting { size_bytes } => {
+                format!("tee 追記: {} (現在サイズ: {} bytes)", p, size_bytes)
+            }
+            RelaxedFileWriteKind::TeeOverwriteExisting { size_bytes } => {
+                format!(
+                    "tee 上書き: {} (現在サイズ: {} bytes。既存ファイルが上書きされます)",
+                    p, size_bytes
+                )
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentPolicyEvaluation {
     pub action: AgentPolicyAction,
@@ -58,6 +117,8 @@ pub struct AgentPolicyEvaluation {
     pub verified_paths: Vec<VerifiedPathRecord>,
     #[serde(default)]
     pub block_classification: Option<AgentBlockClassification>,
+    #[serde(default)]
+    pub file_write_targets: Vec<RelaxedFileWriteTarget>,
 }
 
 impl AgentPolicyEvaluation {
@@ -677,30 +738,55 @@ impl CommandPolicy {
                 cwd_anchor: None,
                 verified_paths: Vec::new(),
                 block_classification: Some(classification),
+                file_write_targets: Vec::new(),
             };
         }
 
         // 2. Scan syntax for command/process substitution, redirections, and metacharacters
-        let scan = match scan_agent_syntax(trimmed) {
-            Ok(s) => s,
-            Err(block_eval) => return *block_eval,
+        let mut relaxed_targets: Vec<RelaxedFileWriteTarget> = Vec::new();
+        let mut saw_tee_relax = false;
+        let (scan, stripped_for_segment_check) = if ctx.allow_file_creation {
+            match scan_agent_syntax_with_redirections(trimmed, ctx) {
+                Ok((s, stripped, redir_targets)) => {
+                    relaxed_targets.extend(redir_targets);
+                    (s, Some(stripped))
+                }
+                Err(block_eval) => return *block_eval,
+            }
+        } else {
+            match scan_agent_syntax(trimmed) {
+                Ok(s) => (s, None),
+                Err(block_eval) => return *block_eval,
+            }
         };
 
         // 3. Split unquoted segments to catch piped remote/interpreter execution & blocked operations in chains
         let segments = split_agent_segments(trimmed);
+        let check_segments = stripped_for_segment_check
+            .as_deref()
+            .map(split_agent_segments)
+            .unwrap_or_else(|| segments.clone());
         if let Some((reason, pat)) = detect_piped_blocked_execution(trimmed, &segments) {
             return agent_block(&reason, pat);
         }
-        for seg in &segments {
-            if let Some(block_eval) = check_segment_agent_block(seg) {
-                return block_eval;
-            }
-            let loose_tokens = extract_loose_tokens(seg);
+        for (raw_seg, check_seg) in segments.iter().zip(check_segments.iter()) {
+            let loose_tokens = extract_loose_tokens(raw_seg);
             if let Some(path_block) =
                 check_lexical_d_p0_08_block_targets(loose_tokens.iter().map(String::as_str))
             {
                 let (_, reason, pattern) = path_block.into_action_reason_pattern();
                 return agent_block(&reason, pattern);
+            }
+            if ctx.allow_file_creation || ctx.allow_tee {
+                match check_segment_agent_block_with_policy(check_seg, ctx) {
+                    Ok((seg_targets, seg_saw_tee)) => {
+                        relaxed_targets.extend(seg_targets);
+                        saw_tee_relax |= seg_saw_tee;
+                    }
+                    Err(block_eval) => return block_eval,
+                }
+            } else if let Some(block_eval) = check_segment_agent_block(check_seg) {
+                return block_eval;
             }
         }
         if let Some(raw_cwd) = ctx.cwd {
@@ -709,6 +795,50 @@ impl CommandPolicy {
                     return path_error_to_agent_eval(err);
                 }
             }
+        }
+
+        // 3b. D-P10-16: If all D-B4 blocks in this command were relaxed creation/tee targets
+        // (and no other segment/D-P0-08/CWD block fired), return AgentReview carrying targets.
+        if !relaxed_targets.is_empty() {
+            if base_eval.action == PolicyAction::Review {
+                if let Some(block_eval) = check_d_p0_08_block_on_loose_args(trimmed, ctx) {
+                    return block_eval;
+                }
+            }
+            let has_overwrite = relaxed_targets.iter().any(|t| t.is_tee_overwrite);
+            let has_append = relaxed_targets.iter().any(|t| t.is_tee_append());
+            let matched_pattern = if has_overwrite {
+                "tee_overwrite_allowed_by_setting"
+            } else if has_append {
+                "tee_append_allowed_by_setting"
+            } else if saw_tee_relax {
+                "tee_allowed_by_setting"
+            } else {
+                "file_creation_allowed_by_setting"
+            };
+            let details: Vec<String> = relaxed_targets
+                .iter()
+                .map(RelaxedFileWriteTarget::format_reason_ja)
+                .collect();
+            let reason = if base_eval.action == PolicyAction::Review {
+                format!("{} / {}", details.join("; "), base_eval.reason)
+            } else {
+                details.join("; ")
+            };
+            return AgentPolicyEvaluation {
+                action: AgentPolicyAction::AgentReview,
+                reason,
+                matched_pattern: Some(matched_pattern.to_string()),
+                parsed_argv: None,
+                decompose_hint: None,
+                normalized_command: None,
+                normalized_executable: None,
+                workspace_anchor: None,
+                cwd_anchor: None,
+                verified_paths: Vec::new(),
+                block_classification: None,
+                file_write_targets: relaxed_targets,
+            };
         }
 
         // 4. Non-mutating shell metacharacters (pipes / chains): Review with decompose hint
@@ -739,6 +869,7 @@ impl CommandPolicy {
                 cwd_anchor: None,
                 verified_paths: Vec::new(),
                 block_classification: None,
+                file_write_targets: Vec::new(),
             };
         }
 
@@ -846,6 +977,7 @@ impl CommandPolicy {
             cwd_anchor: active_cwd_anchor,
             verified_paths,
             block_classification: None,
+            file_write_targets: Vec::new(),
         }
     }
 
@@ -983,6 +1115,7 @@ fn agent_block(reason: &str, pattern: &str) -> AgentPolicyEvaluation {
         cwd_anchor: None,
         verified_paths: Vec::new(),
         block_classification: Some(classification),
+        file_write_targets: Vec::new(),
     }
 }
 
@@ -1002,6 +1135,7 @@ fn agent_block_classified(
         cwd_anchor: None,
         verified_paths: Vec::new(),
         block_classification: Some(classification),
+        file_write_targets: Vec::new(),
     }
 }
 
@@ -1022,6 +1156,7 @@ fn agent_review(
         cwd_anchor: None,
         verified_paths: Vec::new(),
         block_classification: None,
+        file_write_targets: Vec::new(),
     }
 }
 
@@ -1134,6 +1269,474 @@ fn scan_agent_syntax(cmd: &str) -> Result<AgentSyntaxScan, Box<AgentPolicyEvalua
     }
 
     Ok(AgentSyntaxScan { has_metachar })
+}
+
+fn lexical_normalize_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    if !path.is_absolute() {
+                        out.push(comp.as_os_str());
+                    }
+                }
+            }
+            Component::Normal(c) => out.push(c),
+        }
+    }
+    if out.as_os_str().is_empty() && path.is_absolute() {
+        PathBuf::from("/")
+    } else {
+        out
+    }
+}
+
+fn has_unresolvable_expansion_char_unquoted(ch: char) -> bool {
+    matches!(ch, '$' | '`' | '*' | '?' | '[' | '{' | '}')
+}
+
+fn resolve_and_check_d_p0_08_target(
+    raw_target: &str,
+    unresolvable_meta: bool,
+    ctx: &AgentNormalizationContext<'_>,
+    block_pattern: &str,
+) -> Result<PathBuf, AgentPolicyEvaluation> {
+    if raw_target.is_empty() {
+        return Err(agent_block(
+            "Empty file destination cannot be relaxed under D-B4",
+            block_pattern,
+        ));
+    }
+    if unresolvable_meta {
+        return Err(agent_block(
+            &format!(
+                "Dynamic/unresolvable file destination '{}' cannot be relaxed under D-B4",
+                raw_target
+            ),
+            block_pattern,
+        ));
+    }
+    let candidate = Path::new(raw_target);
+    let resolved = if candidate.is_absolute() {
+        lexical_normalize_path(candidate)
+    } else if let Some(base) = ctx.cwd.or(ctx.workspace_root) {
+        lexical_normalize_path(&base.join(candidate))
+    } else {
+        return Err(agent_block(
+            &format!(
+                "Relative file destination '{}' cannot be resolved without cwd",
+                raw_target
+            ),
+            block_pattern,
+        ));
+    };
+
+    let resolved_str = resolved.to_string_lossy().into_owned();
+    if let Some(path_block) =
+        check_lexical_d_p0_08_block_targets([raw_target, resolved_str.as_str()])
+    {
+        let (_, reason, pattern) = path_block.into_action_reason_pattern();
+        return Err(agent_block(&reason, pattern));
+    }
+
+    // Check canonicalized deepest existing ancestor so symlinked parents targeting virtual FS
+    // or credential stores cannot bypass lexical D-P0-08 checks.
+    let mut ancestor = resolved.parent();
+    while let Some(dir) = ancestor {
+        if let Ok(meta) = std::fs::symlink_metadata(dir) {
+            if let Ok(canon) = std::fs::canonicalize(dir) {
+                let canon_str = canon.to_string_lossy();
+                if is_virtual_fs_path(&canon) {
+                    return Err(agent_block(
+                        &format!(
+                            "Destination '{}' resolves under virtual filesystem '{}' (AgentBlock, D-P0-08)",
+                            raw_target, canon_str
+                        ),
+                        "virtual_fs_target",
+                    ));
+                }
+                if let Some(kind) = matches_sensitive_credential_path(&canon_str) {
+                    return Err(agent_block(
+                        &format!(
+                            "Destination '{}' resolves under sensitive credential path '{}' ({}) (AgentBlock, D-P0-08)",
+                            raw_target, canon_str, kind
+                        ),
+                        "sensitive_credential_target",
+                    ));
+                }
+            } else if meta.file_type().is_symlink() {
+                return Err(agent_block(
+                    &format!(
+                        "Destination '{}' traverses an unresolvable symlink parent (D-P0-08)",
+                        raw_target
+                    ),
+                    block_pattern,
+                ));
+            }
+            break;
+        }
+        ancestor = dir.parent();
+    }
+
+    Ok(resolved)
+}
+
+fn check_new_target_not_exists(
+    raw_target: &str,
+    resolved: &Path,
+    is_mkdir_p: bool,
+    block_pattern: &str,
+) -> Result<(), AgentPolicyEvaluation> {
+    match std::fs::symlink_metadata(resolved) {
+        Ok(_) => Err(agent_block(
+            &format!(
+                "Destination '{}' already exists (including symlink); only new creation is allowed (D-B4)",
+                raw_target
+            ),
+            block_pattern,
+        )),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if is_mkdir_p {
+                // Verify every existing ancestor component along the path is a real non-symlink dir.
+                let mut cur = PathBuf::new();
+                for comp in resolved.components() {
+                    cur.push(comp.as_os_str());
+                    if matches!(comp, Component::RootDir | Component::Prefix(_)) {
+                        continue;
+                    }
+                    match std::fs::symlink_metadata(&cur) {
+                        Ok(meta) if meta.file_type().is_symlink() => {
+                            return Err(agent_block(
+                                &format!(
+                                    "mkdir -p destination '{}' traverses symlink '{}'; blocked (D-P0-08/D-B4)",
+                                    raw_target,
+                                    cur.display()
+                                ),
+                                block_pattern,
+                            ));
+                        }
+                        Ok(meta) if !meta.file_type().is_dir() => {
+                            return Err(agent_block(
+                                &format!(
+                                    "mkdir -p ancestor '{}' is not a directory; blocked (D-B4)",
+                                    cur.display()
+                                ),
+                                block_pattern,
+                            ));
+                        }
+                        Ok(_) => continue,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                        Err(_) => {
+                            return Err(agent_block(
+                                &format!(
+                                    "mkdir -p ancestor '{}' could not be inspected; blocked (fail-closed)",
+                                    cur.display()
+                                ),
+                                block_pattern,
+                            ));
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+        Err(_) => Err(agent_block(
+            &format!(
+                "Destination '{}' could not be inspected (fail-closed)",
+                raw_target
+            ),
+            block_pattern,
+        )),
+    }
+}
+
+struct LooseTokenMeta {
+    text: String,
+    unresolvable_meta: bool,
+}
+
+fn extract_tokens_with_quote_meta(segment: &str) -> Vec<LooseTokenMeta> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut unresolvable_meta = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = segment.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        if c == '\'' && !in_double {
+            in_single = !in_single;
+            continue;
+        }
+        if c == '"' && !in_single {
+            in_double = !in_double;
+            continue;
+        }
+        if !in_single && c == '\\' {
+            if let Some(next_ch) = chars.next() {
+                cur.push(next_ch);
+            } else {
+                unresolvable_meta = true;
+            }
+            continue;
+        }
+        if !in_single && !in_double && c.is_ascii_whitespace() {
+            if !cur.is_empty() {
+                tokens.push(LooseTokenMeta {
+                    text: std::mem::take(&mut cur),
+                    unresolvable_meta,
+                });
+                unresolvable_meta = false;
+            }
+            continue;
+        }
+        if !in_single && !in_double {
+            if has_unresolvable_expansion_char_unquoted(c)
+                || (cur.is_empty() && c == '~')
+            {
+                unresolvable_meta = true;
+            }
+        } else if in_double && (c == '$' || c == '`') {
+            unresolvable_meta = true;
+        }
+        cur.push(c);
+    }
+    if !cur.is_empty() {
+        tokens.push(LooseTokenMeta {
+            text: cur,
+            unresolvable_meta,
+        });
+    }
+    tokens
+}
+
+fn scan_agent_syntax_with_redirections(
+    cmd: &str,
+    ctx: &AgentNormalizationContext<'_>,
+) -> Result<(AgentSyntaxScan, String, Vec<RelaxedFileWriteTarget>), Box<AgentPolicyEvaluation>> {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut has_metachar = false;
+    let mut stripped = String::with_capacity(cmd.len());
+    let mut targets = Vec::new();
+    let mut chars = cmd.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        if c == '\'' && !in_double {
+            in_single = !in_single;
+            stripped.push(c);
+            continue;
+        }
+        if c == '"' && !in_single {
+            in_double = !in_double;
+            stripped.push(c);
+            continue;
+        }
+        if in_single {
+            stripped.push(c);
+            continue;
+        }
+
+        if c == '$' && chars.peek() == Some(&'(') {
+            return Err(Box::new(agent_block(
+                "Command substitution '$(' is forbidden in Agent commands",
+                "command_substitution",
+            )));
+        }
+        if c == '`' {
+            return Err(Box::new(agent_block(
+                "Backtick command substitution is forbidden in Agent commands",
+                "backtick_substitution",
+            )));
+        }
+        if in_double {
+            stripped.push(c);
+            if c == '\\' {
+                if let Some(next_ch) = chars.next() {
+                    stripped.push(next_ch);
+                }
+            }
+            continue;
+        }
+
+        match c {
+            '<' if chars.peek() == Some(&'(') => {
+                return Err(Box::new(agent_block(
+                    "Process substitution '<(' is forbidden in Agent commands",
+                    "process_substitution",
+                )));
+            }
+            '>' if chars.peek() == Some(&'(') => {
+                return Err(Box::new(agent_block(
+                    "Process substitution '>(' is forbidden in Agent commands",
+                    "process_substitution",
+                )));
+            }
+            '(' | ')' => {
+                return Err(Box::new(agent_block(
+                    "Subshell or Fish command substitution '(...)' is forbidden in Agent commands",
+                    "subshell_or_fish_cmdsub",
+                )));
+            }
+            '<' if chars.peek() == Some(&'<') => {
+                return Err(Box::new(agent_block(
+                    "Here-document redirection '<<' is forbidden in Agent commands",
+                    "heredoc",
+                )));
+            }
+            '<' if chars.peek() == Some(&'>') => {
+                return Err(Box::new(agent_block(
+                    "Read-write redirection '<>' is forbidden under AgentBlock (D-B4)",
+                    "file_redirection",
+                )));
+            }
+            '>' | '&' if c == '>' || chars.peek() == Some(&'>') => {
+                let op_label = if c == '&' {
+                    chars.next(); // consume '>'
+                    if chars.peek() == Some(&'>') {
+                        return Err(Box::new(agent_block(
+                            "Output redirection '&>>' is forbidden under AgentBlock (D-B4)",
+                            "file_redirection",
+                        )));
+                    }
+                    "&>"
+                } else if chars.peek() == Some(&'>') {
+                    chars.next();
+                    ">>"
+                } else if chars.peek() == Some(&'|') {
+                    return Err(Box::new(agent_block(
+                        "Clobber redirection '>|' is forbidden under AgentBlock (D-B4)",
+                        "file_redirection",
+                    )));
+                } else if chars.peek() == Some(&'&') {
+                    return Err(Box::new(agent_block(
+                        "File descriptor duplication redirection is forbidden under AgentBlock (D-B4)",
+                        "file_redirection",
+                    )));
+                } else {
+                    ">"
+                };
+
+                // Skip horizontal spaces before redirection target
+                while chars.peek() == Some(&' ') {
+                    chars.next();
+                }
+
+                // Parse single target token strictly
+                let mut raw_target = String::new();
+                let mut unresolvable_meta = false;
+                let mut t_single = false;
+                let mut t_double = false;
+                let mut started = false;
+                while let Some(&nc) = chars.peek() {
+                    if !t_single && !t_double {
+                        if nc == ' ' || nc == '|' || nc == '&' || nc == ';' || nc == '<' || nc == '>' || nc == '(' || nc == ')' {
+                            if !started && nc == '&' {
+                                return Err(Box::new(agent_block(
+                                    "File descriptor duplication redirection is forbidden under AgentBlock (D-B4)",
+                                    "file_redirection",
+                                )));
+                            }
+                            break;
+                        }
+                    }
+                    started = true;
+                    chars.next();
+                    if nc == '\'' && !t_double {
+                        t_single = !t_single;
+                        continue;
+                    }
+                    if nc == '"' && !t_single {
+                        t_double = !t_double;
+                        continue;
+                    }
+                    if !t_single && nc == '\\' {
+                        if let Some(esc) = chars.next() {
+                            raw_target.push(esc);
+                        } else {
+                            return Err(Box::new(agent_block(
+                                "Trailing escape in redirection target (fail-closed)",
+                                "file_redirection",
+                            )));
+                        }
+                        continue;
+                    }
+                    if !t_single && !t_double {
+                        if has_unresolvable_expansion_char_unquoted(nc)
+                            || (raw_target.is_empty() && nc == '~')
+                        {
+                            unresolvable_meta = true;
+                        }
+                    } else if t_double && (nc == '$' || nc == '`') {
+                        unresolvable_meta = true;
+                    }
+                    raw_target.push(nc);
+                }
+
+                if t_single || t_double || raw_target.is_empty() {
+                    return Err(Box::new(agent_block(
+                        &format!(
+                            "Output redirection '{}' target could not be parsed statically (D-B4)",
+                            op_label
+                        ),
+                        "file_redirection",
+                    )));
+                }
+
+                let resolved = resolve_and_check_d_p0_08_target(
+                    &raw_target,
+                    unresolvable_meta,
+                    ctx,
+                    "file_redirection",
+                )
+                .map_err(Box::new)?;
+                check_new_target_not_exists(&raw_target, &resolved, false, "file_redirection")
+                    .map_err(Box::new)?;
+
+                targets.push(RelaxedFileWriteTarget {
+                    raw_target,
+                    resolved_path: resolved,
+                    kind: RelaxedFileWriteKind::NewFile,
+                    expected_exists: false,
+                    is_tee_overwrite: false,
+                });
+                stripped.push(' ');
+            }
+            '|' => {
+                has_metachar = true;
+                stripped.push(c);
+                if chars.peek() == Some(&'|') {
+                    stripped.push(chars.next().unwrap());
+                }
+            }
+            '&' => {
+                has_metachar = true;
+                stripped.push(c);
+                if chars.peek() == Some(&'&') {
+                    stripped.push(chars.next().unwrap());
+                }
+            }
+            ';' | '<' => {
+                has_metachar = true;
+                stripped.push(c);
+            }
+            '\\' => {
+                stripped.push(c);
+                if let Some(next_ch) = chars.next() {
+                    stripped.push(next_ch);
+                }
+            }
+            _ => {
+                stripped.push(c);
+            }
+        }
+    }
+
+    Ok((AgentSyntaxScan { has_metachar }, stripped, targets))
 }
 
 fn split_agent_segments(cmd: &str) -> Vec<String> {
@@ -1301,6 +1904,267 @@ fn check_segment_agent_block(segment: &str) -> Option<AgentPolicyEvaluation> {
     check_segment_tokens_agent_block(&tokens, 0)
 }
 
+fn check_segment_agent_block_with_policy(
+    segment: &str,
+    ctx: &AgentNormalizationContext<'_>,
+) -> Result<(Vec<RelaxedFileWriteTarget>, bool), AgentPolicyEvaluation> {
+    let meta_tokens = extract_tokens_with_quote_meta(segment);
+    check_segment_tokens_agent_block_with_policy(&meta_tokens, 0, ctx)
+}
+
+fn relax_new_file_cmd(
+    exec_base: &str,
+    args: &[LooseTokenMeta],
+    ctx: &AgentNormalizationContext<'_>,
+) -> Result<Option<Vec<RelaxedFileWriteTarget>>, AgentPolicyEvaluation> {
+    if !ctx.allow_file_creation {
+        return Ok(None);
+    }
+    match exec_base {
+        "touch" => {
+            if args.len() != 1 || args[0].text.starts_with('-') {
+                return Err(agent_block(
+                    "Only plain single-target 'touch <path>' is eligible for relaxation (D-B4)",
+                    "file_mutation",
+                ));
+            }
+            let resolved = resolve_and_check_d_p0_08_target(
+                &args[0].text,
+                args[0].unresolvable_meta,
+                ctx,
+                "file_mutation",
+            )?;
+            check_new_target_not_exists(&args[0].text, &resolved, false, "file_mutation")?;
+            Ok(Some(vec![RelaxedFileWriteTarget {
+                raw_target: args[0].text.clone(),
+                resolved_path: resolved,
+                kind: RelaxedFileWriteKind::NewFile,
+                expected_exists: false,
+                is_tee_overwrite: false,
+            }]))
+        }
+        "cp" => {
+            if args.len() != 2
+                || args[0].text.starts_with('-')
+                || args[1].text.starts_with('-')
+            {
+                return Err(agent_block(
+                    "Only plain two-operand 'cp <src> <dst>' (no recursive/option flags) is eligible for relaxation (D-B4)",
+                    "file_mutation",
+                ));
+            }
+            let resolved = resolve_and_check_d_p0_08_target(
+                &args[1].text,
+                args[1].unresolvable_meta,
+                ctx,
+                "file_mutation",
+            )?;
+            check_new_target_not_exists(&args[1].text, &resolved, false, "file_mutation")?;
+            Ok(Some(vec![RelaxedFileWriteTarget {
+                raw_target: args[1].text.clone(),
+                resolved_path: resolved,
+                kind: RelaxedFileWriteKind::NewFile,
+                expected_exists: false,
+                is_tee_overwrite: false,
+            }]))
+        }
+        "mkdir" => {
+            let (is_p, target) = if args.len() == 1 && !args[0].text.starts_with('-') {
+                (false, &args[0])
+            } else if args.len() == 2
+                && (args[0].text == "-p" || args[0].text == "--parents")
+                && !args[1].text.starts_with('-')
+            {
+                (true, &args[1])
+            } else {
+                return Err(agent_block(
+                    "Only single-target 'mkdir <path>' or 'mkdir -p <path>' is eligible for relaxation (D-B4)",
+                    "file_mutation",
+                ));
+            };
+            let resolved = resolve_and_check_d_p0_08_target(
+                &target.text,
+                target.unresolvable_meta,
+                ctx,
+                "file_mutation",
+            )?;
+            check_new_target_not_exists(&target.text, &resolved, is_p, "file_mutation")?;
+            Ok(Some(vec![RelaxedFileWriteTarget {
+                raw_target: target.text.clone(),
+                resolved_path: resolved,
+                kind: RelaxedFileWriteKind::NewDir,
+                expected_exists: false,
+                is_tee_overwrite: false,
+            }]))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn relax_tee_cmd(
+    args: &[LooseTokenMeta],
+    ctx: &AgentNormalizationContext<'_>,
+) -> Result<Vec<RelaxedFileWriteTarget>, AgentPolicyEvaluation> {
+    if !ctx.allow_tee {
+        return Err(agent_block(
+            "File creation/modification/deletion via 'tee' is forbidden in v1 (D-B4)",
+            "file_mutation",
+        ));
+    }
+
+    let mut append = false;
+    let mut after_double_dash = false;
+    let mut operands = Vec::new();
+    for arg in args {
+        if !after_double_dash && arg.text == "--" {
+            after_double_dash = true;
+            continue;
+        }
+        if !after_double_dash && arg.text.starts_with('-') {
+            if arg.text == "-a" || arg.text == "--append" {
+                append = true;
+                continue;
+            }
+            return Err(agent_block(
+                &format!(
+                    "Unsupported tee option '{}'; only '-a'/'--append' is eligible for relaxation (D-P10-16)",
+                    arg.text
+                ),
+                "file_mutation",
+            ));
+        }
+        operands.push(arg);
+    }
+
+    if operands.is_empty() {
+        return Err(agent_block(
+            "File creation/modification/deletion via 'tee' without destination operand is blocked (D-B4)",
+            "file_mutation",
+        ));
+    }
+
+    let mut targets = Vec::with_capacity(operands.len());
+    for op in operands {
+        let resolved = resolve_and_check_d_p0_08_target(
+            &op.text,
+            op.unresolvable_meta,
+            ctx,
+            "file_mutation",
+        )?;
+        match std::fs::symlink_metadata(&resolved) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                targets.push(RelaxedFileWriteTarget {
+                    raw_target: op.text.clone(),
+                    resolved_path: resolved,
+                    kind: RelaxedFileWriteKind::NewFile,
+                    expected_exists: false,
+                    is_tee_overwrite: false,
+                });
+            }
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(agent_block(
+                    &format!(
+                        "tee destination '{}' is a symlink and cannot be relaxed (D-P0-08/D-P10-16)",
+                        op.text
+                    ),
+                    "file_mutation",
+                ));
+            }
+            Ok(meta) if !meta.file_type().is_file() => {
+                return Err(agent_block(
+                    &format!(
+                        "tee destination '{}' is not a regular file and cannot be relaxed (D-P10-16)",
+                        op.text
+                    ),
+                    "file_mutation",
+                ));
+            }
+            Ok(meta) if append => {
+                targets.push(RelaxedFileWriteTarget {
+                    raw_target: op.text.clone(),
+                    resolved_path: resolved,
+                    kind: RelaxedFileWriteKind::TeeAppendExisting {
+                        size_bytes: meta.len(),
+                    },
+                    expected_exists: true,
+                    is_tee_overwrite: false,
+                });
+            }
+            Ok(meta) => {
+                targets.push(RelaxedFileWriteTarget {
+                    raw_target: op.text.clone(),
+                    resolved_path: resolved,
+                    kind: RelaxedFileWriteKind::TeeOverwriteExisting {
+                        size_bytes: meta.len(),
+                    },
+                    expected_exists: true,
+                    is_tee_overwrite: true,
+                });
+            }
+            Err(_) => {
+                return Err(agent_block(
+                    &format!(
+                        "tee destination '{}' could not be inspected (fail-closed)",
+                        op.text
+                    ),
+                    "file_mutation",
+                ));
+            }
+        }
+    }
+    Ok(targets)
+}
+
+fn check_segment_tokens_agent_block_with_policy(
+    meta_tokens: &[LooseTokenMeta],
+    depth: u8,
+    ctx: &AgentNormalizationContext<'_>,
+) -> Result<(Vec<RelaxedFileWriteTarget>, bool), AgentPolicyEvaluation> {
+    let raw_tokens: Vec<String> = meta_tokens.iter().map(|m| m.text.clone()).collect();
+    let Some((exec_base, raw_args)) = segment_exec_base_and_args(&raw_tokens) else {
+        return Ok((Vec::new(), false));
+    };
+    let args_offset = raw_tokens.len() - raw_args.len();
+    let meta_args = &meta_tokens[args_offset..];
+
+    // Check wrapper recursion first (matches existing depth < 4 rule).
+    let mut targets = Vec::new();
+    let mut saw_tee = false;
+    if depth < 4 {
+        if let Some(inner_raw) = unwrap_wrapper_inner_tokens(&exec_base, raw_args) {
+            let inner_offset = raw_tokens.len() - inner_raw.len();
+            let (inner_targets, inner_saw_tee) = check_segment_tokens_agent_block_with_policy(
+                &meta_tokens[inner_offset..],
+                depth + 1,
+                ctx,
+            )?;
+            targets.extend(inner_targets);
+            saw_tee |= inner_saw_tee;
+        }
+    }
+
+    if exec_base == "tee" {
+        let tee_targets = relax_tee_cmd(meta_args, ctx)?;
+        targets.extend(tee_targets);
+        return Ok((targets, true));
+    }
+
+    if depth == 0 && matches!(exec_base.as_str(), "touch" | "cp" | "mkdir") {
+        if let Some(new_targets) = relax_new_file_cmd(&exec_base, meta_args, ctx)? {
+            targets.extend(new_targets);
+            return Ok((targets, saw_tee));
+        }
+    }
+
+    // For all other commands, run the exact unchanged block checker (only on this token level
+    // without re-blocking already-relaxed inner tee wrapper targets).
+    if let Some(block_eval) = check_segment_tokens_agent_block_single_level(&raw_tokens) {
+        return Err(block_eval);
+    }
+
+    Ok((targets, saw_tee))
+}
+
 fn unwrap_wrapper_inner_tokens<'a>(exec_base: &str, args: &'a [String]) -> Option<&'a [String]> {
     match exec_base {
         "env" => {
@@ -1380,6 +2244,18 @@ fn unwrap_wrapper_inner_tokens<'a>(exec_base: &str, args: &'a [String]) -> Optio
 }
 
 fn check_segment_tokens_agent_block(tokens: &[String], depth: u8) -> Option<AgentPolicyEvaluation> {
+    let (exec_base, args) = segment_exec_base_and_args(tokens)?;
+    if depth < 4 {
+        if let Some(inner_tokens) = unwrap_wrapper_inner_tokens(&exec_base, args) {
+            if let Some(inner_block) = check_segment_tokens_agent_block(inner_tokens, depth + 1) {
+                return Some(inner_block);
+            }
+        }
+    }
+    check_segment_tokens_agent_block_single_level(tokens)
+}
+
+fn check_segment_tokens_agent_block_single_level(tokens: &[String]) -> Option<AgentPolicyEvaluation> {
     let (exec_base, args) = segment_exec_base_and_args(tokens)?;
 
     const INTERACTIVE_CMDS: &[&str] = &[
@@ -1469,14 +2345,6 @@ fn check_segment_tokens_agent_block(tokens: &[String], depth: u8) -> Option<Agen
                 ),
                 "interactive_repl",
             ));
-        }
-    }
-
-    if depth < 4 {
-        if let Some(inner_tokens) = unwrap_wrapper_inner_tokens(&exec_base, args) {
-            if let Some(inner_block) = check_segment_tokens_agent_block(inner_tokens, depth + 1) {
-                return Some(inner_block);
-            }
         }
     }
 
@@ -2074,6 +2942,8 @@ pub struct PipelineSegmentEvaluation {
     pub action: AgentPolicyAction,
     pub reason: String,
     pub matched_pattern: Option<String>,
+    #[serde(default)]
+    pub file_write_targets: Vec<RelaxedFileWriteTarget>,
 }
 
 /// Non-forgeable typed witness that an entire pipeline passed Step 9.4 composition rules
@@ -2120,6 +2990,8 @@ pub struct PipelinePolicyEvaluation {
     pub composed_command: String,
     pub segments: Vec<PipelineSegmentEvaluation>,
     pub block_classification: Option<AgentBlockClassification>,
+    #[serde(default)]
+    pub file_write_targets: Vec<RelaxedFileWriteTarget>,
     #[serde(skip_serializing)]
     safe_command: Option<PipelineSafeCommand>,
 }
@@ -2381,6 +3253,7 @@ impl CommandPolicy {
                 action: eval.action,
                 reason: eval.reason,
                 matched_pattern: eval.matched_pattern,
+                file_write_targets: eval.file_write_targets,
             });
         }
 
@@ -2393,6 +3266,7 @@ impl CommandPolicy {
                 composed_command,
                 segments: segment_evals,
                 block_classification: composed_eval.block_classification,
+                file_write_targets: Vec::new(),
                 safe_command: None,
             });
         }
@@ -2407,9 +3281,19 @@ impl CommandPolicy {
                 composed_command,
                 segments: segment_evals,
                 block_classification,
+                file_write_targets: Vec::new(),
                 safe_command: None,
             });
         }
+
+        let file_write_targets = if !composed_eval.file_write_targets.is_empty() {
+            composed_eval.file_write_targets
+        } else {
+            segment_evals
+                .iter()
+                .flat_map(|s| s.file_write_targets.iter().cloned())
+                .collect()
+        };
 
         // Verify linear stdout -> stdin structural round-trip.
         if split_unquoted_single_pipes(&composed_command).as_deref()
@@ -2421,8 +3305,12 @@ impl CommandPolicy {
             );
         }
 
-        // Overall AgentSafe requires all segments AgentSafe AND zero composition failures.
-        if review_reasons.is_empty() && composition_failures.is_empty() {
+        // Overall AgentSafe requires all segments AgentSafe, zero composition failures,
+        // and zero relaxed file-write targets (D-P10-16: floor for relaxed writes is AgentReview).
+        if review_reasons.is_empty()
+            && composition_failures.is_empty()
+            && file_write_targets.is_empty()
+        {
             let reason = if trimmed_segments.len() == 1 {
                 format!(
                     "Single pipeline segment passed AgentSafe: {}",
@@ -2446,6 +3334,7 @@ impl CommandPolicy {
                 composed_command: composed_command.clone(),
                 segments: segment_evals,
                 block_classification: None,
+                file_write_targets: Vec::new(),
                 safe_command: Some(PipelineSafeCommand {
                     segments: trimmed_segments,
                     raw_composed_command: composed_command,
@@ -2460,13 +3349,21 @@ impl CommandPolicy {
         details.extend(composition_failures);
         details.extend(review_reasons);
         let reason = format!("Pipeline requires approval ({})", details.join("; "));
+        let matched_pattern = if !file_write_targets.is_empty() {
+            composed_eval
+                .matched_pattern
+                .or_else(|| Some("pipeline_review".to_string()))
+        } else {
+            Some("pipeline_review".to_string())
+        };
         Ok(PipelinePolicyEvaluation {
             action: AgentPolicyAction::AgentReview,
             reason,
-            matched_pattern: Some("pipeline_review".to_string()),
+            matched_pattern,
             composed_command,
             segments: segment_evals,
             block_classification: None,
+            file_write_targets,
             safe_command: None,
         })
     }
@@ -3753,5 +4650,231 @@ mod tests {
             ps_sort_awk_head.segments[3].action,
             AgentPolicyAction::AgentSafe
         );
+    }
+
+    #[test]
+    fn test_db4_relaxation_file_creation_and_tee_matrix() {
+        let unique = format!(
+            "waddle_db4_relax_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let ws = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&ws).unwrap();
+        let existing_file = ws.join("existing.txt");
+        std::fs::write(&existing_file, b"hello world!").unwrap(); // 12 bytes
+        let existing_dir = ws.join("existing_dir");
+        std::fs::create_dir_all(&existing_dir).unwrap();
+        #[cfg(unix)]
+        let dangling_link = {
+            let p = ws.join("dangling_link");
+            std::os::unix::fs::symlink(ws.join("missing_target"), &p).unwrap();
+            p
+        };
+
+        let ctx_off =
+            AgentNormalizationContext::with_workspace_and_cwd_paths(Some(&ws), Some(&ws), false);
+        let ctx_create = ctx_off.clone().with_file_write_policy(true, false);
+        let ctx_tee = ctx_off.clone().with_file_write_policy(false, true);
+        let ctx_both = ctx_off.clone().with_file_write_policy(true, true);
+
+        // 1. Flags OFF: all forms stay AgentBlock
+        for cmd in [
+            "touch new_a.txt",
+            "cp existing.txt copy_a.txt",
+            "mkdir new_dir",
+            "echo hi > redir_new.txt",
+            "echo hi >> redir_app.txt",
+            "echo hi &> redir_both.txt",
+            "tee tee_new.txt",
+            "tee -a existing.txt",
+            "tee existing.txt",
+        ] {
+            let eval = CommandPolicy::evaluate_for_agent_with_context(cmd, &ctx_off);
+            assert_eq!(
+                eval.action,
+                AgentPolicyAction::AgentBlock,
+                "flags OFF must keep '{}' blocked, got {:?}",
+                cmd,
+                eval
+            );
+        }
+
+        // 2. Creation flag ON x {touch, cp, mkdir, mkdir -p, >, >>, &>} x {new -> Review, existing -> Block}
+        for cmd in [
+            "touch new_touch.txt",
+            "cp existing.txt new_copy.txt",
+            "mkdir new_mkdir",
+            "mkdir -p nested/sub/dir",
+            "echo hi > new_redir.txt",
+            "echo hi >> new_append.txt",
+            "echo hi &> new_both.txt",
+        ] {
+            let eval = CommandPolicy::evaluate_for_agent_with_context(cmd, &ctx_create);
+            assert_eq!(
+                eval.action,
+                AgentPolicyAction::AgentReview,
+                "creation flag ON must relax '{}' to Review, got {:?}",
+                cmd,
+                eval
+            );
+            assert_eq!(
+                eval.matched_pattern.as_deref(),
+                Some("file_creation_allowed_by_setting")
+            );
+            assert!(!eval.file_write_targets.is_empty());
+            assert!(!eval.file_write_targets[0].expected_exists);
+        }
+
+        for cmd in [
+            "touch existing.txt",
+            "cp existing.txt existing.txt",
+            "mkdir existing_dir",
+            "mkdir -p existing_dir",
+            "echo hi > existing.txt",
+            "echo hi >> existing.txt",
+            "echo hi &> existing.txt",
+            // Dangling symlink counts as existing -> Block
+            #[cfg(unix)]
+            "touch dangling_link",
+            #[cfg(unix)]
+            "echo hi > dangling_link",
+            // Non-eligible forms stay Block
+            "touch -c new_touch.txt",
+            "touch a.txt b.txt",
+            "cp -r existing_dir new_dir_copy",
+            "echo hi 2>&1",
+            "echo hi >&2",
+            "echo hi 2>&-",
+            "echo hi > $HOME/out.txt",
+            "echo hi > ~/out.txt",
+            "rm existing.txt",
+            "mv existing.txt moved.txt",
+            "dd if=/dev/zero of=out.bin bs=1 count=1",
+            "sed -i 's/a/b/' existing.txt",
+            "sort -o sorted.txt existing.txt",
+            "echo hi > .env",
+            "echo hi > /dev/null",
+            "touch .ssh/authorized_keys",
+            "touch new_ok.txt && rm existing.txt",
+        ] {
+            let eval = CommandPolicy::evaluate_for_agent_with_context(cmd, &ctx_create);
+            assert_eq!(
+                eval.action,
+                AgentPolicyAction::AgentBlock,
+                "creation flag ON must keep '{}' blocked, got {:?}",
+                cmd,
+                eval
+            );
+        }
+        #[cfg(unix)]
+        let _ = &dangling_link;
+
+        // 3. Flag independence
+        assert_eq!(
+            CommandPolicy::evaluate_for_agent_with_context("tee tee_new.txt", &ctx_create).action,
+            AgentPolicyAction::AgentBlock
+        );
+        assert_eq!(
+            CommandPolicy::evaluate_for_agent_with_context("touch new_indep.txt", &ctx_tee).action,
+            AgentPolicyAction::AgentBlock
+        );
+        assert_eq!(
+            CommandPolicy::evaluate_for_agent_with_context("echo hi > new_indep.txt", &ctx_tee)
+                .action,
+            AgentPolicyAction::AgentBlock
+        );
+
+        // 4. tee flag ON: new / append (with size) / overwrite / mixed / device / unsupported opt / wrapper
+        let tee_new = CommandPolicy::evaluate_for_agent_with_context("tee tee_new.txt", &ctx_tee);
+        assert_eq!(tee_new.action, AgentPolicyAction::AgentReview);
+        assert!(!tee_new.file_write_targets[0].expected_exists);
+        assert!(!tee_new.file_write_targets[0].is_tee_overwrite);
+
+        let tee_app =
+            CommandPolicy::evaluate_for_agent_with_context("tee -a existing.txt", &ctx_tee);
+        assert_eq!(tee_app.action, AgentPolicyAction::AgentReview);
+        assert_eq!(
+            tee_app.matched_pattern.as_deref(),
+            Some("tee_append_allowed_by_setting")
+        );
+        assert!(tee_app.reason.contains("追記"));
+        assert!(tee_app.reason.contains("12 bytes"));
+        assert_eq!(
+            tee_app.file_write_targets[0].kind,
+            RelaxedFileWriteKind::TeeAppendExisting { size_bytes: 12 }
+        );
+
+        let tee_ov = CommandPolicy::evaluate_for_agent_with_context("tee existing.txt", &ctx_tee);
+        assert_eq!(tee_ov.action, AgentPolicyAction::AgentReview);
+        assert_eq!(
+            tee_ov.matched_pattern.as_deref(),
+            Some("tee_overwrite_allowed_by_setting")
+        );
+        assert!(tee_ov.reason.contains("上書き"));
+        assert!(tee_ov.file_write_targets[0].is_tee_overwrite);
+
+        // Wrapper recursion still works for tee
+        let env_tee =
+            CommandPolicy::evaluate_for_agent_with_context("env FOO=1 tee tee_new.txt", &ctx_tee);
+        assert_eq!(env_tee.action, AgentPolicyAction::AgentReview);
+
+        // Multi-target with one invalid -> Block
+        for bad_tee in [
+            "tee tee_new.txt existing_dir",
+            "tee tee_new.txt /dev/null",
+            "tee /dev/null",
+            "tee -i tee_new.txt",
+            "tee",
+            #[cfg(unix)]
+            "tee dangling_link",
+        ] {
+            let eval = CommandPolicy::evaluate_for_agent_with_context(bad_tee, &ctx_tee);
+            assert_eq!(
+                eval.action,
+                AgentPolicyAction::AgentBlock,
+                "tee flag ON must keep '{}' blocked, got {:?}",
+                bad_tee,
+                eval
+            );
+        }
+
+        // 5. Pipeline route isolation and Safe ceiling
+        let pipe_tee_off = CommandPolicy::evaluate_pipeline_policy(
+            &["ls".to_string(), "tee pipe_new.txt".to_string()],
+            &ctx_off,
+        )
+        .unwrap();
+        assert_eq!(pipe_tee_off.action, AgentPolicyAction::AgentBlock);
+
+        let pipe_tee_on = CommandPolicy::evaluate_pipeline_policy(
+            &["ls".to_string(), "tee pipe_new.txt".to_string()],
+            &ctx_both,
+        )
+        .unwrap();
+        assert_eq!(pipe_tee_on.action, AgentPolicyAction::AgentReview);
+        assert!(pipe_tee_on.safe_command().is_none());
+
+        let pipe_redir_on = CommandPolicy::evaluate_pipeline_policy(
+            &["echo hi > pipe_redir.txt".to_string(), "wc -c".to_string()],
+            &ctx_create,
+        )
+        .unwrap();
+        assert_eq!(pipe_redir_on.action, AgentPolicyAction::AgentReview);
+        assert!(pipe_redir_on.safe_command().is_none());
+
+        let pipe_append_on = CommandPolicy::evaluate_pipeline_policy(
+            &["ls".to_string(), "tee -a existing.txt".to_string()],
+            &ctx_tee,
+        )
+        .unwrap();
+        assert_eq!(pipe_append_on.action, AgentPolicyAction::AgentReview);
+        assert!(pipe_append_on.reason.contains("12 bytes"));
+        assert!(pipe_append_on.safe_command().is_none());
+
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }

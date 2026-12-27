@@ -4,9 +4,9 @@ use crate::agent::context::{
 };
 use crate::agent::request_analysis::{RequestAnalysisResult, RequestIntent};
 use crate::agent::types::{
-    evaluate_phase4_command_gate, AgentModelRouting, AgentSafeCommand, EvaluatedAgentCommand,
-    ModelTarget, OrchestratorStage, Phase4ExecutionGate, SubagentInput, SubagentRole,
-    UntrustedDataEnvelope, DEFAULT_MAX_STEPS_PER_RUN,
+    AgentModelRouting, AgentSafeCommand, EvaluatedAgentCommand, ModelTarget, OrchestratorStage,
+    Phase4ExecutionGate, SubagentInput, SubagentRole, UntrustedDataEnvelope,
+    DEFAULT_MAX_STEPS_PER_RUN,
 };
 use crate::ai_backend::budget::BudgetAllocation;
 use crate::ai_backend::capabilities::{
@@ -264,6 +264,8 @@ pub struct TaskPlannerInput {
     /// Maximum steps permitted per run (§7.3 default: 20; cannot be 0 / unlimited).
     pub max_steps_per_run: u32,
     pub revision: u32,
+    pub allow_file_creation: bool,
+    pub allow_tee: bool,
 }
 
 impl TaskPlannerInput {
@@ -287,6 +289,8 @@ impl TaskPlannerInput {
             older_step_summaries: Vec::new(),
             max_steps_per_run: DEFAULT_MAX_STEPS_PER_RUN,
             revision: 1,
+            allow_file_creation: false,
+            allow_tee: false,
         }
     }
 }
@@ -569,6 +573,19 @@ pub async fn create_task_plan(
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
 
+    let cwd_path = input
+        .cwd
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let norm_ctx = crate::agent_review::normalization::AgentNormalizationContext::with_workspace_and_cwd_paths(
+        workspace_path.as_deref(),
+        cwd_path.as_deref().or(workspace_path.as_deref()),
+        false,
+    )
+    .with_file_write_policy(input.allow_file_creation, input.allow_tee);
+
     let actual_steps = model_plan.steps.len();
     let exceeded = actual_steps > input.max_steps_per_run as usize;
 
@@ -580,7 +597,9 @@ pub async fn create_task_plan(
             let evaluated_commands: Vec<EvaluatedAgentCommand> = raw_step
                 .candidate_commands
                 .iter()
-                .map(|cmd| evaluate_phase4_command_gate(cmd, workspace_path.as_deref()))
+                .map(|cmd| {
+                    crate::agent::types::evaluate_phase4_command_gate_with_context(cmd, &norm_ctx)
+                })
                 .collect();
 
             let (gate, gate_note) = classify_step_gate(&evaluated_commands);

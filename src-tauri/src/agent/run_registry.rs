@@ -320,9 +320,17 @@ pub struct AgentRunHandle {
     cancel_requested: Arc<AtomicBool>,
     state: tokio::sync::Mutex<AgentRunRecord>,
     snapshot_cache: Mutex<AgentRunSnapshot>,
+    policy_provider: Option<FileWritePolicyProvider>,
 }
 
 impl AgentRunHandle {
+    fn current_file_write_policy(&self) -> (bool, bool) {
+        self.policy_provider
+            .as_ref()
+            .map(|p| p())
+            .unwrap_or((false, false))
+    }
+
     fn refresh_snapshot(&self, rec: &AgentRunRecord) -> AgentRunSnapshot {
         let snap = rec.build_snapshot(self.cancel_requested.load(Ordering::SeqCst));
         *self.snapshot_cache.lock() = snap.clone();
@@ -334,12 +342,16 @@ impl AgentRunHandle {
     }
 }
 
+/// Dynamic provider returning live `(agent_allow_file_creation, agent_allow_tee)` flags.
+pub type FileWritePolicyProvider = Arc<dyn Fn() -> (bool, bool) + Send + Sync>;
+
 /// Registry owned by Tauri `AppState` coordinating active & retained terminal Agent runs.
 pub struct AgentRunRegistry {
     supervisor: Arc<ProcessSupervisor>,
     contexts: Arc<Mutex<ExecutionContextRegistry>>,
     runs: Mutex<HashMap<String, Arc<AgentRunHandle>>>,
     order: Mutex<Vec<String>>,
+    file_write_policy_provider: Option<FileWritePolicyProvider>,
 }
 
 impl Default for AgentRunRegistry {
@@ -367,7 +379,14 @@ impl AgentRunRegistry {
             contexts,
             runs: Mutex::new(HashMap::new()),
             order: Mutex::new(Vec::new()),
+            file_write_policy_provider: None,
         }
+    }
+
+    /// Attaches a live provider for Agent D-P10-16 `(agent_allow_file_creation, agent_allow_tee)`.
+    pub fn with_file_write_policy_provider(mut self, provider: FileWritePolicyProvider) -> Self {
+        self.file_write_policy_provider = Some(provider);
+        self
     }
 
     pub fn supervisor(&self) -> Arc<ProcessSupervisor> {
@@ -538,6 +557,7 @@ impl AgentRunRegistry {
             cancel_requested: Arc::new(AtomicBool::new(false)),
             state: tokio::sync::Mutex::new(record),
             snapshot_cache: Mutex::new(initial_snapshot.clone()),
+            policy_provider: self.file_write_policy_provider.clone(),
         });
 
         // Insert uniquely and prune oldest terminal runs if over retention cap.
@@ -975,7 +995,9 @@ async fn drive_start_once(
     let specs = rec.approval_specs.clone();
     let cfg = rec.config.clone();
     let ws_path = rec.workspace_root.clone();
-    let norm_ctx = AgentNormalizationContext::from_workspace_path_opt(ws_path.as_deref(), true);
+    let (allow_create, allow_tee) = handle.current_file_write_policy();
+    let norm_ctx = AgentNormalizationContext::from_workspace_path_opt(ws_path.as_deref(), true)
+        .with_file_write_policy(allow_create, allow_tee);
 
     let AgentRunRecord {
         run,
@@ -1064,7 +1086,9 @@ async fn drive_resume_once(
     let input = rec.base_input.clone();
     let cfg = rec.config.clone();
     let ws_path = rec.workspace_root.clone();
-    let norm_ctx = AgentNormalizationContext::from_workspace_path_opt(ws_path.as_deref(), true);
+    let (allow_create, allow_tee) = handle.current_file_write_policy();
+    let norm_ctx = AgentNormalizationContext::from_workspace_path_opt(ws_path.as_deref(), true)
+        .with_file_write_policy(allow_create, allow_tee);
 
     let AgentRunRecord {
         run,

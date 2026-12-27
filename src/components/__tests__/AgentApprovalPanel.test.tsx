@@ -466,4 +466,124 @@ describe('Phase 6 Step 6.6: AgentApprovalPanel & strict per-step approval UI', (
     expect(htmlOff).toContain('apr_pipe_done');
     expect(htmlOff).toContain('blk_old');
   });
+
+  it('renders tee append size info and disables approve button on overwrite until acknowledged (Agent & Pipeline)', async () => {
+    const appendItem = makeDisplayInfo({
+      approval_id: 'apr_tee_app',
+      run_id: 'run_curr',
+      full_command: 'ls | tee -a notes.txt',
+      command_masked: 'ls | tee -a notes.txt',
+      matched_pattern: 'tee_append_allowed_by_setting',
+      requires_overwrite_ack: false,
+      file_write_targets: [
+        {
+          raw_target: 'notes.txt',
+          resolved_path: '/home/user/projects/waddle/notes.txt',
+          kind: { kind: 'tee_append_existing', size_bytes: 2048 },
+          expected_exists: true,
+          is_tee_overwrite: false,
+        },
+      ],
+    });
+    const overwritePipeItem = makeDisplayInfo({
+      approval_id: 'apr_pipe_ov',
+      run_id: 'pipe_curr',
+      full_command: 'echo hi | tee notes.txt',
+      command_masked: 'echo hi | tee notes.txt',
+      matched_pattern: 'tee_overwrite_allowed_by_setting',
+      requires_overwrite_ack: true,
+      file_write_targets: [
+        {
+          raw_target: 'notes.txt',
+          resolved_path: '/home/user/projects/waddle/notes.txt',
+          kind: { kind: 'tee_overwrite_existing', size_bytes: 2048 },
+          expected_exists: true,
+          is_tee_overwrite: true,
+        },
+      ],
+    });
+    const normalItem = makeDisplayInfo({
+      approval_id: 'apr_normal',
+      run_id: 'run_curr',
+    });
+
+    const htmlApp = renderToStaticMarkup(
+      <I18nProvider language="ja">
+        <AgentApprovalPanel
+          cwd={baseContext.cwd}
+          currentRunId="run_curr"
+          initialSnapshot={{
+            items: [appendItem],
+            blocked_notices: [],
+            allows_batch_approval: false,
+            allows_preapproval_list: false,
+          }}
+        />
+      </I18nProvider>
+    );
+    expect(htmlApp).toContain('data-testid="tee-append-banner"');
+    expect(htmlApp).toContain('/home/user/projects/waddle/notes.txt');
+    expect(htmlApp).toContain('2048 bytes');
+    expect(htmlApp).not.toContain('data-testid="tee-overwrite-ack-checkbox"');
+    expect(htmlApp).not.toMatch(/data-testid="agent-approve-btn"[^>]*disabled/);
+
+    const htmlOv = renderToStaticMarkup(
+      <I18nProvider language="ja">
+        <AgentApprovalPanel
+          cwd={baseContext.cwd}
+          currentRunId="run_curr"
+          initialSnapshot={{
+            items: [overwritePipeItem],
+            blocked_notices: [],
+            allows_batch_approval: false,
+            allows_preapproval_list: false,
+          }}
+        />
+      </I18nProvider>
+    );
+    expect(htmlOv).toContain('data-testid="tee-overwrite-banner"');
+    expect(htmlOv).toContain('上書きを理解した');
+    expect(htmlOv).toContain('data-testid="tee-overwrite-ack-checkbox"');
+    expect(htmlOv).toMatch(/data-testid="agent-approve-btn"[^>]*disabled/);
+
+    const htmlNormal = renderToStaticMarkup(
+      <I18nProvider language="en-US">
+        <AgentApprovalPanel
+          cwd={baseContext.cwd}
+          currentRunId="run_curr"
+          initialSnapshot={{
+            items: [normalItem],
+            blocked_notices: [],
+            allows_batch_approval: false,
+            allows_preapproval_list: false,
+          }}
+        />
+      </I18nProvider>
+    );
+    expect(htmlNormal).not.toContain('tee-append-banner');
+    expect(htmlNormal).not.toContain('tee-overwrite-banner');
+    expect(htmlNormal).not.toMatch(/data-testid="agent-approve-btn"[^>]*disabled/);
+
+    mockedInvoke.mockResolvedValueOnce({
+      ...overwritePipeItem,
+      state: 'approved_not_executed',
+      can_execute_phase7_handoff: true,
+    });
+    await approveSingleStepViaIpc(
+      {
+        items: [overwritePipeItem],
+        blocked_notices: [],
+        allows_batch_approval: false,
+        allows_preapproval_list: false,
+      },
+      'apr_pipe_ov',
+      { workspaceRoot: baseContext.cwd, overwriteAcknowledged: true }
+    );
+    expect(mockedInvoke).toHaveBeenCalledWith('agent_approve_approval_request', {
+      approvalId: 'apr_pipe_ov',
+      note: null,
+      workspaceRoot: baseContext.cwd,
+      overwriteAcknowledged: true,
+    });
+  });
 });

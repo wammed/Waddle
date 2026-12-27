@@ -321,7 +321,16 @@ pub fn evaluate_phase4_command_gate(
     workspace_root: Option<&Path>,
 ) -> EvaluatedAgentCommand {
     let ctx = AgentNormalizationContext::from_workspace_path_opt(workspace_root, false);
-    let evaluation = CommandPolicy::evaluate_execution_policy(cmd, &ctx);
+    evaluate_phase4_command_gate_with_context(cmd, &ctx)
+}
+
+/// Evaluates a candidate command with an explicit `AgentNormalizationContext` (carrying
+/// optional D-P10-16 Agent file-creation / `tee` flags) and maps it to Phase 4 gate.
+pub fn evaluate_phase4_command_gate_with_context(
+    cmd: &str,
+    ctx: &AgentNormalizationContext<'_>,
+) -> EvaluatedAgentCommand {
+    let evaluation = CommandPolicy::evaluate_execution_policy(cmd, ctx);
     let gate = match evaluation.action {
         AgentPolicyAction::AgentSafe => Phase4ExecutionGate::AllowedAgentSafe,
         AgentPolicyAction::AgentReview => Phase4ExecutionGate::RequiresApprovalNotExecuted,

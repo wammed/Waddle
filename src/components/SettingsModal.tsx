@@ -1424,6 +1424,136 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </span>
               </label>
             </div>
+
+            {/* D-P10-16: File creation & tee opt-in permissions (4 independent toggles) */}
+            <div
+              data-testid="settings-file-write-policy-section"
+              style={{
+                padding: '12px',
+                background: 'rgba(15, 23, 42, 0.45)',
+                border: '1px solid rgba(255, 255, 255, 0.08)',
+                borderRadius: '8px',
+                marginTop: '12px',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '12px',
+              }}
+            >
+              <div>
+                <div style={{ fontSize: '13px', fontWeight: 600, color: '#f8fafc', marginBottom: '4px' }}>
+                  {t.settings.fileWritePolicyTitle}
+                </div>
+                <div style={{ fontSize: '12px', color: '#94a3b8', lineHeight: 1.5 }}>
+                  {t.settings.fileWritePolicyHint}
+                </div>
+              </div>
+
+              {(
+                [
+                  {
+                    group: t.settings.fileWriteAgentGroup,
+                    items: [
+                      {
+                        key: 'agent_allow_file_creation' as const,
+                        testId: 'toggle-agent-allow-file-creation',
+                        label: t.settings.agentAllowFileCreationLabel,
+                        desc: t.settings.agentAllowFileCreationDesc,
+                      },
+                      {
+                        key: 'agent_allow_tee' as const,
+                        testId: 'toggle-agent-allow-tee',
+                        label: t.settings.agentAllowTeeLabel,
+                        desc: t.settings.agentAllowTeeDesc,
+                      },
+                    ],
+                  },
+                  {
+                    group: t.settings.fileWritePipelineGroup,
+                    items: [
+                      {
+                        key: 'pipeline_allow_file_creation' as const,
+                        testId: 'toggle-pipeline-allow-file-creation',
+                        label: t.settings.pipelineAllowFileCreationLabel,
+                        desc: t.settings.pipelineAllowFileCreationDesc,
+                      },
+                      {
+                        key: 'pipeline_allow_tee' as const,
+                        testId: 'toggle-pipeline-allow-tee',
+                        label: t.settings.pipelineAllowTeeLabel,
+                        desc: t.settings.pipelineAllowTeeDesc,
+                      },
+                    ],
+                  },
+                ]
+              ).map(({ group, items }) => (
+                <div
+                  key={group}
+                  style={{
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '10px',
+                    paddingTop: '8px',
+                    borderTop: '1px solid rgba(255, 255, 255, 0.06)',
+                  }}
+                >
+                  <div style={{ fontSize: '11px', fontWeight: 700, color: '#cbd5e1', letterSpacing: '0.04em', textTransform: 'uppercase' }}>
+                    {group}
+                  </div>
+                  {items.map((item) => {
+                    const checked = Boolean(formData.ai[item.key] ?? false);
+                    return (
+                      <div
+                        key={item.key}
+                        style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '12px' }}
+                      >
+                        <div style={{ paddingRight: '12px' }}>
+                          <div style={{ fontSize: '12.5px', fontWeight: 600, color: '#f1f5f9', marginBottom: '2px' }}>
+                            {item.label}
+                          </div>
+                          <div style={{ fontSize: '11.5px', color: '#94a3b8', lineHeight: 1.45 }}>
+                            {item.desc}
+                          </div>
+                        </div>
+                        <label className="toggle-switch" style={{ position: 'relative', display: 'inline-block', width: '44px', height: '24px', flexShrink: 0 }}>
+                          <input
+                            type="checkbox"
+                            data-testid={item.testId}
+                            checked={checked}
+                            onChange={(e) => {
+                              const nextChecked = e.target.checked;
+                              setFormData((prev) => ({
+                                ...prev,
+                                ai: { ...prev.ai, [item.key]: nextChecked },
+                              }));
+                            }}
+                            style={{ opacity: 0, width: 0, height: 0 }}
+                          />
+                          <span style={{
+                            position: 'absolute',
+                            cursor: 'pointer',
+                            top: 0, left: 0, right: 0, bottom: 0,
+                            backgroundColor: checked ? 'var(--accent)' : 'rgba(255, 255, 255, 0.2)',
+                            borderRadius: '24px',
+                            transition: '0.2s',
+                          }}>
+                            <span style={{
+                              position: 'absolute',
+                              height: '18px',
+                              width: '18px',
+                              left: checked ? '23px' : '3px',
+                              bottom: '3px',
+                              backgroundColor: '#fff',
+                              borderRadius: '50%',
+                              transition: '0.2s',
+                            }} />
+                          </span>
+                        </label>
+                      </div>
+                    );
+                  })}
+                </div>
+              ))}
+            </div>
           </div>
 
           {/* Terminal Appearance Section */}

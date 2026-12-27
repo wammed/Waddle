@@ -42,7 +42,11 @@ export function upsertApprovalDisplayItem(
 export async function approveSingleStepViaIpc(
   snapshot: AgentApprovalSnapshot,
   approvalId: string,
-  options?: { note?: string | null; workspaceRoot?: string | null }
+  options?: {
+    note?: string | null;
+    workspaceRoot?: string | null;
+    overwriteAcknowledged?: boolean;
+  }
 ): Promise<AgentApprovalSnapshot> {
   const target = snapshot.items.find((i) => i.approval_id === approvalId);
   if (!target) {
@@ -57,6 +61,7 @@ export async function approveSingleStepViaIpc(
     approvalId,
     note: options?.note ?? null,
     workspaceRoot: options?.workspaceRoot ?? null,
+    overwriteAcknowledged: options?.overwriteAcknowledged,
   });
   return upsertApprovalDisplayItem(snapshot, updated);
 }

@@ -776,11 +776,16 @@ async fn agent_create_approval_request(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(std::path::PathBuf::from);
+    let cfg = state.config_manager.load();
     let cwd_path = std::path::Path::new(&cwd);
     let ctx = AgentNormalizationContext::with_workspace_and_cwd_paths(
         ws_path.as_deref(),
         Some(cwd_path),
         false,
+    )
+    .with_file_write_policy(
+        cfg.ai.agent_allow_file_creation,
+        cfg.ai.agent_allow_tee,
     );
     let mut registry = state.approval_registry.lock().await;
     registry
@@ -821,26 +826,38 @@ async fn agent_approve_approval_request(
     approval_id: String,
     note: Option<String>,
     workspace_root: Option<String>,
+    overwrite_acknowledged: Option<bool>,
 ) -> Result<ApprovalDisplayInfo, String> {
     let now_ms = current_epoch_ms();
+    let cfg = state.config_manager.load();
     let ws_path = workspace_root
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(std::path::PathBuf::from);
     let mut registry = state.approval_registry.lock().await;
-    let cwd_owned = registry
+    let (cwd_owned, is_pipeline) = registry
         .get(&approval_id)
-        .map(|r| r.cwd.clone())
+        .map(|r| (r.cwd.clone(), r.run_id.starts_with("pipe_")))
         .unwrap_or_default();
     let cwd_opt = (!cwd_owned.is_empty()).then(|| std::path::Path::new(&cwd_owned));
+    let (allow_create, allow_tee) = if is_pipeline {
+        (
+            cfg.ai.pipeline_allow_file_creation,
+            cfg.ai.pipeline_allow_tee,
+        )
+    } else {
+        (cfg.ai.agent_allow_file_creation, cfg.ai.agent_allow_tee)
+    };
     let ctx =
-        AgentNormalizationContext::with_workspace_and_cwd_paths(ws_path.as_deref(), cwd_opt, false);
+        AgentNormalizationContext::with_workspace_and_cwd_paths(ws_path.as_deref(), cwd_opt, false)
+            .with_file_write_policy(allow_create, allow_tee);
     registry
-        .approve_single_step_display_with_audit(
+        .approve_single_step_display_with_ack_and_audit(
             &approval_id,
             now_ms,
             note,
+            overwrite_acknowledged.unwrap_or(false),
             &ctx,
             Some(&state.history_store),
         )
@@ -933,6 +950,8 @@ async fn agent_start_run(
     analysis_input.cwd = cwd.clone();
     analysis_input.shell = shell.clone();
     analysis_input.history_context = state.history_store.query_ai_context(&session_id, None).ok();
+    analysis_input.allow_file_creation = cfg.ai.agent_allow_file_creation;
+    analysis_input.allow_tee = cfg.ai.agent_allow_tee;
 
     let request_analysis = match analyze_request(
         backend.as_ref(),
@@ -958,6 +977,8 @@ async fn agent_start_run(
     planner_input.cwd = cwd.clone();
     planner_input.shell = shell.clone();
     planner_input.history_context = analysis_input.history_context.clone();
+    planner_input.allow_file_creation = cfg.ai.agent_allow_file_creation;
+    planner_input.allow_tee = cfg.ai.agent_allow_tee;
 
     let plan_result = match create_task_plan(
         backend.as_ref(),
@@ -1122,13 +1143,24 @@ pub(crate) async fn pipeline_evaluate_impl(
     session_id: &str,
     segments: &[String],
 ) -> Result<PipelinePolicyEvaluation, String> {
+    pipeline_evaluate_impl_with_policy(pty, session_id, segments, false, false).await
+}
+
+pub(crate) async fn pipeline_evaluate_impl_with_policy(
+    pty: &PtyManager,
+    session_id: &str,
+    segments: &[String],
+    allow_file_creation: bool,
+    allow_tee: bool,
+) -> Result<PipelinePolicyEvaluation, String> {
     let live_cwd = resolve_pipeline_live_cwd(pty, session_id).await?;
     let cwd_path = std::path::Path::new(&live_cwd);
     let ctx = AgentNormalizationContext::with_workspace_and_cwd_paths(
         Some(cwd_path),
         Some(cwd_path),
         false,
-    );
+    )
+    .with_file_write_policy(allow_file_creation, allow_tee);
     CommandPolicy::evaluate_pipeline_policy(segments, &ctx)
 }
 
@@ -1141,13 +1173,40 @@ pub(crate) async fn pipeline_execute_safe_impl(
     segments: &[String],
     now_ms: i64,
 ) -> Result<PipelineSafeExecuteResponse, String> {
+    pipeline_execute_safe_impl_with_policy(
+        pty,
+        supervisor,
+        history_store,
+        session_id,
+        pane_id,
+        segments,
+        now_ms,
+        false,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn pipeline_execute_safe_impl_with_policy(
+    pty: &PtyManager,
+    supervisor: &agent::ProcessSupervisor,
+    history_store: &HistoryStore,
+    session_id: &str,
+    pane_id: Option<String>,
+    segments: &[String],
+    now_ms: i64,
+    allow_file_creation: bool,
+    allow_tee: bool,
+) -> Result<PipelineSafeExecuteResponse, String> {
     let live_cwd = resolve_pipeline_live_cwd(pty, session_id).await?;
     let cwd_path = std::path::Path::new(&live_cwd);
     let ctx = AgentNormalizationContext::with_workspace_and_cwd_paths(
         Some(cwd_path),
         Some(cwd_path),
         false,
-    );
+    )
+    .with_file_write_policy(allow_file_creation, allow_tee);
     // Always re-evaluate server-side; never trust a client-supplied evaluation result.
     let evaluation = CommandPolicy::evaluate_pipeline_policy(segments, &ctx)?;
     if evaluation.action != AgentPolicyAction::AgentSafe {
@@ -1201,13 +1260,40 @@ pub(crate) async fn pipeline_submit_approval_impl(
     segments: &[String],
     now_ms: i64,
 ) -> Result<PipelineApprovalSubmitResponse, String> {
+    pipeline_submit_approval_impl_with_policy(
+        pty,
+        approval_registry,
+        history_store,
+        session_id,
+        pane_id,
+        segments,
+        now_ms,
+        false,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn pipeline_submit_approval_impl_with_policy(
+    pty: &PtyManager,
+    approval_registry: &tokio::sync::Mutex<ApprovalRegistry>,
+    history_store: &HistoryStore,
+    session_id: &str,
+    pane_id: Option<String>,
+    segments: &[String],
+    now_ms: i64,
+    allow_file_creation: bool,
+    allow_tee: bool,
+) -> Result<PipelineApprovalSubmitResponse, String> {
     let live_cwd = resolve_pipeline_live_cwd(pty, session_id).await?;
     let cwd_path = std::path::Path::new(&live_cwd);
     let ctx = AgentNormalizationContext::with_workspace_and_cwd_paths(
         Some(cwd_path),
         Some(cwd_path),
         false,
-    );
+    )
+    .with_file_write_policy(allow_file_creation, allow_tee);
     // Always re-evaluate server-side; only AgentReview pipelines may be submitted.
     let evaluation = CommandPolicy::evaluate_pipeline_policy(segments, &ctx)?;
     if evaluation.action != AgentPolicyAction::AgentReview {
@@ -1276,6 +1362,27 @@ pub(crate) async fn pipeline_execute_approved_impl(
     history_store: &HistoryStore,
     params: PipelineApprovedExecParams<'_>,
 ) -> Result<CommandResult, String> {
+    pipeline_execute_approved_impl_with_policy(
+        pty,
+        supervisor,
+        approval_registry,
+        history_store,
+        params,
+        false,
+        false,
+    )
+    .await
+}
+
+pub(crate) async fn pipeline_execute_approved_impl_with_policy(
+    pty: &PtyManager,
+    supervisor: &agent::ProcessSupervisor,
+    approval_registry: &tokio::sync::Mutex<ApprovalRegistry>,
+    history_store: &HistoryStore,
+    params: PipelineApprovedExecParams<'_>,
+    allow_file_creation: bool,
+    allow_tee: bool,
+) -> Result<CommandResult, String> {
     let PipelineApprovedExecParams {
         session_id,
         pane_id,
@@ -1313,7 +1420,8 @@ pub(crate) async fn pipeline_execute_approved_impl(
         Some(cwd_path),
         Some(cwd_path),
         false,
-    );
+    )
+    .with_file_write_policy(allow_file_creation, allow_tee);
     supervisor
         .execute_pipeline_approved_request(
             pty,
@@ -1335,7 +1443,15 @@ async fn pipeline_evaluate(
     session_id: String,
     segments: Vec<String>,
 ) -> Result<PipelinePolicyEvaluation, String> {
-    pipeline_evaluate_impl(&state.pty_manager, &session_id, &segments).await
+    let cfg = state.config_manager.load();
+    pipeline_evaluate_impl_with_policy(
+        &state.pty_manager,
+        &session_id,
+        &segments,
+        cfg.ai.pipeline_allow_file_creation,
+        cfg.ai.pipeline_allow_tee,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -1345,8 +1461,9 @@ async fn pipeline_execute_safe(
     pane_id: Option<String>,
     segments: Vec<String>,
 ) -> Result<PipelineSafeExecuteResponse, String> {
+    let cfg = state.config_manager.load();
     let supervisor = state.agent_run_registry.supervisor();
-    pipeline_execute_safe_impl(
+    pipeline_execute_safe_impl_with_policy(
         &state.pty_manager,
         supervisor.as_ref(),
         &state.history_store,
@@ -1354,6 +1471,8 @@ async fn pipeline_execute_safe(
         pane_id,
         &segments,
         current_epoch_ms(),
+        cfg.ai.pipeline_allow_file_creation,
+        cfg.ai.pipeline_allow_tee,
     )
     .await
 }
@@ -1365,7 +1484,8 @@ async fn pipeline_submit_approval(
     pane_id: Option<String>,
     segments: Vec<String>,
 ) -> Result<PipelineApprovalSubmitResponse, String> {
-    pipeline_submit_approval_impl(
+    let cfg = state.config_manager.load();
+    pipeline_submit_approval_impl_with_policy(
         &state.pty_manager,
         &state.approval_registry,
         &state.history_store,
@@ -1373,6 +1493,8 @@ async fn pipeline_submit_approval(
         pane_id,
         &segments,
         current_epoch_ms(),
+        cfg.ai.pipeline_allow_file_creation,
+        cfg.ai.pipeline_allow_tee,
     )
     .await
 }
@@ -1385,8 +1507,9 @@ async fn pipeline_execute_approved(
     pipeline_run_id: String,
     segments: Vec<String>,
 ) -> Result<CommandResult, String> {
+    let cfg = state.config_manager.load();
     let supervisor = state.agent_run_registry.supervisor();
-    pipeline_execute_approved_impl(
+    pipeline_execute_approved_impl_with_policy(
         &state.pty_manager,
         supervisor.as_ref(),
         &state.approval_registry,
@@ -1398,6 +1521,8 @@ async fn pipeline_execute_approved(
             segments,
             now_ms: current_epoch_ms(),
         },
+        cfg.ai.pipeline_allow_file_creation,
+        cfg.ai.pipeline_allow_tee,
     )
     .await
 }
@@ -1444,12 +1569,17 @@ pub fn run() {
             .with_history_store(Arc::clone(&history_store))
             .with_event_sink(watchdog_sink),
     );
+    let config_for_agent_policy = config_manager.clone();
     let agent_run_registry = AgentRunRegistry::with_components(
         supervisor,
         Arc::new(parking_lot::Mutex::new(
             agent::ExecutionContextRegistry::new(),
         )),
-    );
+    )
+    .with_file_write_policy_provider(Arc::new(move || {
+        let ai = config_for_agent_policy.load().ai;
+        (ai.agent_allow_file_creation, ai.agent_allow_tee)
+    }));
     let startup_cfg = config_manager.load();
     history_store.set_retention_policy((&startup_cfg.history).into());
     let _ = history_store.prune_expired_and_oversized();
@@ -2199,6 +2329,191 @@ mod step9_4_pipeline_tests {
         assert_eq!(row2.agent_run_id, None);
         // Watchdog count MUST remain unchanged when watchdog_enabled = false
         assert_eq!(wd_service.metrics().total_events, 1);
+
+        let _ = pty.close(&session_id).await;
+    }
+
+    #[tokio::test]
+    async fn pipeline_db4_relaxation_execute_and_revalidate() {
+        let ws = TempDir::new("pipe_db4");
+        let existing = ws.0.join("existing.txt");
+        std::fs::write(&existing, b"12345").unwrap(); // 5 bytes
+        let (pty, session_id, supervisor) = setup_bash_pty(&ws).await;
+        let registry = tokio::sync::Mutex::new(ApprovalRegistry::new());
+        let store = HistoryStore::open_at(ws.0.join("history.db")).unwrap();
+        let cwd_path = ws.0.as_path();
+
+        // 1. Pipeline flags OFF -> tee & redir remain Blocked
+        let blk_tee = pipeline_evaluate_impl_with_policy(
+            &pty,
+            &session_id,
+            &["echo hi".to_string(), "tee pipe_out.txt".to_string()],
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(blk_tee.action, AgentPolicyAction::AgentBlock);
+
+        // 2. Pipeline creation ON: redir to new file -> Review -> approve -> execute creates file
+        let redir_segs = vec!["echo hello > created_by_pipe.txt".to_string()];
+        let sub_redir = pipeline_submit_approval_impl_with_policy(
+            &pty,
+            &registry,
+            &store,
+            &session_id,
+            None,
+            &redir_segs,
+            5_000,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(sub_redir.submitted);
+        assert_eq!(sub_redir.evaluation.action, AgentPolicyAction::AgentReview);
+        assert!(sub_redir.evaluation.safe_command().is_none());
+        let pipe_run_1 = sub_redir.pipeline_run_id.unwrap();
+        let apr_1 = sub_redir.approval_id.unwrap();
+        let ctx_create = AgentNormalizationContext::with_workspace_and_cwd_paths(
+            Some(cwd_path),
+            Some(cwd_path),
+            false,
+        )
+        .with_file_write_policy(true, false);
+        registry
+            .lock()
+            .await
+            .approve_single_step_display_with_ack_and_audit(
+                &apr_1,
+                5_050,
+                None,
+                false,
+                &ctx_create,
+                Some(&store),
+            )
+            .unwrap();
+        let res_1 = pipeline_execute_approved_impl_with_policy(
+            &pty,
+            &supervisor,
+            &registry,
+            &store,
+            PipelineApprovedExecParams {
+                session_id: &session_id,
+                pane_id: None,
+                pipeline_run_id: &pipe_run_1,
+                segments: redir_segs,
+                now_ms: 5_100,
+            },
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res_1.status, CommandState::Completed);
+        assert!(ws.0.join("created_by_pipe.txt").exists());
+
+        // 3. Pipeline tee ON: overwrite rejects approval without ack, append includes size
+        let ov_segs = vec!["echo overwritten".to_string(), "tee existing.txt".to_string()];
+        let sub_ov = pipeline_submit_approval_impl_with_policy(
+            &pty,
+            &registry,
+            &store,
+            &session_id,
+            None,
+            &ov_segs,
+            5_200,
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(sub_ov.submitted);
+        let apr_ov = sub_ov.approval_id.unwrap();
+        let ctx_tee = AgentNormalizationContext::with_workspace_and_cwd_paths(
+            Some(cwd_path),
+            Some(cwd_path),
+            false,
+        )
+        .with_file_write_policy(false, true);
+        let no_ack = registry
+            .lock()
+            .await
+            .approve_single_step_display_with_ack_and_audit(
+                &apr_ov,
+                5_250,
+                None,
+                false,
+                &ctx_tee,
+                Some(&store),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            no_ack,
+            agent_review::ApprovalModelError::OverwriteAcknowledgementRequired { .. }
+        ));
+        assert!(sub_ov.display.unwrap().requires_overwrite_ack);
+
+        let app_eval = pipeline_evaluate_impl_with_policy(
+            &pty,
+            &session_id,
+            &["echo more".to_string(), "tee -a existing.txt".to_string()],
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(app_eval.action, AgentPolicyAction::AgentReview);
+        assert!(app_eval.reason.contains("5 bytes"));
+
+        // 4. Pipeline revalidation: destination created after approval -> execute refused!
+        let race_segs = vec!["echo hi".to_string(), "tee race_pipe.txt".to_string()];
+        let sub_race = pipeline_submit_approval_impl_with_policy(
+            &pty,
+            &registry,
+            &store,
+            &session_id,
+            None,
+            &race_segs,
+            5_300,
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+        let run_race = sub_race.pipeline_run_id.unwrap();
+        let apr_race = sub_race.approval_id.unwrap();
+        registry
+            .lock()
+            .await
+            .approve_single_step_display_with_ack_and_audit(
+                &apr_race,
+                5_350,
+                None,
+                false,
+                &ctx_tee,
+                Some(&store),
+            )
+            .unwrap();
+        std::fs::write(ws.0.join("race_pipe.txt"), b"race").unwrap();
+        let race_err = pipeline_execute_approved_impl_with_policy(
+            &pty,
+            &supervisor,
+            &registry,
+            &store,
+            PipelineApprovedExecParams {
+                session_id: &session_id,
+                pane_id: None,
+                pipeline_run_id: &run_race,
+                segments: race_segs,
+                now_ms: 5_400,
+            },
+            false,
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(race_err.contains("FileWriteStateChanged"));
 
         let _ = pty.close(&session_id).await;
     }

@@ -221,6 +221,11 @@ export interface Translations {
       blockedNoApproveHint: string;
       permanentBlockBadge: string;
       v1BlockBadge: string;
+      teeAppendTitle: string;
+      teeAppendSizeLabel: (bytes: number) => string;
+      teeOverwriteWarning: (paths: string) => string;
+      teeOverwriteSizeLabel: (bytes: number) => string;
+      teeOverwriteAckLabel: string;
       stateLabels: {
         pending: string;
         approved_not_executed: string;
@@ -477,6 +482,18 @@ export interface Translations {
     ollamaModelLabel: string;
     openAiCompatModelLabel: string;
     temperatureLabel: (temp: number) => string;
+    fileWritePolicyTitle: string;
+    fileWritePolicyHint: string;
+    fileWriteAgentGroup: string;
+    fileWritePipelineGroup: string;
+    agentAllowFileCreationLabel: string;
+    agentAllowFileCreationDesc: string;
+    agentAllowTeeLabel: string;
+    agentAllowTeeDesc: string;
+    pipelineAllowFileCreationLabel: string;
+    pipelineAllowFileCreationDesc: string;
+    pipelineAllowTeeLabel: string;
+    pipelineAllowTeeDesc: string;
     terminalSectionTitle: string;
     themeLabel: string;
     neonThemesGroup: string;
@@ -821,6 +838,11 @@ export const translations: Record<Language, Translations> = {
         blockedNoApproveHint: 'AgentBlock (D-B4): Approval forbidden — no approve action available.',
         permanentBlockBadge: 'Permanent Block',
         v1BlockBadge: 'v1 Restricted',
+        teeAppendTitle: 'tee Append to Existing File',
+        teeAppendSizeLabel: (bytes) => `current size: ${bytes} bytes`,
+        teeOverwriteWarning: (paths) => `This step overwrites existing file(s): ${paths}`,
+        teeOverwriteSizeLabel: (bytes) => `current size: ${bytes} bytes`,
+        teeOverwriteAckLabel: 'I understand this will overwrite',
         stateLabels: {
           pending: 'Pending Approval (Unexecuted)',
           approved_not_executed: 'Approved · Not Executed',
@@ -1086,6 +1108,23 @@ export const translations: Record<Language, Translations> = {
       ollamaModelLabel: 'Ollama Model',
       openAiCompatModelLabel: 'OpenAI-Compatible Model ID',
       temperatureLabel: (temp) => `Generation Temperature (${temp})`,
+      fileWritePolicyTitle: 'File Creation & tee Permissions (D-P10-16)',
+      fileWritePolicyHint:
+        'Deletion and overwriting stay blocked (except tee overwrite, which requires explicit confirmation). Defaults are off.',
+      fileWriteAgentGroup: 'Agent',
+      fileWritePipelineGroup: 'Pipeline',
+      agentAllowFileCreationLabel: 'Allow Agent to create new files (Review)',
+      agentAllowFileCreationDesc:
+        'Relaxes touch, single-target cp, mkdir, and >, >>, &> redirections to Review only when the destination does not exist.',
+      agentAllowTeeLabel: 'Allow Agent to write files with tee (Review)',
+      agentAllowTeeDesc:
+        'New targets require Review; -a append shows file size; overwrite requires explicit acknowledgement. Deletion and overwriting stay blocked (except tee overwrite).',
+      pipelineAllowFileCreationLabel: 'Allow Pipelines to create new files (Review)',
+      pipelineAllowFileCreationDesc:
+        'Same rule for Pipelines only. Never promoted to Safe — always requires approval.',
+      pipelineAllowTeeLabel: 'Allow Pipelines to write files with tee (Review)',
+      pipelineAllowTeeDesc:
+        'Same tee rule for Pipelines only. Never promoted to Safe — overwrite requires explicit acknowledgement.',
       terminalSectionTitle: 'Terminal Appearance',
       themeLabel: 'Color Theme',
       neonThemesGroup: '⚡ High-Voltage Neon Themes',
@@ -1439,6 +1478,11 @@ export const translations: Record<Language, Translations> = {
         blockedNoApproveHint: 'AgentBlock (D-B4): Approval forbidden — no approve action available.',
         permanentBlockBadge: 'Permanent Block',
         v1BlockBadge: 'v1 Restricted',
+        teeAppendTitle: 'tee Append to Existing File',
+        teeAppendSizeLabel: (bytes) => `current size: ${bytes} bytes`,
+        teeOverwriteWarning: (paths) => `This step overwrites existing file(s): ${paths}`,
+        teeOverwriteSizeLabel: (bytes) => `current size: ${bytes} bytes`,
+        teeOverwriteAckLabel: 'I understand this will overwrite',
         stateLabels: {
           pending: 'Pending Approval (Unexecuted)',
           approved_not_executed: 'Approved · Not Executed',
@@ -1704,6 +1748,23 @@ export const translations: Record<Language, Translations> = {
       ollamaModelLabel: 'Ollama Model',
       openAiCompatModelLabel: 'OpenAI-Compatible Model ID',
       temperatureLabel: (temp) => `Generation Temperature (${temp})`,
+      fileWritePolicyTitle: 'File Creation & tee Permissions (D-P10-16)',
+      fileWritePolicyHint:
+        'Deletion and overwriting stay blocked (except tee overwrite, which requires explicit confirmation). Defaults are off.',
+      fileWriteAgentGroup: 'Agent',
+      fileWritePipelineGroup: 'Pipeline',
+      agentAllowFileCreationLabel: 'Allow Agent to create new files (Review)',
+      agentAllowFileCreationDesc:
+        'Relaxes touch, single-target cp, mkdir, and >, >>, &> redirections to Review only when the destination does not exist.',
+      agentAllowTeeLabel: 'Allow Agent to write files with tee (Review)',
+      agentAllowTeeDesc:
+        'New targets require Review; -a append shows file size; overwrite requires explicit acknowledgement. Deletion and overwriting stay blocked (except tee overwrite).',
+      pipelineAllowFileCreationLabel: 'Allow Pipelines to create new files (Review)',
+      pipelineAllowFileCreationDesc:
+        'Same rule for Pipelines only. Never promoted to Safe — always requires approval.',
+      pipelineAllowTeeLabel: 'Allow Pipelines to write files with tee (Review)',
+      pipelineAllowTeeDesc:
+        'Same tee rule for Pipelines only. Never promoted to Safe — overwrite requires explicit acknowledgement.',
       terminalSectionTitle: 'Terminal Appearance',
       themeLabel: 'Colour Theme',
       neonThemesGroup: '⚡ High-Voltage Neon Themes',
@@ -2057,6 +2118,11 @@ export const translations: Record<Language, Translations> = {
         blockedNoApproveHint: 'AgentBlock (D-B4): 承認対象外のため承認ボタンは表示されません。',
         permanentBlockBadge: '恒久禁止',
         v1BlockBadge: 'v1 制限',
+        teeAppendTitle: '既存ファイルへの tee 追記',
+        teeAppendSizeLabel: (bytes) => `現在サイズ: ${bytes} bytes`,
+        teeOverwriteWarning: (paths) => `このステップは既存ファイル ${paths} を上書きします`,
+        teeOverwriteSizeLabel: (bytes) => `現在サイズ: ${bytes} bytes`,
+        teeOverwriteAckLabel: '上書きを理解した',
         stateLabels: {
           pending: '承認待ち（未実行）',
           approved_not_executed: '承認済み・未実行',
@@ -2322,6 +2388,23 @@ export const translations: Record<Language, Translations> = {
       ollamaModelLabel: '使用する Ollama モデル',
       openAiCompatModelLabel: '使用する OpenAI 互換モデル ID',
       temperatureLabel: (temp) => `生成 Temperature (${temp})`,
+      fileWritePolicyTitle: '新規ファイル作成・tee の許可（D-P10-16）',
+      fileWritePolicyHint:
+        '削除・上書きは引き続き禁止されます（tee の上書きのみ確認チェック付きで承認制）。既定はすべてオフです。',
+      fileWriteAgentGroup: 'Agent',
+      fileWritePipelineGroup: 'Pipeline',
+      agentAllowFileCreationLabel: 'エージェントによる新規ファイル作成を許可（承認制）',
+      agentAllowFileCreationDesc:
+        '宛先が存在しない場合の touch・単一宛先 cp・mkdir・リダイレクト (>, >>, &>) を承認制 (Review) へ格下げします。',
+      agentAllowTeeLabel: 'エージェントの tee によるファイル書き込みを許可（承認制）',
+      agentAllowTeeDesc:
+        '新規は通常承認、-a 追記は現在サイズ表示つき、上書きは確認チェック必須。削除・上書きは引き続き禁止されます（tee の上書きを除く）。',
+      pipelineAllowFileCreationLabel: 'パイプラインによる新規ファイル作成を許可（承認制）',
+      pipelineAllowFileCreationDesc:
+        'Pipeline 経路のみに同じルールを適用します（Safe には昇格せず常に承認制）。',
+      pipelineAllowTeeLabel: 'パイプラインの tee によるファイル書き込みを許可（承認制）',
+      pipelineAllowTeeDesc:
+        'Pipeline 経路のみに tee の同じルールを適用します（Safe には昇格せず上書きは確認チェック必須）。',
       terminalSectionTitle: 'ターミナル外観',
       themeLabel: 'カラーテーマ',
       neonThemesGroup: '⚡ 高電圧ネオン・ハデハデテーマ',

@@ -50,6 +50,10 @@ export interface AiConfig {
   custom_system_prompt?: string;
   enable_project_rules?: boolean;
   agent_reset_approvals_on_run_start?: boolean;
+  agent_allow_file_creation?: boolean;
+  agent_allow_tee?: boolean;
+  pipeline_allow_file_creation?: boolean;
+  pipeline_allow_tee?: boolean;
 }
 
 export type ShellIntegrationMode = 'auto' | 'off';
@@ -779,6 +783,20 @@ export interface AgentBlockClassification {
   summary: string;
 }
 
+export type RelaxedFileWriteKind =
+  | { kind: 'new_file' }
+  | { kind: 'new_dir' }
+  | { kind: 'tee_append_existing'; size_bytes: number }
+  | { kind: 'tee_overwrite_existing'; size_bytes: number };
+
+export interface RelaxedFileWriteTarget {
+  raw_target: string;
+  resolved_path: string;
+  kind: RelaxedFileWriteKind;
+  expected_exists: boolean;
+  is_tee_overwrite?: boolean;
+}
+
 export interface ApprovalDisplayInfo {
   approval_id: string;
   run_id: string;
@@ -795,6 +813,8 @@ export interface ApprovalDisplayInfo {
   can_execute_phase7_handoff: boolean;
   was_executed: boolean;
   expires_at_ms?: number;
+  file_write_targets?: RelaxedFileWriteTarget[];
+  requires_overwrite_ack?: boolean;
 }
 
 export interface AgentBlockedDisplayNotice {
@@ -828,6 +848,7 @@ export interface PipelineSegmentEvaluation {
   action: AgentPolicyAction;
   reason: string;
   matched_pattern?: string | null;
+  file_write_targets?: RelaxedFileWriteTarget[];
 }
 
 export interface PipelinePolicyEvaluation {
@@ -837,6 +858,7 @@ export interface PipelinePolicyEvaluation {
   composed_command: string;
   segments: PipelineSegmentEvaluation[];
   block_classification?: AgentBlockClassification | null;
+  file_write_targets?: RelaxedFileWriteTarget[];
 }
 
 export interface PipelineSafeExecuteResponse {

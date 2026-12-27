@@ -851,3 +851,54 @@ describe('SettingsModal - Watchdog ON/OFF & Auto-Analyze Toggles (Step 5.5)', ()
     expect(htmlDisabledJa).toMatch(/aria-label="Watchdog auto analyze"[^>]*disabled/);
   });
 });
+
+describe('SettingsModal - D-P10-16 File Creation & tee 4 Toggles', () => {
+  it('renders 4 independent toggles grouped under Agent and Pipeline, defaulting to unchecked', () => {
+    const html = renderToStaticMarkup(
+      <SettingsModal
+        isOpen={true}
+        onClose={() => {}}
+        config={mockConfigEn}
+        onSaveConfig={() => {}}
+      />
+    );
+    expect(html).toContain('settings-file-write-policy-section');
+    expect(html).toContain('data-testid="toggle-agent-allow-file-creation"');
+    expect(html).toContain('data-testid="toggle-agent-allow-tee"');
+    expect(html).toContain('data-testid="toggle-pipeline-allow-file-creation"');
+    expect(html).toContain('data-testid="toggle-pipeline-allow-tee"');
+    expect(html).toContain('Allow Agent to create new files (Review)');
+    expect(html).toContain('Allow Agent to write files with tee (Review)');
+    expect(html).toContain('Allow Pipelines to create new files (Review)');
+    expect(html).toContain('Allow Pipelines to write files with tee (Review)');
+    expect(html).not.toMatch(/data-testid="toggle-agent-allow-file-creation"[^>]*checked=""/);
+    expect(html).not.toMatch(/data-testid="toggle-pipeline-allow-tee"[^>]*checked=""/);
+  });
+
+  it('reflects enabled flags independently and renders Japanese labels', () => {
+    const cfg: AppConfig = {
+      ...mockConfigJa,
+      ai: {
+        ...mockConfigJa.ai,
+        agent_allow_file_creation: true,
+        agent_allow_tee: false,
+        pipeline_allow_file_creation: false,
+        pipeline_allow_tee: true,
+      },
+    };
+    const html = renderToStaticMarkup(
+      <SettingsModal
+        isOpen={true}
+        onClose={() => {}}
+        config={cfg}
+        onSaveConfig={() => {}}
+      />
+    );
+    expect(html).toContain('エージェントによる新規ファイル作成を許可（承認制）');
+    expect(html).toContain('パイプラインの tee によるファイル書き込みを許可（承認制）');
+    expect(html).toMatch(/data-testid="toggle-agent-allow-file-creation"[^>]*checked=""/);
+    expect(html).not.toMatch(/data-testid="toggle-agent-allow-tee"[^>]*checked=""/);
+    expect(html).not.toMatch(/data-testid="toggle-pipeline-allow-file-creation"[^>]*checked=""/);
+    expect(html).toMatch(/data-testid="toggle-pipeline-allow-tee"[^>]*checked=""/);
+  });
+});

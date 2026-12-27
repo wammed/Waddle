@@ -23,6 +23,7 @@ use crate::agent_review::normalization::{
 };
 use crate::command_policy::{
     parse_strict_agent_argv, AgentPolicyAction, AgentPolicyEvaluation, CommandPolicy,
+    RelaxedFileWriteKind, RelaxedFileWriteTarget,
 };
 use crate::execution_types::{CommandState, MeasurementProvenance};
 use crate::history_store::{AgentAuditEntry, HistoryStore};
@@ -227,6 +228,10 @@ pub struct ApprovalDisplayInfo {
     pub was_executed: bool,
     #[serde(default)]
     pub expires_at_ms: i64,
+    #[serde(default)]
+    pub file_write_targets: Vec<RelaxedFileWriteTarget>,
+    #[serde(default)]
+    pub requires_overwrite_ack: bool,
 }
 
 /// Deterministic error type for invalid `ApprovalRequest` construction or state transitions.
@@ -271,6 +276,14 @@ pub enum ApprovalModelError {
         reason: String,
     },
     AuditLogWriteFailed {
+        reason: String,
+    },
+    OverwriteAcknowledgementRequired {
+        approval_id: String,
+        paths: Vec<String>,
+    },
+    FileWriteStateChanged {
+        approval_id: String,
         reason: String,
     },
 }
@@ -413,6 +426,8 @@ impl ApprovalRequest {
             cwd_anchor: ctx.cwd_anchor,
             cwd: ctx.cwd.or_else(|| Some(Path::new(&params.cwd))),
             exec_config: ctx.exec_config.clone(),
+            allow_file_creation: ctx.allow_file_creation,
+            allow_tee: ctx.allow_tee,
         };
 
         let boundary_verdict = evaluate_workspace_boundary(&[], &boundary_ctx);
@@ -430,6 +445,8 @@ impl ApprovalRequest {
             cwd_anchor: pinned_cwd_anchor.as_ref(),
             cwd: boundary_ctx.cwd,
             exec_config: ctx.exec_config.clone(),
+            allow_file_creation: ctx.allow_file_creation,
+            allow_tee: ctx.allow_tee,
         };
 
         let evaluation =
@@ -570,6 +587,18 @@ impl ApprovalRequest {
         note: Option<String>,
         ctx: &AgentNormalizationContext<'_>,
     ) -> Result<ApprovalTicket, ApprovalModelError> {
+        self.approve_with_context_and_ack(now_ms, note, false, ctx)
+    }
+
+    /// Explicitly approves this single step with optional explicit acknowledgement for
+    /// `tee` overwrite targets (D-P10-16).
+    pub fn approve_with_context_and_ack(
+        &mut self,
+        now_ms: i64,
+        note: Option<String>,
+        overwrite_acknowledged: bool,
+        ctx: &AgentNormalizationContext<'_>,
+    ) -> Result<ApprovalTicket, ApprovalModelError> {
         if self.expire_if_timed_out(now_ms) {
             return Err(ApprovalModelError::RequestTimedOut {
                 approval_id: self.approval_id.clone(),
@@ -593,7 +622,7 @@ impl ApprovalRequest {
                 reason: "stored command digest mismatch".to_string(),
             });
         }
-        verify_live_policy_and_toctou_anchors(
+        let live_targets = verify_live_policy_and_toctou_anchors(
             &self.approval_id,
             &self.raw_command,
             &self.command_masked,
@@ -602,8 +631,27 @@ impl ApprovalRequest {
             self.pinned_cwd_anchor.as_ref(),
             self.boundary_verdict.as_ref(),
             self.pinned_executable_integrity.as_ref(),
+            &self.evaluation.file_write_targets,
             ctx,
         )?;
+
+        // D-P10-16: Enforce backend overwrite acknowledgement for existing-file tee overwrites.
+        let overwrite_paths: Vec<String> = self
+            .evaluation
+            .file_write_targets
+            .iter()
+            .chain(live_targets.iter())
+            .filter(|t| t.is_tee_overwrite)
+            .map(|t| t.resolved_path.display().to_string())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if !overwrite_paths.is_empty() && !overwrite_acknowledged {
+            return Err(ApprovalModelError::OverwriteAcknowledgementRequired {
+                approval_id: self.approval_id.clone(),
+                paths: overwrite_paths,
+            });
+        }
 
         self.state = ApprovalState::ApprovedNotExecuted;
         self.decided_at_ms = Some(now_ms);
@@ -731,6 +779,7 @@ impl ApprovalRequest {
             self.pinned_cwd_anchor.as_ref(),
             self.boundary_verdict.as_ref(),
             self.pinned_executable_integrity.as_ref(),
+            &self.evaluation.file_write_targets,
             ctx,
         )?;
 
@@ -777,6 +826,12 @@ impl ApprovalRequest {
             can_execute_phase7_handoff: self.state.can_consume_once(),
             was_executed: self.executed,
             expires_at_ms: self.expires_at_ms,
+            requires_overwrite_ack: self
+                .evaluation
+                .file_write_targets
+                .iter()
+                .any(|t| t.is_tee_overwrite),
+            file_write_targets: self.evaluation.file_write_targets.clone(),
         }
     }
 }
@@ -801,6 +856,87 @@ fn map_anchor_error(
     }
 }
 
+fn verify_file_write_targets_unchanged(
+    approval_id: &str,
+    prior_targets: &[RelaxedFileWriteTarget],
+    live_targets: &[RelaxedFileWriteTarget],
+) -> Result<(), ApprovalModelError> {
+    if prior_targets.is_empty() {
+        return Ok(());
+    }
+    if prior_targets.len() != live_targets.len() {
+        return Err(ApprovalModelError::FileWriteStateChanged {
+            approval_id: approval_id.to_string(),
+            reason: format!(
+                "File-write target count changed between approval ({}) and live re-evaluation ({})",
+                prior_targets.len(),
+                live_targets.len()
+            ),
+        });
+    }
+    for (prior, live) in prior_targets.iter().zip(live_targets.iter()) {
+        let same_kind = std::mem::discriminant(&prior.kind) == std::mem::discriminant(&live.kind);
+        if prior.resolved_path != live.resolved_path
+            || prior.expected_exists != live.expected_exists
+            || prior.is_tee_overwrite != live.is_tee_overwrite
+            || !same_kind
+        {
+            return Err(ApprovalModelError::FileWriteStateChanged {
+                approval_id: approval_id.to_string(),
+                reason: format!(
+                    "Destination '{}' state changed between approval ({:?}) and live re-evaluation ({:?})",
+                    prior.resolved_path.display(),
+                    prior.kind,
+                    live.kind
+                ),
+            });
+        }
+        match std::fs::symlink_metadata(&prior.resolved_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if prior.expected_exists {
+                    return Err(ApprovalModelError::FileWriteStateChanged {
+                        approval_id: approval_id.to_string(),
+                        reason: format!(
+                            "Expected existing file '{}' no longer exists",
+                            prior.resolved_path.display()
+                        ),
+                    });
+                }
+            }
+            Ok(meta) => {
+                if !prior.expected_exists {
+                    return Err(ApprovalModelError::FileWriteStateChanged {
+                        approval_id: approval_id.to_string(),
+                        reason: format!(
+                            "Expected new destination '{}' now exists (fail-closed)",
+                            prior.resolved_path.display()
+                        ),
+                    });
+                }
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return Err(ApprovalModelError::FileWriteStateChanged {
+                        approval_id: approval_id.to_string(),
+                        reason: format!(
+                            "Expected regular non-symlink file '{}' changed file type (fail-closed)",
+                            prior.resolved_path.display()
+                        ),
+                    });
+                }
+            }
+            Err(_) => {
+                return Err(ApprovalModelError::FileWriteStateChanged {
+                    approval_id: approval_id.to_string(),
+                    reason: format!(
+                        "Could not re-inspect destination '{}' (fail-closed)",
+                        prior.resolved_path.display()
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn verify_live_policy_and_toctou_anchors(
     approval_id: &str,
@@ -811,8 +947,9 @@ fn verify_live_policy_and_toctou_anchors(
     pinned_cwd_anchor: Option<&CwdAnchor>,
     prior_boundary: Option<&WorkspaceBoundaryVerdict>,
     pinned_executable_integrity: Option<&ExecutableIntegrityPin>,
+    prior_file_write_targets: &[RelaxedFileWriteTarget],
     ctx: &AgentNormalizationContext<'_>,
-) -> Result<(), ApprovalModelError> {
+) -> Result<Vec<RelaxedFileWriteTarget>, ApprovalModelError> {
     if let Some(anchor) = pinned_workspace_anchor {
         if let Err(err) = anchor.verify_unchanged() {
             return Err(map_anchor_error(approval_id, command_masked, err));
@@ -867,6 +1004,8 @@ fn verify_live_policy_and_toctou_anchors(
             .or_else(|| effective_cwd_anchor.map(|c| c.canonical_path.as_path()))
             .or_else(|| Some(Path::new(stored_cwd))),
         exec_config: ctx.exec_config.clone(),
+        allow_file_creation: ctx.allow_file_creation,
+        allow_tee: ctx.allow_tee,
     };
     let live_eval = CommandPolicy::evaluate_for_agent_with_context(raw_command, &eval_ctx);
     if live_eval.action == AgentPolicyAction::AgentBlock {
@@ -875,7 +1014,12 @@ fn verify_live_policy_and_toctou_anchors(
             reason: live_eval.reason,
         });
     }
-    Ok(())
+    verify_file_write_targets_unchanged(
+        approval_id,
+        prior_file_write_targets,
+        &live_eval.file_write_targets,
+    )?;
+    Ok(live_eval.file_write_targets)
 }
 
 /// Non-serializable Rust-internal permit produced solely when `ApprovalRegistry` consumes a
@@ -1341,6 +1485,27 @@ impl ApprovalRegistry {
         ctx: &AgentNormalizationContext<'_>,
         history_store: Option<&HistoryStore>,
     ) -> Result<ApprovalDisplayInfo, ApprovalModelError> {
+        self.approve_single_step_display_with_ack_and_audit(
+            approval_id,
+            now_ms,
+            note,
+            false,
+            ctx,
+            history_store,
+        )
+    }
+
+    /// Transactionally approves a single `Pending` step with explicit `overwrite_acknowledged`
+    /// enforcement for `tee` overwrite targets (D-P10-16).
+    pub fn approve_single_step_display_with_ack_and_audit(
+        &mut self,
+        approval_id: &str,
+        now_ms: i64,
+        note: Option<String>,
+        overwrite_acknowledged: bool,
+        ctx: &AgentNormalizationContext<'_>,
+        history_store: Option<&HistoryStore>,
+    ) -> Result<ApprovalDisplayInfo, ApprovalModelError> {
         let mut candidate = self
             .requests
             .get(approval_id)
@@ -1349,7 +1514,12 @@ impl ApprovalRegistry {
             })?
             .clone();
 
-        match candidate.approve_with_context(now_ms, note, ctx) {
+        match candidate.approve_with_context_and_ack(
+            now_ms,
+            note,
+            overwrite_acknowledged,
+            ctx,
+        ) {
             Ok(ticket) => {
                 if let Some(store) = history_store {
                     let entry = build_masked_audit_entry(
@@ -1631,6 +1801,36 @@ impl ApprovalRegistry {
                 }
                 self.requests.insert(approval_id.to_string(), candidate);
                 self.issued_tickets.remove(approval_id);
+                Err(err)
+            }
+            Err(err @ ApprovalModelError::BlockedPolicyCannotBeApproved { .. })
+            | Err(err @ ApprovalModelError::FileWriteStateChanged { .. })
+            | Err(err @ ApprovalModelError::NormalizationIntegrityViolation { .. }) => {
+                if let Some(store) = history_store {
+                    let reason = match &err {
+                        ApprovalModelError::BlockedPolicyCannotBeApproved { reason, .. } => {
+                            reason.as_str()
+                        }
+                        ApprovalModelError::FileWriteStateChanged { reason, .. } => reason.as_str(),
+                        ApprovalModelError::NormalizationIntegrityViolation { reason, .. } => {
+                            reason.as_str()
+                        }
+                        _ => "Ticket consumption rejected by live re-evaluation",
+                    };
+                    let entry = build_masked_audit_entry(
+                        "aud_blk",
+                        &candidate.run_id,
+                        candidate.step_index,
+                        &candidate.raw_command,
+                        AgentPolicyAction::AgentBlock,
+                        reason,
+                        AuditApprovalVocabulary::Blocked,
+                        now_ms,
+                    );
+                    if let Err(audit_err) = store.insert_audit_entry(&entry) {
+                        return Err(ApprovalModelError::AuditLogWriteFailed { reason: audit_err });
+                    }
+                }
                 Err(err)
             }
             Err(err) => Err(err),
@@ -2150,6 +2350,54 @@ pub fn assess_command_side_effects(
     let mut may_modify_workspace = false;
     let mut may_access_network = false;
     let mut may_spawn_external_process = false;
+
+    if !evaluation.file_write_targets.is_empty() {
+        push_unique_cat(&mut categories, SideEffectCategory::FileMutation);
+        may_modify_workspace = true;
+        for target in &evaluation.file_write_targets {
+            match target.kind {
+                RelaxedFileWriteKind::NewFile => {
+                    let msg = format!("新規ファイル作成（宛先は存在しない）: {}", target.resolved_path.display());
+                    warnings.push(msg);
+                    artifact_destinations.push(target.resolved_path.display().to_string());
+                }
+                RelaxedFileWriteKind::NewDir => {
+                    let msg = format!(
+                        "新規ディレクトリ作成（宛先は存在しない）: {}",
+                        target.resolved_path.display()
+                    );
+                    warnings.push(msg);
+                    artifact_destinations.push(target.resolved_path.display().to_string());
+                }
+                RelaxedFileWriteKind::TeeAppendExisting { size_bytes } => {
+                    let msg = format!(
+                        "tee 追記: {}（現在サイズ: {} bytes）",
+                        target.resolved_path.display(),
+                        size_bytes
+                    );
+                    warnings.push(msg);
+                    artifact_destinations.push(format!(
+                        "{} (append, {} bytes)",
+                        target.resolved_path.display(),
+                        size_bytes
+                    ));
+                }
+                RelaxedFileWriteKind::TeeOverwriteExisting { size_bytes } => {
+                    let msg = format!(
+                        "tee 上書き: {}（現在サイズ: {} bytes。承認には上書き確認チェックが必要です）",
+                        target.resolved_path.display(),
+                        size_bytes
+                    );
+                    warnings.push(msg);
+                    artifact_destinations.push(format!(
+                        "{} (overwrite, {} bytes)",
+                        target.resolved_path.display(),
+                        size_bytes
+                    ));
+                }
+            }
+        }
+    }
 
     if lower.contains('>') || lower.contains("tee ") {
         push_unique_cat(&mut categories, SideEffectCategory::FileMutation);
@@ -3623,5 +3871,275 @@ mod tests {
             .query_audit_entries(Some("run_old_exp"), Some(10))
             .unwrap();
         assert!(exp_audit.iter().any(|e| e.approval_status == "timeout"));
+    }
+
+    #[test]
+    fn db4_relaxation_revalidation_and_overwrite_ack() {
+        let dir = std::env::temp_dir().join(format!(
+            "waddle_db4_apr_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let existing = dir.join("existing.txt");
+        std::fs::write(&existing, b"abcdef").unwrap(); // 6 bytes
+        let new_target = dir.join("created_later.txt");
+        let tee_new_target = dir.join("tee_later.txt");
+
+        let db_path = dir.join("audit.db");
+        let store = HistoryStore::open_at(db_path).unwrap();
+        let ctx_create =
+            AgentNormalizationContext::with_workspace_and_cwd_paths(Some(&dir), Some(&dir), false)
+                .with_file_write_policy(true, false);
+        let ctx_tee =
+            AgentNormalizationContext::with_workspace_and_cwd_paths(Some(&dir), Some(&dir), false)
+                .with_file_write_policy(false, true);
+        let ctx_off =
+            AgentNormalizationContext::with_workspace_and_cwd_paths(Some(&dir), Some(&dir), false);
+
+        let mut reg = ApprovalRegistry::new();
+        let t0 = 1_766_000_000_000;
+        let mk = |id: &str, run_id: &str, cmd: &str| ApprovalRequestParams {
+            approval_id: id.to_string(),
+            run_id: run_id.to_string(),
+            step_index: 1,
+            session_id: "sess_db4".to_string(),
+            pane_id: None,
+            workspace_root: Some(dir.to_string_lossy().to_string()),
+            cwd: dir.to_string_lossy().to_string(),
+            raw_command: cmd.to_string(),
+            created_at_ms: t0,
+            timeout_ms: Some(60_000),
+        };
+
+        // 1. touch new file -> approve -> destination appears -> consume rejected + audited as blocked
+        let res_touch = reg
+            .submit_step_command_with_audit(
+                mk("apr_touch", "run_db4_1", "touch created_later.txt"),
+                &ctx_create,
+                Some(&store),
+            )
+            .unwrap();
+        assert!(matches!(res_touch, AgentApprovalSubmitResult::Pending { .. }));
+        reg.approve_single_step_display_with_ack_and_audit(
+            "apr_touch",
+            t0 + 10,
+            None,
+            false,
+            &ctx_create,
+            Some(&store),
+        )
+        .unwrap();
+        std::fs::write(&new_target, b"appeared").unwrap();
+        let err = reg
+            .consume_issued_ticket_for_phase7_with_audit(
+                "apr_touch",
+                "run_db4_1",
+                1,
+                "touch created_later.txt",
+                t0 + 20,
+                &ctx_create,
+                Some(&store),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ApprovalModelError::BlockedPolicyCannotBeApproved { .. }
+                    | ApprovalModelError::FileWriteStateChanged { .. }
+                    | ApprovalModelError::NormalizationIntegrityViolation { .. }
+            ),
+            "unexpected error for touch destination race: {:?}",
+            err
+        );
+        let audit_1 = store.query_audit_entries(Some("run_db4_1"), Some(10)).unwrap();
+        assert!(audit_1.iter().any(|e| e.approval_status == "blocked"));
+
+        // 2. tee new file -> approve -> file appears (still Review as overwrite!) -> consume MUST reject
+        reg.submit_step_command_with_audit(
+            mk("apr_tee_new", "run_db4_2", "tee tee_later.txt"),
+            &ctx_tee,
+            Some(&store),
+        )
+        .unwrap();
+        reg.approve_single_step_display_with_ack_and_audit(
+            "apr_tee_new",
+            t0 + 10,
+            None,
+            false,
+            &ctx_tee,
+            Some(&store),
+        )
+        .unwrap();
+        std::fs::write(&tee_new_target, b"raced").unwrap();
+        let tee_race_err = reg
+            .consume_issued_ticket_for_phase7_with_audit(
+                "apr_tee_new",
+                "run_db4_2",
+                1,
+                "tee tee_later.txt",
+                t0 + 20,
+                &ctx_tee,
+                Some(&store),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                tee_race_err,
+                ApprovalModelError::FileWriteStateChanged { .. }
+                    | ApprovalModelError::NormalizationIntegrityViolation { .. }
+            ),
+            "unexpected error for tee new destination race: {:?}",
+            tee_race_err
+        );
+        let audit_2 = store.query_audit_entries(Some("run_db4_2"), Some(10)).unwrap();
+        assert!(audit_2.iter().any(|e| e.approval_status == "blocked"));
+
+        // 3. Flag flipped OFF after submit -> approve rejected
+        reg.submit_step_command_with_audit(
+            mk("apr_flag_off", "run_db4_3", "touch never_created.txt"),
+            &ctx_create,
+            Some(&store),
+        )
+        .unwrap();
+        let off_err = reg
+            .approve_single_step_display_with_ack_and_audit(
+                "apr_flag_off",
+                t0 + 10,
+                None,
+                false,
+                &ctx_off,
+                Some(&store),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            off_err,
+            ApprovalModelError::BlockedPolicyCannotBeApproved { .. }
+        ));
+
+        // 4. Flag flipped OFF after approve -> consume rejected
+        reg.approve_single_step_display_with_ack_and_audit(
+            "apr_flag_off",
+            t0 + 11,
+            None,
+            false,
+            &ctx_create,
+            Some(&store),
+        )
+        .unwrap();
+        let consume_off_err = reg
+            .consume_issued_ticket_for_phase7_with_audit(
+                "apr_flag_off",
+                "run_db4_3",
+                1,
+                "touch never_created.txt",
+                t0 + 20,
+                &ctx_off,
+                Some(&store),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            consume_off_err,
+            ApprovalModelError::BlockedPolicyCannotBeApproved { .. }
+        ));
+
+        // 5. tee overwrite requires overwrite_acknowledged = true
+        let ov_sub = reg
+            .submit_step_command_with_audit(
+                mk("apr_tee_ov", "run_db4_4", "tee existing.txt"),
+                &ctx_tee,
+                Some(&store),
+            )
+            .unwrap();
+        if let AgentApprovalSubmitResult::Pending { display } = ov_sub {
+            assert!(display.requires_overwrite_ack);
+        } else {
+            panic!("expected pending overwrite display");
+        }
+        let no_ack = reg
+            .approve_single_step_display_with_ack_and_audit(
+                "apr_tee_ov",
+                t0 + 10,
+                None,
+                false,
+                &ctx_tee,
+                Some(&store),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            no_ack,
+            ApprovalModelError::OverwriteAcknowledgementRequired { .. }
+        ));
+        let ok_ack = reg
+            .approve_single_step_display_with_ack_and_audit(
+                "apr_tee_ov",
+                t0 + 12,
+                None,
+                true,
+                &ctx_tee,
+                Some(&store),
+            )
+            .unwrap();
+        assert_eq!(ok_ack.state, ApprovalState::ApprovedNotExecuted);
+
+        // 6. tee append includes size and does not require overwrite ack
+        let app_sub = reg
+            .submit_step_command_with_audit(
+                mk("apr_tee_app", "run_db4_5", "tee -a existing.txt"),
+                &ctx_tee,
+                Some(&store),
+            )
+            .unwrap();
+        if let AgentApprovalSubmitResult::Pending { display } = app_sub {
+            assert!(!display.requires_overwrite_ack);
+            assert!(display.policy_reason.contains("6 bytes"));
+            assert_eq!(
+                display.file_write_targets[0].existing_size_bytes(),
+                Some(6)
+            );
+        } else {
+            panic!("expected pending append display");
+        }
+        let ok_app = reg
+            .approve_single_step_display_with_ack_and_audit(
+                "apr_tee_app",
+                t0 + 12,
+                None,
+                false,
+                &ctx_tee,
+                Some(&store),
+            )
+            .unwrap();
+        assert_eq!(ok_app.state, ApprovalState::ApprovedNotExecuted);
+
+        // 7. Existing tee append target deleted after approval -> consume rejected & audited
+        std::fs::remove_file(&existing).unwrap();
+        let del_err = reg
+            .consume_issued_ticket_for_phase7_with_audit(
+                "apr_tee_app",
+                "run_db4_5",
+                1,
+                "tee -a existing.txt",
+                t0 + 20,
+                &ctx_tee,
+                Some(&store),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                del_err,
+                ApprovalModelError::FileWriteStateChanged { .. }
+                    | ApprovalModelError::NormalizationIntegrityViolation { .. }
+            ),
+            "unexpected error when existing tee target disappeared: {:?}",
+            del_err
+        );
+        let audit_5 = store.query_audit_entries(Some("run_db4_5"), Some(10)).unwrap();
+        assert!(audit_5.iter().any(|e| e.approval_status == "blocked"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

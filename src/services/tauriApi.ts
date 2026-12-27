@@ -1053,6 +1053,7 @@ export const TauriApi = {
     approvalId: string;
     note?: string | null;
     workspaceRoot?: string | null;
+    overwriteAcknowledged?: boolean;
   }): Promise<ApprovalDisplayInfo> {
     if (!isTauri()) {
       throw new Error('Step 6.1 approval IPC requires Tauri backend runtime');
@@ -1061,6 +1062,7 @@ export const TauriApi = {
       approvalId: params.approvalId,
       note: params.note ?? null,
       workspaceRoot: params.workspaceRoot ?? null,
+      ...(params.overwriteAcknowledged ? { overwriteAcknowledged: true } : {}),
     });
   },
 

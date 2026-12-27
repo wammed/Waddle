@@ -45,6 +45,10 @@ const DEFAULT_CONFIG: AppConfig = {
     openai_compat_model: '',
     temperature: 0.2,
     agent_reset_approvals_on_run_start: true,
+    agent_allow_file_creation: false,
+    agent_allow_tee: false,
+    pipeline_allow_file_creation: false,
+    pipeline_allow_tee: false,
   },
   terminal: {
     font_family: "'JetBrainsMono Nerd Font', 'JetBrains Mono', 'Symbols Nerd Font Mono', monospace",
