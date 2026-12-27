@@ -783,10 +783,7 @@ async fn agent_create_approval_request(
         Some(cwd_path),
         false,
     )
-    .with_file_write_policy(
-        cfg.ai.agent_allow_file_creation,
-        cfg.ai.agent_allow_tee,
-    )
+    .with_file_write_policy(cfg.ai.agent_allow_file_creation, cfg.ai.agent_allow_tee)
     .with_home_dir(dirs::home_dir());
     let mut registry = state.approval_registry.lock().await;
     registry
@@ -2420,7 +2417,10 @@ mod step9_4_pipeline_tests {
         assert!(ws.0.join("created_by_pipe.txt").exists());
 
         // 3. Pipeline tee ON: overwrite rejects approval without ack, append includes size
-        let ov_segs = vec!["echo overwritten".to_string(), "tee existing.txt".to_string()];
+        let ov_segs = vec![
+            "echo overwritten".to_string(),
+            "tee existing.txt".to_string(),
+        ];
         let sub_ov = pipeline_submit_approval_impl_with_policy(
             &pty,
             &registry,

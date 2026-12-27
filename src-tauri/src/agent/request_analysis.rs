@@ -396,9 +396,7 @@ pub async fn analyze_request(
         .extracted_entities
         .target_commands
         .iter()
-        .map(|cmd| {
-            crate::agent::types::evaluate_phase4_command_gate_with_context(cmd, &norm_ctx)
-        })
+        .map(|cmd| crate::agent::types::evaluate_phase4_command_gate_with_context(cmd, &norm_ctx))
         .collect();
 
     Ok(RequestAnalysisResult {

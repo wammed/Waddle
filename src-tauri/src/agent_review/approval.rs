@@ -1517,12 +1517,7 @@ impl ApprovalRegistry {
             })?
             .clone();
 
-        match candidate.approve_with_context_and_ack(
-            now_ms,
-            note,
-            overwrite_acknowledged,
-            ctx,
-        ) {
+        match candidate.approve_with_context_and_ack(now_ms, note, overwrite_acknowledged, ctx) {
             Ok(ticket) => {
                 if let Some(store) = history_store {
                     let entry = build_masked_audit_entry(
@@ -2360,7 +2355,10 @@ pub fn assess_command_side_effects(
         for target in &evaluation.file_write_targets {
             match target.kind {
                 RelaxedFileWriteKind::NewFile => {
-                    let msg = format!("新規ファイル作成（宛先は存在しない）: {}", target.resolved_path.display());
+                    let msg = format!(
+                        "新規ファイル作成（宛先は存在しない）: {}",
+                        target.resolved_path.display()
+                    );
                     warnings.push(msg);
                     artifact_destinations.push(target.resolved_path.display().to_string());
                 }
@@ -3926,7 +3924,10 @@ mod tests {
                 Some(&store),
             )
             .unwrap();
-        assert!(matches!(res_touch, AgentApprovalSubmitResult::Pending { .. }));
+        assert!(matches!(
+            res_touch,
+            AgentApprovalSubmitResult::Pending { .. }
+        ));
         reg.approve_single_step_display_with_ack_and_audit(
             "apr_touch",
             t0 + 10,
@@ -3958,7 +3959,9 @@ mod tests {
             "unexpected error for touch destination race: {:?}",
             err
         );
-        let audit_1 = store.query_audit_entries(Some("run_db4_1"), Some(10)).unwrap();
+        let audit_1 = store
+            .query_audit_entries(Some("run_db4_1"), Some(10))
+            .unwrap();
         assert!(audit_1.iter().any(|e| e.approval_status == "blocked"));
 
         // 2. tee new file -> approve -> file appears (still Review as overwrite!) -> consume MUST reject
@@ -3998,7 +4001,9 @@ mod tests {
             "unexpected error for tee new destination race: {:?}",
             tee_race_err
         );
-        let audit_2 = store.query_audit_entries(Some("run_db4_2"), Some(10)).unwrap();
+        let audit_2 = store
+            .query_audit_entries(Some("run_db4_2"), Some(10))
+            .unwrap();
         assert!(audit_2.iter().any(|e| e.approval_status == "blocked"));
 
         // 3. Flag flipped OFF after submit -> approve rejected
@@ -4099,10 +4104,7 @@ mod tests {
         if let AgentApprovalSubmitResult::Pending { display } = app_sub {
             assert!(!display.requires_overwrite_ack);
             assert!(display.policy_reason.contains("6 bytes"));
-            assert_eq!(
-                display.file_write_targets[0].existing_size_bytes(),
-                Some(6)
-            );
+            assert_eq!(display.file_write_targets[0].existing_size_bytes(), Some(6));
         } else {
             panic!("expected pending append display");
         }
@@ -4140,7 +4142,9 @@ mod tests {
             "unexpected error when existing tee target disappeared: {:?}",
             del_err
         );
-        let audit_5 = store.query_audit_entries(Some("run_db4_5"), Some(10)).unwrap();
+        let audit_5 = store
+            .query_audit_entries(Some("run_db4_5"), Some(10))
+            .unwrap();
         assert!(audit_5.iter().any(|e| e.approval_status == "blocked"));
 
         let _ = std::fs::remove_dir_all(&dir);

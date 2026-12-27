@@ -1679,7 +1679,15 @@ fn scan_agent_syntax_with_redirections(
                 let mut started = false;
                 while let Some(&nc) = chars.peek() {
                     if !t_single && !t_double {
-                        if nc == ' ' || nc == '|' || nc == '&' || nc == ';' || nc == '<' || nc == '>' || nc == '(' || nc == ')' {
+                        if nc == ' '
+                            || nc == '|'
+                            || nc == '&'
+                            || nc == ';'
+                            || nc == '<'
+                            || nc == '>'
+                            || nc == '('
+                            || nc == ')'
+                        {
                             if !started && nc == '&' {
                                 return Err(Box::new(agent_block(
                                     "File descriptor duplication redirection is forbidden under AgentBlock (D-B4)",
@@ -1991,10 +1999,7 @@ fn relax_new_file_cmd(
             }]))
         }
         "cp" => {
-            if args.len() != 2
-                || args[0].text.starts_with('-')
-                || args[1].text.starts_with('-')
-            {
+            if args.len() != 2 || args[0].text.starts_with('-') || args[1].text.starts_with('-') {
                 return Err(agent_block(
                     "Only plain two-operand 'cp <src> <dst>' (no recursive/option flags) is eligible for relaxation (D-B4)",
                     "file_mutation",
@@ -2305,7 +2310,9 @@ fn check_segment_tokens_agent_block(tokens: &[String], depth: u8) -> Option<Agen
     check_segment_tokens_agent_block_single_level(tokens)
 }
 
-fn check_segment_tokens_agent_block_single_level(tokens: &[String]) -> Option<AgentPolicyEvaluation> {
+fn check_segment_tokens_agent_block_single_level(
+    tokens: &[String],
+) -> Option<AgentPolicyEvaluation> {
     let (exec_base, args) = segment_exec_base_and_args(tokens)?;
 
     const INTERACTIVE_CMDS: &[&str] = &[
@@ -4957,7 +4964,8 @@ mod tests {
                 .with_file_write_policy(true, true);
 
         // 1. touch ~/new.txt -> Review with expanded absolute resolved_path
-        let touch_new = CommandPolicy::evaluate_for_agent_with_context("touch ~/new.txt", &ctx_create);
+        let touch_new =
+            CommandPolicy::evaluate_for_agent_with_context("touch ~/new.txt", &ctx_create);
         assert_eq!(touch_new.action, AgentPolicyAction::AgentReview);
         assert_eq!(
             touch_new.file_write_targets[0].resolved_path,
