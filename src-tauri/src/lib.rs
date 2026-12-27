@@ -1137,6 +1137,7 @@ async fn resolve_pipeline_live_cwd(pty: &PtyManager, session_id: &str) -> Result
     Ok(cwd)
 }
 
+#[cfg(test)]
 pub(crate) async fn pipeline_evaluate_impl(
     pty: &PtyManager,
     session_id: &str,
@@ -1164,6 +1165,7 @@ pub(crate) async fn pipeline_evaluate_impl_with_policy(
     CommandPolicy::evaluate_pipeline_policy(segments, &ctx)
 }
 
+#[cfg(test)]
 pub(crate) async fn pipeline_execute_safe_impl(
     pty: &PtyManager,
     supervisor: &agent::ProcessSupervisor,
@@ -1252,6 +1254,7 @@ pub(crate) async fn pipeline_execute_safe_impl_with_policy(
     })
 }
 
+#[cfg(test)]
 pub(crate) async fn pipeline_submit_approval_impl(
     pty: &PtyManager,
     approval_registry: &tokio::sync::Mutex<ApprovalRegistry>,
@@ -1357,6 +1360,7 @@ pub(crate) struct PipelineApprovedExecParams<'a> {
     pub now_ms: i64,
 }
 
+#[cfg(test)]
 pub(crate) async fn pipeline_execute_approved_impl(
     pty: &PtyManager,
     supervisor: &agent::ProcessSupervisor,

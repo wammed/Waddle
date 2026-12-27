@@ -783,7 +783,7 @@ impl CommandPolicy {
                         relaxed_targets.extend(seg_targets);
                         saw_tee_relax |= seg_saw_tee;
                     }
-                    Err(block_eval) => return block_eval,
+                    Err(block_eval) => return *block_eval,
                 }
             } else if let Some(block_eval) = check_segment_agent_block(check_seg) {
                 return block_eval;
@@ -1279,10 +1279,8 @@ fn lexical_normalize_path(path: &Path) -> PathBuf {
             Component::RootDir => out.push(comp.as_os_str()),
             Component::CurDir => {}
             Component::ParentDir => {
-                if !out.pop() {
-                    if !path.is_absolute() {
-                        out.push(comp.as_os_str());
-                    }
+                if !out.pop() && !path.is_absolute() {
+                    out.push(comp.as_os_str());
                 }
             }
             Component::Normal(c) => out.push(c),
@@ -1305,34 +1303,34 @@ fn resolve_and_check_d_p0_08_target(
     tilde_prefix: bool,
     ctx: &AgentNormalizationContext<'_>,
     block_pattern: &str,
-) -> Result<PathBuf, AgentPolicyEvaluation> {
+) -> Result<PathBuf, Box<AgentPolicyEvaluation>> {
     if raw_target.is_empty() {
-        return Err(agent_block(
+        return Err(Box::new(agent_block(
             "Empty file destination cannot be relaxed under D-B4",
             block_pattern,
-        ));
+        )));
     }
     if unresolvable_meta {
-        return Err(agent_block(
+        return Err(Box::new(agent_block(
             &format!(
                 "Dynamic/unresolvable file destination '{}' cannot be relaxed under D-B4",
                 raw_target
             ),
             block_pattern,
-        ));
+        )));
     }
     // D-P10-17: Expand unquoted leading `~/` (and bare `~`) strictly via ctx.home_dir.
     // Reject `~user/` and quoted leading `~` (e.g. "~/x") as non-relaxable.
     let expanded_buf: PathBuf;
     let candidate = if tilde_prefix {
         let Some(home) = ctx.home_dir.as_deref() else {
-            return Err(agent_block(
+            return Err(Box::new(agent_block(
                 &format!(
                     "Home directory is unavailable to expand '{}' (fail-closed, D-P10-17)",
                     raw_target
                 ),
                 block_pattern,
-            ));
+            )));
         };
         if raw_target == "~" {
             expanded_buf = home.to_path_buf();
@@ -1341,22 +1339,22 @@ fn resolve_and_check_d_p0_08_target(
             expanded_buf = home.join(rest);
             expanded_buf.as_path()
         } else {
-            return Err(agent_block(
+            return Err(Box::new(agent_block(
                 &format!(
                     "Unsupported tilde destination '{}' (only '~/' is eligible under D-P10-17)",
                     raw_target
                 ),
                 block_pattern,
-            ));
+            )));
         }
     } else if raw_target.starts_with('~') {
-        return Err(agent_block(
+        return Err(Box::new(agent_block(
             &format!(
                 "Quoted tilde destination '{}' is not expanded and cannot be relaxed (D-P10-17)",
                 raw_target
             ),
             block_pattern,
-        ));
+        )));
     } else {
         Path::new(raw_target)
     };
@@ -1365,13 +1363,13 @@ fn resolve_and_check_d_p0_08_target(
     } else if let Some(base) = ctx.cwd.or(ctx.workspace_root) {
         lexical_normalize_path(&base.join(candidate))
     } else {
-        return Err(agent_block(
+        return Err(Box::new(agent_block(
             &format!(
                 "Relative file destination '{}' cannot be resolved without cwd",
                 raw_target
             ),
             block_pattern,
-        ));
+        )));
     };
 
     let resolved_str = resolved.to_string_lossy().into_owned();
@@ -1379,7 +1377,7 @@ fn resolve_and_check_d_p0_08_target(
         check_lexical_d_p0_08_block_targets([raw_target, resolved_str.as_str()])
     {
         let (_, reason, pattern) = path_block.into_action_reason_pattern();
-        return Err(agent_block(&reason, pattern));
+        return Err(Box::new(agent_block(&reason, pattern)));
     }
 
     // Check canonicalized deepest existing ancestor so symlinked parents targeting virtual FS
@@ -1390,31 +1388,31 @@ fn resolve_and_check_d_p0_08_target(
             if let Ok(canon) = std::fs::canonicalize(dir) {
                 let canon_str = canon.to_string_lossy();
                 if is_virtual_fs_path(&canon) {
-                    return Err(agent_block(
+                    return Err(Box::new(agent_block(
                         &format!(
                             "Destination '{}' resolves under virtual filesystem '{}' (AgentBlock, D-P0-08)",
                             raw_target, canon_str
                         ),
                         "virtual_fs_target",
-                    ));
+                    )));
                 }
                 if let Some(kind) = matches_sensitive_credential_path(&canon_str) {
-                    return Err(agent_block(
+                    return Err(Box::new(agent_block(
                         &format!(
                             "Destination '{}' resolves under sensitive credential path '{}' ({}) (AgentBlock, D-P0-08)",
                             raw_target, canon_str, kind
                         ),
                         "sensitive_credential_target",
-                    ));
+                    )));
                 }
             } else if meta.file_type().is_symlink() {
-                return Err(agent_block(
+                return Err(Box::new(agent_block(
                     &format!(
                         "Destination '{}' traverses an unresolvable symlink parent (D-P0-08)",
                         raw_target
                     ),
                     block_pattern,
-                ));
+                )));
             }
             break;
         }
@@ -1429,15 +1427,15 @@ fn check_new_target_not_exists(
     resolved: &Path,
     is_mkdir_p: bool,
     block_pattern: &str,
-) -> Result<(), AgentPolicyEvaluation> {
+) -> Result<(), Box<AgentPolicyEvaluation>> {
     match std::fs::symlink_metadata(resolved) {
-        Ok(_) => Err(agent_block(
+        Ok(_) => Err(Box::new(agent_block(
             &format!(
                 "Destination '{}' already exists (including symlink); only new creation is allowed (D-B4)",
                 raw_target
             ),
             block_pattern,
-        )),
+        ))),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             if is_mkdir_p {
                 // Verify every existing ancestor component along the path is a real non-symlink dir.
@@ -1449,47 +1447,47 @@ fn check_new_target_not_exists(
                     }
                     match std::fs::symlink_metadata(&cur) {
                         Ok(meta) if meta.file_type().is_symlink() => {
-                            return Err(agent_block(
+                            return Err(Box::new(agent_block(
                                 &format!(
                                     "mkdir -p destination '{}' traverses symlink '{}'; blocked (D-P0-08/D-B4)",
                                     raw_target,
                                     cur.display()
                                 ),
                                 block_pattern,
-                            ));
+                            )));
                         }
                         Ok(meta) if !meta.file_type().is_dir() => {
-                            return Err(agent_block(
+                            return Err(Box::new(agent_block(
                                 &format!(
                                     "mkdir -p ancestor '{}' is not a directory; blocked (D-B4)",
                                     cur.display()
                                 ),
                                 block_pattern,
-                            ));
+                            )));
                         }
                         Ok(_) => continue,
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
                         Err(_) => {
-                            return Err(agent_block(
+                            return Err(Box::new(agent_block(
                                 &format!(
                                     "mkdir -p ancestor '{}' could not be inspected; blocked (fail-closed)",
                                     cur.display()
                                 ),
                                 block_pattern,
-                            ));
+                            )));
                         }
                     }
                 }
             }
             Ok(())
         }
-        Err(_) => Err(agent_block(
+        Err(_) => Err(Box::new(agent_block(
             &format!(
                 "Destination '{}' could not be inspected (fail-closed)",
                 raw_target
             ),
             block_pattern,
-        )),
+        ))),
     }
 }
 
@@ -1678,24 +1676,24 @@ fn scan_agent_syntax_with_redirections(
                 let mut t_double = false;
                 let mut started = false;
                 while let Some(&nc) = chars.peek() {
-                    if !t_single && !t_double {
-                        if nc == ' '
+                    if !t_single
+                        && !t_double
+                        && (nc == ' '
                             || nc == '|'
                             || nc == '&'
                             || nc == ';'
                             || nc == '<'
                             || nc == '>'
                             || nc == '('
-                            || nc == ')'
-                        {
-                            if !started && nc == '&' {
-                                return Err(Box::new(agent_block(
-                                    "File descriptor duplication redirection is forbidden under AgentBlock (D-B4)",
-                                    "file_redirection",
-                                )));
-                            }
-                            break;
+                            || nc == ')')
+                    {
+                        if !started && nc == '&' {
+                            return Err(Box::new(agent_block(
+                                "File descriptor duplication redirection is forbidden under AgentBlock (D-B4)",
+                                "file_redirection",
+                            )));
                         }
+                        break;
                     }
                     started = true;
                     chars.next();
@@ -1746,10 +1744,8 @@ fn scan_agent_syntax_with_redirections(
                     tilde_prefix,
                     ctx,
                     "file_redirection",
-                )
-                .map_err(Box::new)?;
-                check_new_target_not_exists(&raw_target, &resolved, false, "file_redirection")
-                    .map_err(Box::new)?;
+                )?;
+                check_new_target_not_exists(&raw_target, &resolved, false, "file_redirection")?;
 
                 targets.push(RelaxedFileWriteTarget {
                     raw_target,
@@ -1961,7 +1957,7 @@ fn check_segment_agent_block(segment: &str) -> Option<AgentPolicyEvaluation> {
 fn check_segment_agent_block_with_policy(
     segment: &str,
     ctx: &AgentNormalizationContext<'_>,
-) -> Result<(Vec<RelaxedFileWriteTarget>, bool), AgentPolicyEvaluation> {
+) -> Result<(Vec<RelaxedFileWriteTarget>, bool), Box<AgentPolicyEvaluation>> {
     let meta_tokens = extract_tokens_with_quote_meta(segment);
     check_segment_tokens_agent_block_with_policy(&meta_tokens, 0, ctx)
 }
@@ -1970,17 +1966,17 @@ fn relax_new_file_cmd(
     exec_base: &str,
     args: &[LooseTokenMeta],
     ctx: &AgentNormalizationContext<'_>,
-) -> Result<Option<Vec<RelaxedFileWriteTarget>>, AgentPolicyEvaluation> {
+) -> Result<Option<Vec<RelaxedFileWriteTarget>>, Box<AgentPolicyEvaluation>> {
     if !ctx.allow_file_creation {
         return Ok(None);
     }
     match exec_base {
         "touch" => {
             if args.len() != 1 || args[0].text.starts_with('-') {
-                return Err(agent_block(
+                return Err(Box::new(agent_block(
                     "Only plain single-target 'touch <path>' is eligible for relaxation (D-B4)",
                     "file_mutation",
-                ));
+                )));
             }
             let resolved = resolve_and_check_d_p0_08_target(
                 &args[0].text,
@@ -2000,10 +1996,10 @@ fn relax_new_file_cmd(
         }
         "cp" => {
             if args.len() != 2 || args[0].text.starts_with('-') || args[1].text.starts_with('-') {
-                return Err(agent_block(
+                return Err(Box::new(agent_block(
                     "Only plain two-operand 'cp <src> <dst>' (no recursive/option flags) is eligible for relaxation (D-B4)",
                     "file_mutation",
-                ));
+                )));
             }
             let resolved = resolve_and_check_d_p0_08_target(
                 &args[1].text,
@@ -2030,10 +2026,10 @@ fn relax_new_file_cmd(
             {
                 (true, &args[1])
             } else {
-                return Err(agent_block(
+                return Err(Box::new(agent_block(
                     "Only single-target 'mkdir <path>' or 'mkdir -p <path>' is eligible for relaxation (D-B4)",
                     "file_mutation",
-                ));
+                )));
             };
             let resolved = resolve_and_check_d_p0_08_target(
                 &target.text,
@@ -2058,12 +2054,12 @@ fn relax_new_file_cmd(
 fn relax_tee_cmd(
     args: &[LooseTokenMeta],
     ctx: &AgentNormalizationContext<'_>,
-) -> Result<Vec<RelaxedFileWriteTarget>, AgentPolicyEvaluation> {
+) -> Result<Vec<RelaxedFileWriteTarget>, Box<AgentPolicyEvaluation>> {
     if !ctx.allow_tee {
-        return Err(agent_block(
+        return Err(Box::new(agent_block(
             "File creation/modification/deletion via 'tee' is forbidden in v1 (D-B4)",
             "file_mutation",
-        ));
+        )));
     }
 
     let mut append = false;
@@ -2079,22 +2075,22 @@ fn relax_tee_cmd(
                 append = true;
                 continue;
             }
-            return Err(agent_block(
+            return Err(Box::new(agent_block(
                 &format!(
                     "Unsupported tee option '{}'; only '-a'/'--append' is eligible for relaxation (D-P10-16)",
                     arg.text
                 ),
                 "file_mutation",
-            ));
+            )));
         }
         operands.push(arg);
     }
 
     if operands.is_empty() {
-        return Err(agent_block(
+        return Err(Box::new(agent_block(
             "File creation/modification/deletion via 'tee' without destination operand is blocked (D-B4)",
             "file_mutation",
-        ));
+        )));
     }
 
     let mut targets = Vec::with_capacity(operands.len());
@@ -2117,22 +2113,22 @@ fn relax_tee_cmd(
                 });
             }
             Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(agent_block(
+                return Err(Box::new(agent_block(
                     &format!(
                         "tee destination '{}' is a symlink and cannot be relaxed (D-P0-08/D-P10-16)",
                         op.text
                     ),
                     "file_mutation",
-                ));
+                )));
             }
             Ok(meta) if !meta.file_type().is_file() => {
-                return Err(agent_block(
+                return Err(Box::new(agent_block(
                     &format!(
                         "tee destination '{}' is not a regular file and cannot be relaxed (D-P10-16)",
                         op.text
                     ),
                     "file_mutation",
-                ));
+                )));
             }
             Ok(meta) if append => {
                 targets.push(RelaxedFileWriteTarget {
@@ -2157,13 +2153,13 @@ fn relax_tee_cmd(
                 });
             }
             Err(_) => {
-                return Err(agent_block(
+                return Err(Box::new(agent_block(
                     &format!(
                         "tee destination '{}' could not be inspected (fail-closed)",
                         op.text
                     ),
                     "file_mutation",
-                ));
+                )));
             }
         }
     }
@@ -2174,7 +2170,7 @@ fn check_segment_tokens_agent_block_with_policy(
     meta_tokens: &[LooseTokenMeta],
     depth: u8,
     ctx: &AgentNormalizationContext<'_>,
-) -> Result<(Vec<RelaxedFileWriteTarget>, bool), AgentPolicyEvaluation> {
+) -> Result<(Vec<RelaxedFileWriteTarget>, bool), Box<AgentPolicyEvaluation>> {
     let raw_tokens: Vec<String> = meta_tokens.iter().map(|m| m.text.clone()).collect();
     let Some((exec_base, raw_args)) = segment_exec_base_and_args(&raw_tokens) else {
         return Ok((Vec::new(), false));
@@ -2214,7 +2210,7 @@ fn check_segment_tokens_agent_block_with_policy(
     // For all other commands, run the exact unchanged block checker (only on this token level
     // without re-blocking already-relaxed inner tee wrapper targets).
     if let Some(block_eval) = check_segment_tokens_agent_block_single_level(&raw_tokens) {
-        return Err(block_eval);
+        return Err(Box::new(block_eval));
     }
 
     Ok((targets, saw_tee))

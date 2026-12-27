@@ -2224,6 +2224,9 @@ fn build_delegation_input(plan: TaskPlan) -> DelegationInput {
         history_context: None,
         initial_step_logs: vec![],
         initial_step_summaries: vec![],
+        allow_file_creation: false,
+        allow_tee: false,
+        home_dir: None,
     }
 }
 
@@ -3193,6 +3196,9 @@ async fn test_step4_8_tampered_evaluated_command_and_plan_cannot_bypass_agent_sa
         history_context: None,
         recent_step_logs: vec![],
         older_step_summaries: vec![],
+        allow_file_creation: false,
+        allow_tee: false,
+        home_dir: None,
     };
     let no_call_backend = MockAgentBackend::new(caps_structured_supported(), vec![]);
     let inv_res = run_investigation(

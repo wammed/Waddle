@@ -398,6 +398,9 @@ async fn e2e_phase4_happy_path_multi_step_reaches_completed() {
             history_context: None,
             initial_step_logs: vec![],
             initial_step_summaries: vec![],
+            allow_file_creation: false,
+            allow_tee: false,
+            home_dir: None,
         },
     )
     .await
@@ -494,6 +497,9 @@ async fn e2e_phase4_replan_recovery_and_replan_limit_exceeded() {
             history_context: None,
             initial_step_logs: vec![],
             initial_step_summaries: vec![],
+            allow_file_creation: false,
+            allow_tee: false,
+            home_dir: None,
         },
     )
     .await
@@ -580,6 +586,9 @@ async fn e2e_phase4_replan_recovery_and_replan_limit_exceeded() {
             history_context: None,
             initial_step_logs: vec![],
             initial_step_summaries: vec![],
+            allow_file_creation: false,
+            allow_tee: false,
+            home_dir: None,
         },
     )
     .await
@@ -654,6 +663,9 @@ async fn e2e_phase4_stops_on_approval_block_step_limit_and_timeout() {
             history_context: None,
             initial_step_logs: vec![],
             initial_step_summaries: vec![],
+            allow_file_creation: false,
+            allow_tee: false,
+            home_dir: None,
         },
     )
     .await
@@ -712,6 +724,9 @@ async fn e2e_phase4_stops_on_approval_block_step_limit_and_timeout() {
             history_context: None,
             initial_step_logs: vec![],
             initial_step_summaries: vec![],
+            allow_file_creation: false,
+            allow_tee: false,
+            home_dir: None,
         },
     )
     .await
@@ -811,6 +826,9 @@ async fn e2e_phase4_stops_on_approval_block_step_limit_and_timeout() {
             history_context: None,
             initial_step_logs: vec![],
             initial_step_summaries: vec![],
+            allow_file_creation: false,
+            allow_tee: false,
+            home_dir: None,
         },
     )
     .await
@@ -882,6 +900,9 @@ async fn e2e_phase4_stops_on_approval_block_step_limit_and_timeout() {
             history_context: None,
             initial_step_logs: vec![],
             initial_step_summaries: vec![],
+            allow_file_creation: false,
+            allow_tee: false,
+            home_dir: None,
         },
     )
     .await
@@ -951,6 +972,9 @@ async fn e2e_phase4_execution_deferred_without_executor_is_incomplete() {
             history_context: None,
             initial_step_logs: vec![],
             initial_step_summaries: vec![],
+            allow_file_creation: false,
+            allow_tee: false,
+            home_dir: None,
         },
     )
     .await
@@ -1091,6 +1115,9 @@ async fn e2e_phase4_malformed_model_output_fails_closed_at_each_stage() {
             history_context: None,
             initial_step_logs: vec![],
             initial_step_summaries: vec![],
+            allow_file_creation: false,
+            allow_tee: false,
+            home_dir: None,
         },
     )
     .await

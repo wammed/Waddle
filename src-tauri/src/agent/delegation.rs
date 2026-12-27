@@ -10,10 +10,9 @@ use crate::agent::task_planner::{
     PlannedStepGate, TaskPlan, TaskPlannerInput, MAX_CONFIGURABLE_STEPS_PER_RUN,
 };
 use crate::agent::types::{
-    evaluate_phase4_command_gate, AgentModelRouting, AgentSafeCommand, Phase4ExecutionGate,
-    SubagentInput, SubagentOutput, SubagentRole, SubagentStatus, UntrustedDataEnvelope,
-    UntrustedDataSource, AGENT_SLIDING_WINDOW_RAW_STEPS, DEFAULT_MAX_STEPS_PER_RUN,
-    DEFAULT_STEP_TIMEOUT_SECS,
+    AgentModelRouting, AgentSafeCommand, Phase4ExecutionGate, SubagentInput, SubagentOutput,
+    SubagentRole, SubagentStatus, UntrustedDataEnvelope, UntrustedDataSource,
+    AGENT_SLIDING_WINDOW_RAW_STEPS, DEFAULT_MAX_STEPS_PER_RUN, DEFAULT_STEP_TIMEOUT_SECS,
 };
 use crate::ai_backend::error::{AiBackendError, AiResult};
 use crate::ai_backend::{AiBackend, CapabilityRegistry};
@@ -102,6 +101,9 @@ pub struct DelegationRunContext {
     pub latest_investigation: Option<InvestigationResult>,
     pub latest_analysis: Option<AnalysisResult>,
     pub latest_review: Option<ReviewResult>,
+    pub allow_file_creation: bool,
+    pub allow_tee: bool,
+    pub home_dir: Option<std::path::PathBuf>,
 }
 
 /// Output produced by a `DelegationDriver` for a single Investigation / Analysis / Review step.
@@ -182,6 +184,9 @@ impl<'a> DelegationDriver for AiBackendDelegationDriver<'a> {
             inv_input.history_context = ctx.history_context.clone();
             inv_input.recent_step_logs = ctx.recent_step_logs.clone();
             inv_input.older_step_summaries = ctx.older_step_summaries.clone();
+            inv_input.allow_file_creation = ctx.allow_file_creation;
+            inv_input.allow_tee = ctx.allow_tee;
+            inv_input.home_dir = ctx.home_dir.clone();
 
             run_investigation(
                 self.backend,
@@ -293,6 +298,8 @@ impl<'a> DelegationDriver for AiBackendDelegationDriver<'a> {
             planner_input.older_step_summaries = ctx.older_step_summaries.clone();
             planner_input.max_steps_per_run = remaining_step_budget;
             planner_input.revision = next_revision;
+            planner_input.allow_file_creation = ctx.allow_file_creation;
+            planner_input.allow_tee = ctx.allow_tee;
 
             let res =
                 create_task_plan(self.backend, self.registry, self.routing, &planner_input).await?;
@@ -354,6 +361,9 @@ pub struct DelegationInput {
     pub history_context: Option<AiHistoryContext>,
     pub initial_step_logs: Vec<AgentStepLogContext>,
     pub initial_step_summaries: Vec<AgentStepSummaryContext>,
+    pub allow_file_creation: bool,
+    pub allow_tee: bool,
+    pub home_dir: Option<std::path::PathBuf>,
 }
 
 /// Executes Step 4.6 Subagent Delegation and §7.3 bounded Autopilot loop:
@@ -405,6 +415,9 @@ pub async fn run_delegation(
         latest_investigation: None,
         latest_analysis: None,
         latest_review: None,
+        allow_file_creation: input.allow_file_creation,
+        allow_tee: input.allow_tee,
+        home_dir: input.home_dir,
     };
 
     let mut plan_revisions: Vec<TaskPlan> = Vec::new();
@@ -443,8 +456,22 @@ pub async fn run_delegation(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(Path::new);
+            let cwd_path = ctx
+                .cwd
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(Path::new);
+            let gate_ctx =
+                crate::agent_review::normalization::AgentNormalizationContext::with_workspace_and_cwd_paths(
+                    workspace_path,
+                    cwd_path.or(workspace_path),
+                    false,
+                )
+                .with_file_write_policy(ctx.allow_file_creation, ctx.allow_tee)
+                .with_home_dir(ctx.home_dir.clone());
             if let Some((gate_status, stop_reason, blocking_msg)) =
-                check_step_policy_gate(&step_snapshot, workspace_path)
+                check_step_policy_gate(&step_snapshot, &gate_ctx)
             {
                 current_plan.steps[idx].status = PlanStepStatus::Stopped;
                 current_plan.mark_stopped(stop_reason.clone());
@@ -765,12 +792,15 @@ pub async fn run_delegation(
 
 fn check_step_policy_gate(
     step: &PlannedStep,
-    workspace_root: Option<&Path>,
+    gate_ctx: &crate::agent_review::normalization::AgentNormalizationContext<'_>,
 ) -> Option<(SubagentStatus, PlanStopReason, String)> {
     let mut review_reason: Option<String> = None;
 
     for c in &step.evaluated_commands {
-        let live = evaluate_phase4_command_gate(&c.raw_command, workspace_root);
+        let live = crate::agent::types::evaluate_phase4_command_gate_with_context(
+            &c.raw_command,
+            gate_ctx,
+        );
         if c.gate == Phase4ExecutionGate::Blocked
             || c.evaluation.action == AgentPolicyAction::AgentBlock
             || live.gate == Phase4ExecutionGate::Blocked
@@ -1144,4 +1174,66 @@ fn record_step_history_updates(
         exit_code: None,
         summary_1_2_lines: mask_all(&out.subagent_output.summary).masked_text,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::types::evaluate_phase4_command_gate_with_context;
+    use crate::agent_review::normalization::AgentNormalizationContext;
+
+    #[test]
+    fn check_step_policy_gate_respects_file_write_policy_and_home_dir() {
+        let root = std::env::temp_dir().join(format!(
+            "waddle_del_gate_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let fake_home = root.join("home");
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&fake_home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let ctx_on =
+            AgentNormalizationContext::with_workspace_and_cwd_paths(Some(&ws), Some(&ws), false)
+                .with_file_write_policy(true, false)
+                .with_home_dir(Some(fake_home.clone()));
+        let ctx_off =
+            AgentNormalizationContext::with_workspace_and_cwd_paths(Some(&ws), Some(&ws), false)
+                .with_home_dir(Some(fake_home));
+
+        let eval_cmd = evaluate_phase4_command_gate_with_context("touch ~/new.txt", &ctx_on);
+        assert_eq!(
+            eval_cmd.gate,
+            Phase4ExecutionGate::RequiresApprovalNotExecuted
+        );
+        let step = PlannedStep {
+            step_index: 1,
+            role: SubagentRole::Execution,
+            objective: "Create file".to_string(),
+            inputs: vec![],
+            expected_output: "File created".to_string(),
+            evaluated_commands: vec![eval_cmd],
+            gate: PlannedStepGate::RequiresApprovalNotExecuted,
+            status: PlanStepStatus::Pending,
+            gate_note: None,
+        };
+
+        // Flags ON + home_dir: MUST NOT be BlockedByPolicy (stays RequiresApprovalNotExecuted / Review)
+        let on_res = check_step_policy_gate(&step, &ctx_on)
+            .expect("review command must still require approval");
+        assert_eq!(on_res.0, SubagentStatus::RequiresApprovalNotExecuted);
+        assert!(matches!(on_res.1, PlanStopReason::ApprovalRequired { .. }));
+
+        // Flags OFF: MUST be BlockedByPolicy
+        let off_res = check_step_policy_gate(&step, &ctx_off)
+            .expect("flags OFF must stop with BlockedByPolicy");
+        assert_eq!(off_res.0, SubagentStatus::BlockedByPolicy);
+        assert!(matches!(off_res.1, PlanStopReason::BlockedByPolicy { .. }));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

@@ -290,6 +290,9 @@ fn make_delegation_input(
         history_context: None,
         initial_step_logs: Vec::new(),
         initial_step_summaries: Vec::new(),
+        allow_file_creation: false,
+        allow_tee: false,
+        home_dir: None,
     }
 }
 

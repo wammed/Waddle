@@ -5,9 +5,9 @@ use crate::agent::context::{
 };
 use crate::agent::task_planner::{PlannedStep, PlannedStepGate};
 use crate::agent::types::{
-    evaluate_phase4_command_gate, AgentModelRouting, AgentSafeCommand, EvaluatedAgentCommand,
-    ModelTarget, Phase4ExecutionGate, SubagentInput, SubagentOutput, SubagentRole, SubagentStatus,
-    UntrustedDataEnvelope, UntrustedDataSource,
+    AgentModelRouting, AgentSafeCommand, EvaluatedAgentCommand, ModelTarget, Phase4ExecutionGate,
+    SubagentInput, SubagentOutput, SubagentRole, SubagentStatus, UntrustedDataEnvelope,
+    UntrustedDataSource,
 };
 use crate::agent_review::normalization::{
     read_verified_workspace_directory_nofollow, read_verified_workspace_file_nofollow,
@@ -95,6 +95,9 @@ pub struct InvestigationInput {
     pub history_context: Option<AiHistoryContext>,
     pub recent_step_logs: Vec<AgentStepLogContext>,
     pub older_step_summaries: Vec<AgentStepSummaryContext>,
+    pub allow_file_creation: bool,
+    pub allow_tee: bool,
+    pub home_dir: Option<PathBuf>,
 }
 
 impl InvestigationInput {
@@ -128,6 +131,9 @@ impl InvestigationInput {
             history_context: None,
             recent_step_logs: Vec::new(),
             older_step_summaries: Vec::new(),
+            allow_file_creation: false,
+            allow_tee: false,
+            home_dir: None,
         }
     }
 
@@ -145,6 +151,9 @@ impl InvestigationInput {
             history_context: None,
             recent_step_logs: Vec::new(),
             older_step_summaries: Vec::new(),
+            allow_file_creation: false,
+            allow_tee: false,
+            home_dir: None,
         }
     }
 }
@@ -275,8 +284,26 @@ pub async fn run_investigation(
             None
         };
 
+    let cwd_path = input
+        .cwd
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let gate_ctx =
+        crate::agent_review::normalization::AgentNormalizationContext::with_workspace_and_cwd_paths(
+            workspace_path.as_deref(),
+            cwd_path.as_deref().or(workspace_path.as_deref()),
+            false,
+        )
+        .with_file_write_policy(input.allow_file_creation, input.allow_tee)
+        .with_home_dir(input.home_dir.clone());
+
     for c in &input.evaluated_commands {
-        let live = evaluate_phase4_command_gate(&c.raw_command, workspace_path.as_deref());
+        let live = crate::agent::types::evaluate_phase4_command_gate_with_context(
+            &c.raw_command,
+            &gate_ctx,
+        );
         if c.gate == Phase4ExecutionGate::Blocked
             || c.evaluation.action == AgentPolicyAction::AgentBlock
             || live.gate == Phase4ExecutionGate::Blocked
@@ -767,4 +794,161 @@ fn compress_excerpt_head_tail(text: &str, max_chars: usize) -> (String, bool) {
         format!("{head}\n... [truncated for investigation context] ...\n{tail}"),
         true,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::types::evaluate_phase4_command_gate_with_context;
+    use crate::ai_backend::error::BackendKind;
+    use crate::ai_backend::types::{
+        AuthStatus, ChatCompletionRequest, ChatCompletionResponse, ChatStream, ConnectionStatus,
+        LocalAiEndpoint, ModelContextInfo, ModelInfo,
+    };
+    use crate::ai_backend::{AiBackend, BackendCapabilities};
+
+    struct DummyNoCallBackend {
+        endpoint: LocalAiEndpoint,
+    }
+
+    impl DummyNoCallBackend {
+        fn new() -> Self {
+            Self {
+                endpoint: LocalAiEndpoint::parse("http://127.0.0.1:11434").unwrap(),
+            }
+        }
+    }
+
+    impl AiBackend for DummyNoCallBackend {
+        fn kind(&self) -> BackendKind {
+            BackendKind::Ollama
+        }
+        fn endpoint(&self) -> &LocalAiEndpoint {
+            &self.endpoint
+        }
+        fn auth_status(&self) -> AuthStatus {
+            AuthStatus::NotRequired
+        }
+        fn capabilities(&self, _model: Option<&str>) -> BackendCapabilities {
+            BackendCapabilities::default()
+        }
+        fn check_connection(
+            &self,
+        ) -> futures_util::future::BoxFuture<'_, AiResult<ConnectionStatus>> {
+            panic!("backend must not be called when halted by gate")
+        }
+        fn list_models(&self) -> futures_util::future::BoxFuture<'_, AiResult<Vec<ModelInfo>>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+        fn model_context_info<'a>(
+            &'a self,
+            _model: &'a str,
+        ) -> futures_util::future::BoxFuture<'a, AiResult<ModelContextInfo>> {
+            panic!("backend must not be called when halted by gate")
+        }
+        fn chat_completion(
+            &self,
+            _request: ChatCompletionRequest,
+        ) -> futures_util::future::BoxFuture<'_, AiResult<ChatCompletionResponse>> {
+            panic!("backend must not be called when halted by gate")
+        }
+        fn stream_chat(
+            &self,
+            _request: ChatCompletionRequest,
+        ) -> futures_util::future::BoxFuture<'_, AiResult<ChatStream>> {
+            panic!("backend must not be called when halted by gate")
+        }
+    }
+
+    #[tokio::test]
+    async fn run_investigation_live_gate_respects_file_write_policy_and_home_dir() {
+        let root = std::env::temp_dir().join(format!(
+            "waddle_inv_gate_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let fake_home = root.join("home");
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&fake_home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let ctx_on =
+            AgentNormalizationContext::with_workspace_and_cwd_paths(Some(&ws), Some(&ws), false)
+                .with_file_write_policy(true, false)
+                .with_home_dir(Some(fake_home.clone()));
+        let eval_cmd = evaluate_phase4_command_gate_with_context("touch ~/new.txt", &ctx_on);
+        assert_eq!(
+            eval_cmd.gate,
+            Phase4ExecutionGate::RequiresApprovalNotExecuted
+        );
+
+        let backend = DummyNoCallBackend::new();
+        let registry = CapabilityRegistry::new();
+        let routing = AgentModelRouting::single_model(BackendKind::Ollama, "test-model");
+
+        let make_input = |allow_create: bool, home: Option<PathBuf>| InvestigationInput {
+            subagent_input: SubagentInput {
+                delegation_id: "del-inv-dp10-17".to_string(),
+                run_id: "run-inv-dp10-17".to_string(),
+                step_index: 1,
+                role: SubagentRole::Investigation,
+                objective: "Create file".to_string(),
+                session_id: "sess-inv".to_string(),
+                pane_id: None,
+                workspace_root: Some(ws.to_string_lossy().to_string()),
+                constraints: vec![],
+                untrusted_context: None,
+            },
+            evaluated_commands: vec![eval_cmd.clone()],
+            planned_gate: Some(PlannedStepGate::RequiresApprovalNotExecuted),
+            target_files: vec![],
+            target_directories: vec![],
+            cwd: Some(ws.to_string_lossy().to_string()),
+            shell: None,
+            language: None,
+            history_context: None,
+            recent_step_logs: vec![],
+            older_step_summaries: vec![],
+            allow_file_creation: allow_create,
+            allow_tee: false,
+            home_dir: home,
+        };
+
+        // Flags ON + home_dir: halts as RequiresApprovalNotExecuted (NOT BlockedByPolicy)
+        let on_res = run_investigation(
+            &backend,
+            &registry,
+            &routing,
+            &make_input(true, Some(fake_home.clone())),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            on_res.subagent_output.status,
+            SubagentStatus::RequiresApprovalNotExecuted
+        );
+
+        // Flags OFF: halts as BlockedByPolicy
+        let off_res = run_investigation(
+            &backend,
+            &registry,
+            &routing,
+            &make_input(false, Some(fake_home)),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            off_res.subagent_output.status,
+            SubagentStatus::BlockedByPolicy
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

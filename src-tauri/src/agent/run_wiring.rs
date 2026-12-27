@@ -714,6 +714,9 @@ pub async fn start_wired_run_with_cancel(
     let mut input = delegation_input;
     input.run_id = run.run_id().to_string();
     input.session_id = session_id.to_string();
+    input.allow_file_creation = handles.norm_ctx.allow_file_creation;
+    input.allow_tee = handles.norm_ctx.allow_tee;
+    input.home_dir = handles.norm_ctx.home_dir.clone();
     let fallback_cwd = input.cwd.clone();
 
     let delegation_res = run_delegation(driver, Some(&recorder), config, input).await;
@@ -1009,6 +1012,9 @@ pub async fn resume_wired_run_after_approvals_with_cancel(
                 step_input.run_id = run.run_id().to_string();
                 step_input.session_id = session_id.to_string();
                 step_input.initial_plan = single_plan;
+                step_input.allow_file_creation = handles.norm_ctx.allow_file_creation;
+                step_input.allow_tee = handles.norm_ctx.allow_tee;
+                step_input.home_dir = handles.norm_ctx.home_dir.clone();
 
                 let del_res = run_delegation(driver, Some(&recorder), config, step_input).await;
                 let step_recorded = recorder.take_recorded();
@@ -1655,6 +1661,9 @@ mod tests {
             history_context: None,
             initial_step_logs: Vec::new(),
             initial_step_summaries: Vec::new(),
+            allow_file_creation: false,
+            allow_tee: false,
+            home_dir: None,
         }
     }
 
