@@ -2523,11 +2523,15 @@ async fn test_delegation_replan_timeout_records_via_replan_and_started_at_ms() {
         fn run_investigation_step<'a>(
             &'a self,
             _step: &'a PlannedStep,
-            _subagent_input: SubagentInput,
+            subagent_input: SubagentInput,
             _ctx: &'a DelegationRunContext,
             _safe_executor: Option<&'a dyn AgentSafeCommandExecutor>,
         ) -> BoxFuture<'a, AiResult<InvestigationResult>> {
-            panic!("not used")
+            Box::pin(async move {
+                let mut inv = sample_investigation_for_review();
+                inv.subagent_output.delegation_id = subagent_input.delegation_id;
+                Ok(inv)
+            })
         }
         fn run_analysis_step<'a>(
             &'a self,
@@ -2604,7 +2608,14 @@ async fn test_delegation_replan_timeout_records_via_replan_and_started_at_ms() {
         step_timeout: std::time::Duration::from_millis(40),
         ..Default::default()
     };
-    let plan = simple_plan(1, 20, vec![simple_step(1, SubagentRole::Review, None)]);
+    let plan = simple_plan(
+        1,
+        20,
+        vec![
+            simple_step(1, SubagentRole::Investigation, None),
+            simple_step(2, SubagentRole::Review, None),
+        ],
+    );
     let before_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -2768,9 +2779,16 @@ async fn test_delegation_option_b_replan_max_2_and_stops_on_replan_limit() {
     assert_eq!(driver_ok.replan_calls(), vec![2]);
 
     // 2. Three consecutive Replans hit max_replans=2 cap -> ReplanLimitExceeded
-    let loop_rev1 = simple_plan(1, 20, vec![simple_step(1, SubagentRole::Review, None)]);
-    let loop_rev2 = simple_plan(2, 19, vec![simple_step(1, SubagentRole::Review, None)]);
-    let loop_rev3 = simple_plan(3, 18, vec![simple_step(1, SubagentRole::Review, None)]);
+    let loop_rev1 = simple_plan(
+        1,
+        20,
+        vec![
+            simple_step(1, SubagentRole::Investigation, None),
+            simple_step(2, SubagentRole::Review, None),
+        ],
+    );
+    let loop_rev2 = simple_plan(2, 18, vec![simple_step(1, SubagentRole::Review, None)]);
+    let loop_rev3 = simple_plan(3, 17, vec![simple_step(1, SubagentRole::Review, None)]);
     let driver_loop = MockDelegationDriver::new(
         vec![
             (
@@ -2806,7 +2824,7 @@ async fn test_delegation_option_b_replan_max_2_and_stops_on_replan_limit() {
 
     assert_eq!(loop_res.final_status, PlanStatus::Stopped);
     assert_eq!(loop_res.replans_used, 2);
-    assert_eq!(loop_res.total_steps_executed, 3);
+    assert_eq!(loop_res.total_steps_executed, 4);
     assert_eq!(loop_res.plan_revisions.len(), 3);
     assert_eq!(
         loop_res.stop_reason,
@@ -3022,8 +3040,8 @@ async fn test_result_aggregation_distinguishes_all_stop_and_incomplete_reasons()
                 ),
             ],
             vec![
-                simple_plan(2, 19, vec![simple_step(1, SubagentRole::Review, None)]),
-                simple_plan(3, 18, vec![simple_step(1, SubagentRole::Review, None)]),
+                simple_plan(2, 18, vec![simple_step(1, SubagentRole::Review, None)]),
+                simple_plan(3, 17, vec![simple_step(1, SubagentRole::Review, None)]),
             ],
         ),
         None,
@@ -3031,7 +3049,10 @@ async fn test_result_aggregation_distinguishes_all_stop_and_incomplete_reasons()
         build_delegation_input(simple_plan(
             1,
             20,
-            vec![simple_step(1, SubagentRole::Review, None)],
+            vec![
+                simple_step(1, SubagentRole::Investigation, None),
+                simple_step(2, SubagentRole::Review, None),
+            ],
         )),
     )
     .await
@@ -3537,4 +3558,149 @@ async fn test_step4_8_replan_budget_reset_rejected_and_review_never_authorizes_e
     assert!(!agg.is_complete);
     assert!(!agg.execution_status.can_display_as_executed());
     assert!(!agg.latest_review.unwrap().execution_authorized_by_review);
+}
+
+#[tokio::test]
+async fn test_dp10_21_adoption_check_stops_review_without_input_and_preserves_valid_and_runtime_paths(
+) {
+    // (a1) Review-only plan stops at adoption without executing any step.
+    let review_only = simple_plan(1, 20, vec![simple_step(1, SubagentRole::Review, None)]);
+    let res_only = run_delegation(
+        &MockDelegationDriver::new(vec![], vec![]),
+        Some(&PanicSafeExecutor),
+        &DelegationConfig::default(),
+        build_delegation_input(review_only.clone()),
+    )
+    .await
+    .expect("review-only plan should stop cleanly at adoption");
+    assert_eq!(res_only.final_status, PlanStatus::Stopped);
+    assert_eq!(res_only.total_steps_executed, 0);
+    assert!(res_only.step_records.is_empty());
+    match &res_only.stop_reason {
+        Some(PlanStopReason::Failed { reason }) => {
+            assert!(reason.contains("#1"), "unexpected reason: {reason}");
+            assert!(
+                reason.contains("Investigation") && reason.contains("Analysis"),
+                "unexpected reason: {reason}"
+            );
+        }
+        other => panic!("expected Failed stop reason, got {other:?}"),
+    }
+
+    // (a2) Execution -> Review plan (no Investigation/Analysis) also stops before executing step 1.
+    let exec_then_review = simple_plan(
+        1,
+        20,
+        vec![
+            simple_step(1, SubagentRole::Execution, Some("pwd")),
+            simple_step(2, SubagentRole::Review, None),
+        ],
+    );
+    let res_exec_rev = run_delegation(
+        &MockDelegationDriver::new(vec![], vec![]),
+        Some(&PanicSafeExecutor),
+        &DelegationConfig::default(),
+        build_delegation_input(exec_then_review),
+    )
+    .await
+    .expect("execution->review plan without input should stop cleanly at adoption");
+    assert_eq!(res_exec_rev.final_status, PlanStatus::Stopped);
+    assert_eq!(res_exec_rev.total_steps_executed, 0);
+    assert!(res_exec_rev.step_records.is_empty());
+    match &res_exec_rev.stop_reason {
+        Some(PlanStopReason::Failed { reason }) => {
+            assert!(reason.contains("#2"), "unexpected reason: {reason}");
+        }
+        other => panic!("expected Failed stop reason, got {other:?}"),
+    }
+
+    // (a3) Prior-revision input satisfies the structural check on replan.
+    assert_eq!(
+        crate::agent::delegation::find_review_step_missing_input(&review_only, false),
+        Some(1)
+    );
+    assert_eq!(
+        crate::agent::delegation::find_review_step_missing_input(&review_only, true),
+        None
+    );
+
+    // (b) Investigation -> Review continues normally and completes.
+    let inv_then_review = simple_plan(
+        1,
+        20,
+        vec![
+            simple_step(1, SubagentRole::Investigation, None),
+            simple_step(2, SubagentRole::Review, None),
+        ],
+    );
+    let res_ok = run_delegation(
+        &MockDelegationDriver::new(
+            vec![(ReviewVerdict::Valid, PlanLoopDecision::Continue)],
+            vec![],
+        ),
+        None,
+        &DelegationConfig::default(),
+        build_delegation_input(inv_then_review.clone()),
+    )
+    .await
+    .expect("investigation->review plan should proceed normally");
+    assert_eq!(res_ok.final_status, PlanStatus::Completed);
+    assert_eq!(res_ok.total_steps_executed, 2);
+
+    // (c) If the Investigation step fails at runtime, the run fails before Review executes.
+    struct FailingInvestigationDriver;
+    impl DelegationDriver for FailingInvestigationDriver {
+        fn run_investigation_step<'a>(
+            &'a self,
+            _step: &'a PlannedStep,
+            _subagent_input: SubagentInput,
+            _ctx: &'a DelegationRunContext,
+            _safe_executor: Option<&'a dyn AgentSafeCommandExecutor>,
+        ) -> BoxFuture<'a, AiResult<InvestigationResult>> {
+            Box::pin(async {
+                Err(AiBackendError::InvalidBackendResponse {
+                    reason: "investigation failed at runtime".to_string(),
+                })
+            })
+        }
+        fn run_analysis_step<'a>(
+            &'a self,
+            _step: &'a PlannedStep,
+            _subagent_input: SubagentInput,
+            _ctx: &'a DelegationRunContext,
+        ) -> BoxFuture<'a, AiResult<AnalysisResult>> {
+            panic!("should not run")
+        }
+        fn run_review_step<'a>(
+            &'a self,
+            _step: &'a PlannedStep,
+            _subagent_input: SubagentInput,
+            _current_plan: &'a TaskPlan,
+            _ctx: &'a DelegationRunContext,
+        ) -> BoxFuture<'a, AiResult<ReviewResult>> {
+            panic!("review must not run after failed investigation")
+        }
+        fn replan_task<'a>(
+            &'a self,
+            _replan_reason: &'a str,
+            _next_revision: u32,
+            _remaining_step_budget: u32,
+            _ctx: &'a DelegationRunContext,
+        ) -> BoxFuture<'a, AiResult<TaskPlan>> {
+            panic!("should not replan")
+        }
+    }
+
+    let res_fail = run_delegation(
+        &FailingInvestigationDriver,
+        None,
+        &DelegationConfig::default(),
+        build_delegation_input(inv_then_review),
+    )
+    .await
+    .expect("failing investigation should terminate cleanly with Failed status");
+    assert_eq!(res_fail.final_status, PlanStatus::Failed);
+    assert_eq!(res_fail.total_steps_executed, 1);
+    assert_eq!(res_fail.step_records.len(), 1);
+    assert_eq!(res_fail.step_records[0].role, SubagentRole::Investigation);
 }

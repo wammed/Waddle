@@ -388,6 +388,35 @@ pub async fn run_delegation(
     }
 
     let mut current_plan = input.initial_plan;
+    if let Some(review_step_index) = find_review_step_missing_input(&current_plan, false) {
+        let stop_reason = PlanStopReason::Failed {
+            reason: missing_review_input_reason(review_step_index),
+        };
+        current_plan.mark_stopped(stop_reason.clone());
+        return Ok(DelegationResult {
+            run_id: input.run_id,
+            final_status: current_plan.status,
+            stop_reason: Some(stop_reason),
+            final_plan: current_plan.clone(),
+            plan_revisions: vec![current_plan],
+            step_records: Vec::new(),
+            total_steps_executed: 0,
+            replans_used: 0,
+            latest_investigation: None,
+            latest_analysis: None,
+            latest_review: None,
+            step_logs_for_sliding_window: input
+                .initial_step_logs
+                .into_iter()
+                .rev()
+                .take(AGENT_SLIDING_WINDOW_RAW_STEPS)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect(),
+            older_step_summaries: input.initial_step_summaries,
+        });
+    }
     current_plan
         .mark_running()
         .map_err(|reason| AiBackendError::InvalidRequest { reason })?;
@@ -763,6 +792,17 @@ pub async fn run_delegation(
                         current_plan = next_plan;
                         break 'plan_loop;
                     }
+                    let has_prior_review_input =
+                        ctx.latest_investigation.is_some() || ctx.latest_analysis.is_some();
+                    if let Some(review_step_index) =
+                        find_review_step_missing_input(&next_plan, has_prior_review_input)
+                    {
+                        next_plan.mark_stopped(PlanStopReason::Failed {
+                            reason: missing_review_input_reason(review_step_index),
+                        });
+                        current_plan = next_plan;
+                        break 'plan_loop;
+                    }
                     next_plan
                         .mark_running()
                         .map_err(|e| AiBackendError::InvalidRequest { reason: e })?;
@@ -801,6 +841,34 @@ fn current_epoch_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
         .unwrap_or(0)
+}
+
+/// Returns the step index of the first `Review` step in `plan` that has no preceding
+/// `Investigation` or `Analysis` step (taking prior-revision outputs into account when
+/// `has_prior_input` is true).
+pub(crate) fn find_review_step_missing_input(
+    plan: &TaskPlan,
+    has_prior_input: bool,
+) -> Option<u32> {
+    let mut has_input = has_prior_input;
+    for step in &plan.steps {
+        match step.role {
+            SubagentRole::Investigation | SubagentRole::Analysis => {
+                has_input = true;
+            }
+            SubagentRole::Review if !has_input => {
+                return Some(step.step_index);
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+pub(crate) fn missing_review_input_reason(step_index: u32) -> String {
+    format!(
+        "Review step #{step_index} requires a preceding Investigation or Analysis step in the plan (or from an earlier revision), but none is present."
+    )
 }
 
 fn check_step_policy_gate(

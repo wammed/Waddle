@@ -575,7 +575,7 @@ pub async fn start_wired_run_with_cancel(
     session_id: &str,
     driver: &dyn DelegationDriver,
     config: &DelegationConfig,
-    delegation_input: DelegationInput,
+    mut delegation_input: DelegationInput,
     approval_specs: Vec<ApprovalSubmissionSpec>,
     handles: &mut RunRuntimeHandles<'_>,
     now_ms: i64,
@@ -596,6 +596,21 @@ pub async fn start_wired_run_with_cancel(
             RunTransitionReason::PlanningStarted,
             now_ms,
         )?;
+    }
+    if let Some(review_step_index) = (delegation_input.initial_plan.status != PlanStatus::Stopped)
+        .then(|| {
+            crate::agent::delegation::find_review_step_missing_input(
+                &delegation_input.initial_plan,
+                false,
+            )
+        })
+        .flatten()
+    {
+        delegation_input
+            .initial_plan
+            .mark_stopped(PlanStopReason::Failed {
+                reason: crate::agent::delegation::missing_review_input_reason(review_step_index),
+            });
     }
     if delegation_input.initial_plan.status == PlanStatus::Stopped {
         let (target_state, reason) = map_stopped_plan(
@@ -3177,6 +3192,89 @@ mod tests {
         assert_eq!(c.duration_ms, None);
         assert_eq!(c.output_masked, "");
 
+        let _ = pty.close(&sid).await;
+    }
+
+    #[tokio::test]
+    async fn test_dp10_21_start_wired_run_stops_review_without_input_before_approval() {
+        let ws = TempWorkspace::new("dp10_21_missing_rev_input");
+        let init_run = AgentRun::new_default("run-dp10-21-no-input", "init").unwrap();
+        let (pty, supervisor, contexts, sid) = setup_bash(&ws, &init_run).await;
+        let mut run = AgentRun::new_default("run-dp10-21-no-input", &sid).unwrap();
+        let mut plan_manager = ManagedTaskPlan::new();
+        let mut approval_gate = ApprovalGate::new();
+        let registry = tokio::sync::Mutex::new(ApprovalRegistry::new());
+        let store = HistoryStore::open_in_memory().unwrap();
+        let norm_ctx = AgentNormalizationContext::from_workspace_path_opt(Some(ws.path()), true);
+
+        let mut rev_step = safe_exec_step(2, "pwd", ws.path());
+        rev_step.role = SubagentRole::Review;
+        rev_step.evaluated_commands.clear();
+        rev_step.gate = crate::agent::task_planner::PlannedStepGate::NoCommandExecution;
+
+        let plan = make_plan(vec![
+            review_exec_step(1, "printf NEVER_RUN", ws.path()),
+            rev_step,
+        ]);
+        let input = make_delegation_input(&run, &sid, &ws, plan);
+        let driver = ScriptedDriver {
+            step_delay: Duration::ZERO,
+        };
+        let config = DelegationConfig::default();
+        let specs = vec![ApprovalSubmissionSpec {
+            step_index: 1,
+            approval_id: "apr-dp10-21-1".to_string(),
+            pane_id: None,
+            workspace_root: Some(ws.path_str()),
+            cwd: ws.path_str(),
+            raw_command: "printf NEVER_RUN".to_string(),
+            timeout_ms: Some(60_000),
+        }];
+        let mut handles = RunRuntimeHandles {
+            pty: Arc::clone(&pty),
+            supervisor,
+            contexts: Arc::clone(&contexts),
+            plan_manager: &mut plan_manager,
+            approval_gate: &mut approval_gate,
+            registry: &registry,
+            history_store: &store,
+            norm_ctx: &norm_ctx,
+        };
+
+        let res = start_wired_run(
+            &mut run,
+            &sid,
+            &driver,
+            &config,
+            input,
+            specs,
+            &mut handles,
+            200,
+        )
+        .await
+        .unwrap();
+
+        match res {
+            RunStartOutcome::Finished(exec) => {
+                assert_eq!(exec.final_state, AgentRunState::Failed);
+                assert!(exec.lock_released);
+                let reason_json = serde_json::to_string(&exec.terminal_reason).unwrap();
+                assert!(
+                    reason_json.contains("Investigation") && reason_json.contains("Analysis"),
+                    "unexpected terminal reason: {reason_json}"
+                );
+            }
+            RunStartOutcome::AwaitingApproval { .. } => {
+                panic!("plan missing review input must stop before creating approval requests");
+            }
+        }
+        assert!(handles
+            .registry
+            .lock()
+            .await
+            .list_snapshot(200, Some("run-dp10-21-no-input"))
+            .items
+            .is_empty());
         let _ = pty.close(&sid).await;
     }
 }
