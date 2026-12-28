@@ -117,6 +117,7 @@ pub struct AgentRunSnapshot {
     pub state: AgentRunState,
     pub plan_revision: u32,
     pub total_steps_executed: u32,
+    pub max_steps: u32,
     pub replans_used: u32,
     pub terminal_reason: Option<RunTransitionReason>,
     pub terminal_error: Option<String>,
@@ -297,6 +298,7 @@ impl AgentRunRecord {
             state: self.run.state(),
             plan_revision: self.run.plan_revision(),
             total_steps_executed: self.run.total_steps_executed(),
+            max_steps: self.config.max_steps_per_run,
             replans_used: self.run.replans_used(),
             terminal_reason: self.run.terminal_reason().cloned(),
             terminal_error: self.terminal_error.clone(),
@@ -3070,5 +3072,48 @@ mod tests {
         let _ = pty.close(&sid_ok).await;
         let _ = pty.close(&sid_exp).await;
         let _ = pty.close(&sid_can).await;
+    }
+
+    #[tokio::test]
+    async fn dp10_21_snapshot_exposes_configured_max_steps_per_run() {
+        let ws = TempWorkspace::new("dp10_21_snapshot_max_steps");
+        let pty = Arc::new(PtyManager::new());
+        let approvals = Arc::new(tokio::sync::Mutex::new(ApprovalRegistry::new()));
+        let store = Arc::new(HistoryStore::open_in_memory().unwrap());
+        let registry = make_registry();
+
+        let sid = provision_bash(&registry, &pty, &ws, "run-dp10-21-max-steps").await;
+        let cfg = DelegationConfig {
+            max_steps_per_run: 7,
+            ..DelegationConfig::default()
+        };
+        let snap = registry
+            .start_registered_run(
+                "run-dp10-21-max-steps".to_string(),
+                sid.clone(),
+                sample_analysis(),
+                make_plan(vec![safe_step(1, "pwd", ws.path())]),
+                "custom limit".to_string(),
+                Some(ws.path_str()),
+                Some(ws.path_str()),
+                Some("/bin/bash".to_string()),
+                Vec::new(),
+                cfg,
+                RunDriverSource::MockDriver(Arc::new(ScriptedDriver { fail_message: None })),
+                Arc::clone(&pty),
+                Arc::clone(&approvals),
+                Arc::clone(&store),
+                None,
+                1_000,
+            )
+            .await
+            .unwrap();
+        assert_eq!(snap.snapshot.max_steps, 7);
+        let serialized = serde_json::to_value(&snap.snapshot).unwrap();
+        assert_eq!(serialized["max_steps"], 7);
+
+        let _ =
+            poll_until_terminal(&registry, "run-dp10-21-max-steps", Duration::from_secs(5)).await;
+        let _ = pty.close(&sid).await;
     }
 }

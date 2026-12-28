@@ -647,4 +647,83 @@ describe('Phase 8 Step 8.3: AgentRunPanel & lifecycle helpers', () => {
       })
     ).rejects.toThrow('EACCES: restricted');
   });
+
+  it('shows step-limit notice when planned steps exceed snapshot.max_steps using the actual limit', () => {
+    const makeSteps = (count: number) =>
+      Array.from({ length: count }, (_, idx) => ({
+        step_index: idx + 1,
+        objective: `Step ${idx + 1}`,
+        gate: 'allowed_agent_safe',
+        command_state: 'pending',
+        exit_code: null,
+        output_masked: null,
+      }));
+
+    // (a) Over default limit (23 > 20) in en-US and ja
+    const overDefault = makeSnapshot({
+      state: 'awaiting_approval',
+      driving: false,
+      total_steps_executed: 0,
+      max_steps: 20,
+      steps: makeSteps(23),
+    });
+    const htmlEn = renderToStaticMarkup(
+      <I18nProvider language="en-US">
+        <AgentRunPanel cwd={baseContext.cwd} context={baseContext} initialSnapshot={overDefault} />
+      </I18nProvider>
+    );
+    expect(htmlEn).toContain('data-testid="agent-run-step-limit-notice"');
+    expect(htmlEn).toContain(
+      'This plan has 23 steps, but execution stops at the configured limit of 20 steps by design.'
+    );
+
+    const htmlJa = renderToStaticMarkup(
+      <I18nProvider language="ja">
+        <AgentRunPanel cwd={baseContext.cwd} context={baseContext} initialSnapshot={overDefault} />
+      </I18nProvider>
+    );
+    expect(htmlJa).toContain('data-testid="agent-run-step-limit-notice"');
+    expect(htmlJa).toContain(
+      'この計画は 23 ステップありますが、仕様により実行は上限の 20 ステップまでです。'
+    );
+
+    // (b) At limit (20 <= 20) and omitted max_steps -> hidden
+    const atLimit = makeSnapshot({
+      max_steps: 20,
+      steps: makeSteps(20),
+    });
+    const htmlAtLimit = renderToStaticMarkup(
+      <I18nProvider language="ja">
+        <AgentRunPanel cwd={baseContext.cwd} context={baseContext} initialSnapshot={atLimit} />
+      </I18nProvider>
+    );
+    expect(htmlAtLimit).not.toContain('data-testid="agent-run-step-limit-notice"');
+
+    const withoutLimit = makeSnapshot({ steps: makeSteps(25) });
+    const htmlWithoutLimit = renderToStaticMarkup(
+      <I18nProvider language="en-US">
+        <AgentRunPanel cwd={baseContext.cwd} context={baseContext} initialSnapshot={withoutLimit} />
+      </I18nProvider>
+    );
+    expect(htmlWithoutLimit).not.toContain('data-testid="agent-run-step-limit-notice"');
+
+    // (c) Non-default limit (8 > 5) reflects 5, not hardcoded 20
+    const customLimit = makeSnapshot({
+      state: 'awaiting_approval',
+      driving: false,
+      total_steps_executed: 0,
+      max_steps: 5,
+      steps: makeSteps(8),
+    });
+    const htmlCustomJa = renderToStaticMarkup(
+      <I18nProvider language="ja">
+        <AgentRunPanel cwd={baseContext.cwd} context={baseContext} initialSnapshot={customLimit} />
+      </I18nProvider>
+    );
+    expect(htmlCustomJa).toContain('data-testid="agent-run-step-limit-notice"');
+    expect(htmlCustomJa).toContain(
+      'この計画は 8 ステップありますが、仕様により実行は上限の 5 ステップまでです。'
+    );
+    expect(htmlCustomJa).not.toContain('上限の 20');
+  });
 });

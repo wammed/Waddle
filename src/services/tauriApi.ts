@@ -1218,6 +1218,7 @@ export interface AgentRunSnapshot {
   state: AgentRunStateName;
   plan_revision: number;
   total_steps_executed: number;
+  max_steps?: number;
   replans_used: number;
   terminal_reason: Record<string, unknown> | null;
   terminal_error: string | null;

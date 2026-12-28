@@ -257,6 +257,7 @@ export interface Translations {
       sessionLockedBadge: string;
       goalLabel: string;
       progressLabel: (executed: number, total: number) => string;
+      stepLimitNotice: (planned: number, maxSteps: number) => string;
       replansLabel: (count: number) => string;
       revisionLabel: (rev: number) => string;
       stepsTitle: string;
@@ -884,6 +885,8 @@ export const translations: Record<Language, Translations> = {
         sessionLockedBadge: 'Session Locked (session_locked)',
         goalLabel: 'Goal',
         progressLabel: (executed: number, total: number) => `Steps: ${executed}/${total}`,
+        stepLimitNotice: (planned: number, maxSteps: number) =>
+          `This plan has ${planned} steps, but execution stops at the configured limit of ${maxSteps} steps by design.`,
         replansLabel: (count: number) => `Replans: ${count}`,
         revisionLabel: (rev: number) => `Rev ${rev}`,
         stepsTitle: 'Plan Steps',
@@ -1532,6 +1535,8 @@ export const translations: Record<Language, Translations> = {
         sessionLockedBadge: 'Session Locked (session_locked)',
         goalLabel: 'Goal',
         progressLabel: (executed: number, total: number) => `Steps: ${executed}/${total}`,
+        stepLimitNotice: (planned: number, maxSteps: number) =>
+          `This plan has ${planned} steps, but execution stops at the configured limit of ${maxSteps} steps by design.`,
         replansLabel: (count: number) => `Replans: ${count}`,
         revisionLabel: (rev: number) => `Rev ${rev}`,
         stepsTitle: 'Plan Steps',
@@ -2180,6 +2185,8 @@ export const translations: Record<Language, Translations> = {
         sessionLockedBadge: 'セッションロック中 (session_locked)',
         goalLabel: '目標',
         progressLabel: (executed: number, total: number) => `実行済み: ${executed}/${total}`,
+        stepLimitNotice: (planned: number, maxSteps: number) =>
+          `この計画は ${planned} ステップありますが、仕様により実行は上限の ${maxSteps} ステップまでです。`,
         replansLabel: (count: number) => `再計画: ${count}`,
         revisionLabel: (rev: number) => `計画 Rev ${rev}`,
         stepsTitle: '計画ステップ',

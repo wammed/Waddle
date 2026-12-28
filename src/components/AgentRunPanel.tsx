@@ -878,6 +878,19 @@ export const AgentRunPanel: React.FC<AgentRunPanelProps> = ({
             <span>{r.revisionLabel(snapshot.plan_revision)}</span>
           </div>
 
+          {typeof snapshot.max_steps === 'number' &&
+            snapshot.max_steps > 0 &&
+            snapshot.steps.length > snapshot.max_steps && (
+              <div
+                className="history-status-notice warning"
+                role="note"
+                data-testid="agent-run-step-limit-notice"
+              >
+                <AlertTriangle size={13} />
+                <span>{r.stepLimitNotice(snapshot.steps.length, snapshot.max_steps)}</span>
+              </div>
+            )}
+
           {(snapshot.cancel_requested || snapshot.had_execution_deferred || snapshot.session_locked) && (
             <div className="agent-run-flags">
               {snapshot.cancel_requested && !isTerminal && (
