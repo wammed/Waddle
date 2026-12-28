@@ -3,7 +3,6 @@ import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { WebLinksAddon } from '@xterm/addon-web-links';
 import { Unicode11Addon } from '@xterm/addon-unicode11';
-import { openUrl } from '@tauri-apps/plugin-opener';
 import { CanvasAddon } from '@xterm/addon-canvas';
 import { SearchAddon } from '@xterm/addon-search';
 import {
@@ -311,8 +310,8 @@ export const SingleTerminalView: React.FC<SingleTerminalViewProps> = ({
     }
     term.loadAddon(
       new WebLinksAddon((_event, uri) => {
-        openUrl(uri).catch((err) => {
-          console.warn('openUrl failed, falling back to window.open:', err);
+        TauriApi.openExternalUrl(uri).catch((err) => {
+          console.warn('openExternalUrl failed, falling back to window.open:', err);
           window.open(uri, '_blank');
         });
       })

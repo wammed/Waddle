@@ -25,10 +25,6 @@ vi.mock('@tauri-apps/api/webview', () => ({
   })),
 }));
 
-vi.mock('@tauri-apps/plugin-opener', () => ({
-  openUrl: vi.fn(),
-}));
-
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: vi.fn(),
   convertFileSrc: vi.fn((s: string) => s),
@@ -900,5 +896,40 @@ describe('SettingsModal - D-P10-16 File Creation & tee 4 Toggles', () => {
     expect(html).not.toMatch(/data-testid="toggle-agent-allow-tee"[^>]*checked=""/);
     expect(html).not.toMatch(/data-testid="toggle-pipeline-allow-file-creation"[^>]*checked=""/);
     expect(html).toMatch(/data-testid="toggle-pipeline-allow-tee"[^>]*checked=""/);
+  });
+});
+
+describe('TauriApi.openExternalUrl (opener replacement)', () => {
+  it('rejects outside Tauri runtime so callers fall back to window.open', async () => {
+    const prevWindow = (globalThis as Record<string, unknown>).window;
+    delete (globalThis as Record<string, unknown>).window;
+    try {
+      await expect(TauriApi.openExternalUrl('https://tauri.app/')).rejects.toThrow(
+        'open_external_url requires Tauri backend runtime'
+      );
+    } finally {
+      if (prevWindow !== undefined) {
+        (globalThis as Record<string, unknown>).window = prevWindow;
+      }
+    }
+  });
+
+  it('invokes open_external_url command with url when running inside Tauri', async () => {
+    const prevWindow = (globalThis as Record<string, unknown>).window;
+    (globalThis as Record<string, unknown>).window = { __TAURI_INTERNALS__: {} };
+    const invokeMock = vi.mocked(invoke);
+    invokeMock.mockResolvedValueOnce(undefined);
+    try {
+      await TauriApi.openExternalUrl('https://github.com/wammed/Waddle');
+      expect(invokeMock).toHaveBeenCalledWith('open_external_url', {
+        url: 'https://github.com/wammed/Waddle',
+      });
+    } finally {
+      if (prevWindow === undefined) {
+        delete (globalThis as Record<string, unknown>).window;
+      } else {
+        (globalThis as Record<string, unknown>).window = prevWindow;
+      }
+    }
   });
 });

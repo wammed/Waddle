@@ -440,6 +440,13 @@ export const TauriApi = {
     return await invoke('reveal_in_file_manager', { path });
   },
 
+  async openExternalUrl(url: string): Promise<void> {
+    if (!isTauri()) {
+      throw new Error('open_external_url requires Tauri backend runtime');
+    }
+    return await invoke('open_external_url', { url });
+  },
+
   async listDirectoryFiles(path: string): Promise<string[]> {
     try {
       const listing = await this.readDirectory(path, false);

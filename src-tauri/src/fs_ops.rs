@@ -461,24 +461,43 @@ pub fn reveal_in_file_manager(path: String) -> Result<(), String> {
             .arg(target_dir)
             .spawn()
             .map_err(|e| format!("ファイルマネージャーの起動に失敗しました: {}", e))?;
+        Ok(())
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(not(target_os = "linux"))]
     {
-        std::process::Command::new("open")
-            .arg("-R")
-            .arg(&path)
-            .spawn()
-            .map_err(|e| format!("ファイルマネージャーの起動に失敗しました: {}", e))?;
+        let _ = target_dir;
+        Err("このプラットフォームではファイルマネージャーの起動に対応していません。".to_string())
     }
-    #[cfg(target_os = "windows")]
-    {
-        std::process::Command::new("explorer")
-            .arg(format!("/select,{}", path))
-            .spawn()
-            .map_err(|e| format!("ファイルマネージャーの起動に失敗しました: {}", e))?;
-    }
+}
 
-    Ok(())
+fn validate_external_url(url: &str) -> Result<&str, String> {
+    let url = url.trim();
+    if url.is_empty() || (!url.starts_with("http://") && !url.starts_with("https://")) {
+        return Err("許可されている URL スキームは http:// または https:// のみです。".to_string());
+    }
+    if url.chars().any(char::is_control) {
+        return Err("URL に制御文字を含めることはできません。".to_string());
+    }
+    Ok(url)
+}
+
+#[tauri::command]
+pub fn open_external_url(url: String) -> Result<(), String> {
+    let validated = validate_external_url(&url)?;
+
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(validated)
+            .spawn()
+            .map_err(|e| format!("外部 URL の起動に失敗しました: {}", e))?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = validated;
+        Err("このプラットフォームでは外部 URL の起動に対応していません。".to_string())
+    }
 }
 
 #[cfg(test)]
@@ -702,5 +721,40 @@ mod tests {
         assert!(!res15.has_more);
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_validate_external_url_allows_only_http_and_https() {
+        assert_eq!(
+            validate_external_url("https://github.com/wammed/Waddle").unwrap(),
+            "https://github.com/wammed/Waddle"
+        );
+        assert_eq!(
+            validate_external_url("http://example.com/?a=1&b=2").unwrap(),
+            "http://example.com/?a=1&b=2"
+        );
+        assert_eq!(
+            validate_external_url("  https://tauri.app/  ").unwrap(),
+            "https://tauri.app/"
+        );
+
+        for rejected in [
+            "",
+            "   ",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "ftp://example.com/file",
+            "data:text/html,<h1>hi</h1>",
+            "mailto:test@example.com",
+            "HTTP://example.com",
+            "https://example.com/\nfoo",
+            "https://example.com/\0bar",
+        ] {
+            assert!(
+                validate_external_url(rejected).is_err(),
+                "expected URL to be rejected: {:?}",
+                rejected
+            );
+        }
     }
 }

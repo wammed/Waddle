@@ -64,8 +64,9 @@ pub use clipboard_ops::*;
 pub use editor_ops::*;
 
 pub use fs_ops::{
-    create_directory, create_file, delete_entry, delete_file, read_directory, read_file,
-    rename_entry, rename_file, reveal_in_file_manager, write_file, DirectoryListing, FileEntry,
+    create_directory, create_file, delete_entry, delete_file, open_external_url, read_directory,
+    read_file, rename_entry, rename_file, reveal_in_file_manager, write_file, DirectoryListing,
+    FileEntry,
 };
 pub use git_ops::*;
 pub use system::*;
@@ -1607,7 +1608,6 @@ pub fn run() {
     };
 
     tauri::Builder::default()
-        .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_dialog::init())
         .manage(state)
@@ -1647,6 +1647,7 @@ pub fn run() {
             rename_entry,
             rename_file,
             reveal_in_file_manager,
+            open_external_url,
             check_ollama_status,
             ai_backend_check_connection,
             ai_backend_get_auth_status,

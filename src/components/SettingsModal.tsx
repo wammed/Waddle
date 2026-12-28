@@ -55,7 +55,6 @@ import {
 } from '../services/aiSettingsState';
 import { useI18n, translations } from '../i18n';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
-import { openUrl } from '@tauri-apps/plugin-opener';
 
 const ACKNOWLEDGED_PROJECTS = [
   {
@@ -575,7 +574,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   };
 
   const handleOpenExternalUrl = (url: string) => {
-    openUrl(url).catch((err) => {
+    TauriApi.openExternalUrl(url).catch((err) => {
       console.warn('Failed to open external url:', err);
       if (typeof window !== 'undefined') {
         window.open(url, '_blank', 'noopener,noreferrer');
