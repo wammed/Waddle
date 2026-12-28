@@ -7,7 +7,9 @@ feature-depth = 1
 [advisories]
 unmaintained = "none"
 unsound = "none"
-ignore = []
+# Temporary ignore (2026-12-28): transitive zbus v5.19.0 via tauri-plugin-opener v2.7.3.
+# Tracked for removal in dedicated dependency-update step.
+ignore = ["RUSTSEC-2026-0724"]
 
 [licenses]
 allow = [
