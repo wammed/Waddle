@@ -1,6 +1,7 @@
 pub mod agent;
 pub mod agent_review;
 pub mod ai_backend;
+pub mod build_info;
 pub mod clipboard_ops;
 pub mod command_policy;
 pub mod config;
@@ -60,6 +61,7 @@ use watchdog::{
     WatchdogService, WatchdogSuppressionMetrics,
 };
 
+pub use build_info::*;
 pub use clipboard_ops::*;
 pub use editor_ops::*;
 
@@ -1558,6 +1560,7 @@ fn kitty_read_file(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    eprintln!("{}", build_info::current_build_info().format_log_line());
     let pty_manager = Arc::new(PtyManager::new());
     let config_manager = ConfigManager::new();
     let ai_credential_store = ai_backend::AiCredentialStore::new();
@@ -1667,6 +1670,7 @@ pub fn run() {
             pick_wallpaper_file,
             validate_wallpaper_path,
             get_system_info,
+            get_build_info,
             kitty_read_file,
             log_kitty_debug,
             history_upsert_record,

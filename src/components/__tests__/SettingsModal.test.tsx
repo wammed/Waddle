@@ -933,3 +933,99 @@ describe('TauriApi.openExternalUrl (opener replacement)', () => {
     }
   });
 });
+
+describe('SettingsModal - Build Identifier (D-P10-22)', () => {
+  it('renders full build info in About section and short form in footer without changing badge', () => {
+    const html = renderToStaticMarkup(
+      <SettingsModal
+        isOpen={true}
+        onClose={() => {}}
+        config={mockConfigEn}
+        onSaveConfig={() => {}}
+        initialBuildInfo={{
+          version: '0.1.0',
+          commit: 'fb1d756',
+          commit_date: '2026-12-28',
+          dirty: false,
+        }}
+      />
+    );
+    expect(html).toContain('v0.1.0 · MIT License');
+    expect(html).toContain('data-testid="settings-build-info-about"');
+    expect(html).toContain('Build fb1d756 · 2026-12-28 · clean');
+    expect(html).toContain('data-testid="settings-build-info-footer"');
+    expect(html).toContain('v0.1.0+fb1d756');
+  });
+
+  it('renders dirty and unknown variants cleanly and hides About line when buildInfo is null', () => {
+    const htmlDirty = renderToStaticMarkup(
+      <SettingsModal
+        isOpen={true}
+        onClose={() => {}}
+        config={mockConfigEn}
+        onSaveConfig={() => {}}
+        initialBuildInfo={{
+          version: '0.1.0',
+          commit: 'fb1d756',
+          commit_date: '2026-12-28',
+          dirty: true,
+        }}
+      />
+    );
+    expect(htmlDirty).toContain('Build fb1d756 · 2026-12-28 · dirty');
+    expect(htmlDirty).toContain('v0.1.0+fb1d756-dirty');
+
+    const htmlUnknown = renderToStaticMarkup(
+      <SettingsModal
+        isOpen={true}
+        onClose={() => {}}
+        config={mockConfigEn}
+        onSaveConfig={() => {}}
+        initialBuildInfo={{
+          version: '0.1.0',
+          commit: 'unknown',
+          commit_date: 'unknown',
+          dirty: false,
+        }}
+      />
+    );
+    expect(htmlUnknown).toContain('Build unknown');
+    expect(htmlUnknown).toContain('>v0.1.0<');
+
+    const htmlNull = renderToStaticMarkup(
+      <SettingsModal
+        isOpen={true}
+        onClose={() => {}}
+        config={mockConfigEn}
+        onSaveConfig={() => {}}
+        initialBuildInfo={null}
+      />
+    );
+    expect(htmlNull).not.toContain('data-testid="settings-build-info-about"');
+    expect(htmlNull).toContain('v0.1.0 · MIT License');
+  });
+
+  it('TauriApi.getBuildInfo returns mock outside Tauri and null when invoke rejects', async () => {
+    const prevWindow = (globalThis as Record<string, unknown>).window;
+    delete (globalThis as Record<string, unknown>).window;
+    try {
+      await expect(TauriApi.getBuildInfo()).resolves.toEqual({
+        version: '0.1.0',
+        commit: 'unknown',
+        commit_date: 'unknown',
+        dirty: false,
+      });
+
+      (globalThis as Record<string, unknown>).window = { __TAURI_INTERNALS__: {} };
+      const invokeMock = vi.mocked(invoke);
+      invokeMock.mockRejectedValueOnce(new Error('boom'));
+      await expect(TauriApi.getBuildInfo()).resolves.toBeNull();
+    } finally {
+      if (prevWindow === undefined) {
+        delete (globalThis as Record<string, unknown>).window;
+      } else {
+        (globalThis as Record<string, unknown>).window = prevWindow;
+      }
+    }
+  });
+});

@@ -33,7 +33,8 @@ import {
   Language,
 } from '../types';
 import { THEMES } from '../theme';
-import { TauriApi } from '../services/tauriApi';
+import { TauriApi, type BuildInfo } from '../services/tauriApi';
+import { formatBuildInfoFull, formatBuildInfoShort } from '../services/buildInfo';
 import { aiConnectionStore } from '../services/aiConnectionStatus';
 import {
   migrateLocalhostEndpointLocally,
@@ -108,6 +109,7 @@ interface SettingsModalProps {
   onSaveConfig: (newConfig: AppConfig) => void;
   initialAiStatus?: AiBackendStatusPayload | null;
   initialAuthStatus?: AiAuthStatus | null;
+  initialBuildInfo?: BuildInfo | null;
 }
 
 const inputStyle: React.CSSProperties = {
@@ -168,6 +170,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onSaveConfig,
   initialAiStatus = null,
   initialAuthStatus = null,
+  initialBuildInfo = null,
 }) => {
   const { t: globalT } = useI18n();
   const [formData, setFormData] = useState<AppConfig>({ ...config });
@@ -176,6 +179,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [aiStatus, setAiStatus] = useState<AiBackendStatusPayload | null>(initialAiStatus);
   const [isCheckingBackend, setIsCheckingBackend] = useState(false);
   const [authStatus, setAuthStatus] = useState<AiAuthStatus | null>(initialAuthStatus);
+  const [buildInfo, setBuildInfo] = useState<BuildInfo | null>(initialBuildInfo);
   const [bearerTokenInput, setBearerTokenInput] = useState('');
   const [isSavingAuth, setIsSavingAuth] = useState(false);
   const [authFeedback, setAuthFeedback] = useState<string | null>(null);
@@ -190,6 +194,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const prevIsOpenRef = useRef(false);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+
+  useEffect(() => {
+    let active = true;
+    void TauriApi.getBuildInfo().then((info) => {
+      if (active) {
+        setBuildInfo(info);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
   const latestAiConfigRef = useRef(formData.ai);
   latestAiConfigRef.current = formData.ai;
   const checkRequestSeqRef = useRef(0);
@@ -2802,6 +2818,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <div style={{ fontSize: '12px', fontWeight: 500, color: '#a5b4fc', marginTop: '2px' }}>
                       {t.settings.aboutTagline}
                     </div>
+                    {buildInfo && (
+                      <div
+                        data-testid="settings-build-info-about"
+                        style={{ fontSize: '12px', color: '#94a3b8', marginTop: '2px' }}
+                      >
+                        {formatBuildInfoFull(buildInfo)}
+                      </div>
+                    )}
                   </div>
                 </div>
               </div>
@@ -3037,13 +3061,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         </div>
 
         <div className="modal-footer" style={{ borderTop: '1px solid rgba(255,255,255,0.08)' }}>
-          <button className="btn-secondary" style={{ background: '#1b2234', color: '#f8fafc' }} onClick={onClose}>
-            {t.settings.cancelBtn}
-          </button>
-          <button id="btn-save-settings" className="btn-primary" onClick={handleSave}>
-            {savedSuccess ? <Check size={14} /> : <Save size={14} />}
-            <span>{savedSuccess ? t.settings.savedBtn : t.settings.saveBtn}</span>
-          </button>
+          <span
+            data-testid="settings-build-info-footer"
+            style={{ fontSize: '11px', color: '#64748b' }}
+          >
+            {buildInfo ? formatBuildInfoShort(buildInfo) : ''}
+          </span>
+          <div className="modal-actions">
+            <button className="btn-secondary" style={{ background: '#1b2234', color: '#f8fafc' }} onClick={onClose}>
+              {t.settings.cancelBtn}
+            </button>
+            <button id="btn-save-settings" className="btn-primary" onClick={handleSave}>
+              {savedSuccess ? <Check size={14} /> : <Save size={14} />}
+              <span>{savedSuccess ? t.settings.savedBtn : t.settings.saveBtn}</span>
+            </button>
+          </div>
         </div>
       </div>
     </div>

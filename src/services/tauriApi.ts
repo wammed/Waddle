@@ -447,6 +447,22 @@ export const TauriApi = {
     return await invoke('open_external_url', { url });
   },
 
+  async getBuildInfo(): Promise<BuildInfo | null> {
+    if (!isTauri()) {
+      return {
+        version: '0.1.0',
+        commit: 'unknown',
+        commit_date: 'unknown',
+        dirty: false,
+      };
+    }
+    try {
+      return await invoke<BuildInfo>('get_build_info');
+    } catch {
+      return null;
+    }
+  },
+
   async listDirectoryFiles(path: string): Promise<string[]> {
     try {
       const listing = await this.readDirectory(path, false);
@@ -1249,5 +1265,12 @@ export interface AgentCancelRunResponse {
   run_id: string;
   accepted: boolean;
   state: AgentRunStateName;
+}
+
+export interface BuildInfo {
+  version: string;
+  commit: string;
+  commit_date: string;
+  dirty: boolean;
 }
 
