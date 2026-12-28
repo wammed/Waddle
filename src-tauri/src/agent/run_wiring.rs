@@ -512,6 +512,7 @@ pub(crate) fn format_plan_stop_reason(stop_reason: Option<&PlanStopReason>) -> S
         Some(PlanStopReason::StepTimeout {
             step_index,
             timeout_secs,
+            ..
         }) => format!("Plan stopped: step #{step_index} timed out after {timeout_secs}s."),
         Some(PlanStopReason::ApprovalRequired { step_index }) => {
             format!("Plan stopped: step #{step_index} requires approval.")
@@ -2855,6 +2856,8 @@ mod tests {
                     kind: RunTimeoutKind::StepExecution {
                         step_index: 1,
                         timeout_secs: 120,
+                        started_at_ms: 1_000,
+                        via: "delegation".to_string(),
                     },
                 },
                 Some(dummy.clone()),

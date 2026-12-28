@@ -1050,6 +1050,8 @@ fn test_task_plan_state_transitions_and_loop_decision_types() {
             reason: PlanStopReason::StepTimeout {
                 step_index: 1,
                 timeout_secs: DEFAULT_STEP_TIMEOUT_SECS,
+                started_at_ms: 1_766_000_000_000,
+                via: "delegation".to_string(),
             },
         },
     ];
@@ -2457,15 +2459,53 @@ async fn test_delegation_step_timeout_stops_without_auto_continue() {
         ],
     );
 
+    let before_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
     let res = run_delegation(&driver, None, &timeout_cfg, build_delegation_input(plan))
         .await
         .expect("timeout should stop cleanly with StepTimeout");
+    let after_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
 
     assert_eq!(res.final_status, PlanStatus::Stopped);
-    assert!(matches!(
-        res.stop_reason,
-        Some(PlanStopReason::StepTimeout { step_index: 1, .. })
-    ));
+    let (started_at_ms, via) = match &res.stop_reason {
+        Some(PlanStopReason::StepTimeout {
+            step_index: 1,
+            started_at_ms,
+            via,
+            ..
+        }) => (*started_at_ms, via.as_str()),
+        other => panic!("expected StepTimeout(step_index=1), got {other:?}"),
+    };
+    assert_eq!(via, "delegation");
+    assert!(
+        started_at_ms >= before_ms && started_at_ms <= after_ms,
+        "started_at_ms={started_at_ms} must fall within dispatch window [{before_ms}, {after_ms}]"
+    );
+
+    // Verify both direct and aggregated terminal_reason JSON carry started_at_ms and via="delegation"
+    let direct_mapping =
+        crate::agent::run_state::map_plan_stop_reason(res.stop_reason.as_ref().unwrap());
+    let direct_json: serde_json::Value = serde_json::to_value(&direct_mapping.reason).unwrap();
+    assert_eq!(direct_json["reason"], "timeout");
+    assert_eq!(direct_json["kind"]["timeout_kind"], "step_execution");
+    assert_eq!(direct_json["kind"]["step_index"], 1);
+    assert_eq!(direct_json["kind"]["started_at_ms"], started_at_ms);
+    assert_eq!(direct_json["kind"]["via"], "delegation");
+
+    let aggregated = aggregate_delegation_result(&res);
+    let agg_mapping = crate::agent::run_state::map_aggregated_outcome(&aggregated.outcome).unwrap();
+    let agg_json: serde_json::Value = serde_json::to_value(&agg_mapping.reason).unwrap();
+    assert_eq!(agg_json["reason"], "timeout");
+    assert_eq!(agg_json["kind"]["timeout_kind"], "step_execution");
+    assert_eq!(agg_json["kind"]["step_index"], 1);
+    assert_eq!(agg_json["kind"]["started_at_ms"], started_at_ms);
+    assert_eq!(agg_json["kind"]["via"], "delegation");
+
     // Step 2 must NEVER auto-continue after timeout
     assert_eq!(res.total_steps_executed, 1);
     assert_eq!(res.step_records.len(), 1);
@@ -2473,6 +2513,140 @@ async fn test_delegation_step_timeout_stops_without_auto_continue() {
     assert_eq!(res.step_records[0].step_status, PlanStepStatus::Stopped);
     assert_eq!(res.final_plan.steps[1].status, PlanStepStatus::Pending);
     assert!(driver.replan_calls().is_empty());
+}
+
+#[tokio::test]
+async fn test_delegation_replan_timeout_records_via_replan_and_started_at_ms() {
+    struct SlowReplanDriver;
+
+    impl DelegationDriver for SlowReplanDriver {
+        fn run_investigation_step<'a>(
+            &'a self,
+            _step: &'a PlannedStep,
+            _subagent_input: SubagentInput,
+            _ctx: &'a DelegationRunContext,
+            _safe_executor: Option<&'a dyn AgentSafeCommandExecutor>,
+        ) -> BoxFuture<'a, AiResult<InvestigationResult>> {
+            panic!("not used")
+        }
+        fn run_analysis_step<'a>(
+            &'a self,
+            _step: &'a PlannedStep,
+            _subagent_input: SubagentInput,
+            _ctx: &'a DelegationRunContext,
+        ) -> BoxFuture<'a, AiResult<AnalysisResult>> {
+            panic!("not used")
+        }
+        fn run_review_step<'a>(
+            &'a self,
+            _step: &'a PlannedStep,
+            subagent_input: SubagentInput,
+            _current_plan: &'a TaskPlan,
+            _ctx: &'a DelegationRunContext,
+        ) -> BoxFuture<'a, AiResult<ReviewResult>> {
+            let mock = MockDelegationDriver::new(
+                vec![(
+                    ReviewVerdict::NeedsReinvestigation,
+                    PlanLoopDecision::Replan {
+                        reason: "need more context".to_string(),
+                    },
+                )],
+                vec![],
+            );
+            Box::pin(async move {
+                let dummy = simple_plan(1, 20, vec![]);
+                let ctx_dummy = DelegationRunContext {
+                    run_id: "r".to_string(),
+                    session_id: "s".to_string(),
+                    pane_id: None,
+                    workspace_root: None,
+                    cwd: None,
+                    shell: None,
+                    user_request: "u".to_string(),
+                    request_analysis: sample_request_analysis_result(
+                        RequestIntent::Investigate,
+                        true,
+                    ),
+                    history_context: None,
+                    recent_step_logs: vec![],
+                    older_step_summaries: vec![],
+                    latest_investigation: None,
+                    latest_analysis: None,
+                    latest_review: None,
+                    allow_file_creation: false,
+                    allow_tee: false,
+                    home_dir: None,
+                };
+                mock.run_review_step(
+                    &simple_step(1, SubagentRole::Review, None),
+                    subagent_input,
+                    &dummy,
+                    &ctx_dummy,
+                )
+                .await
+            })
+        }
+        fn replan_task<'a>(
+            &'a self,
+            _replan_reason: &'a str,
+            _next_revision: u32,
+            _remaining_step_budget: u32,
+            _ctx: &'a DelegationRunContext,
+        ) -> BoxFuture<'a, AiResult<TaskPlan>> {
+            Box::pin(async {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                Ok(simple_plan(2, 20, vec![]))
+            })
+        }
+    }
+
+    let timeout_cfg = DelegationConfig {
+        step_timeout: std::time::Duration::from_millis(40),
+        ..Default::default()
+    };
+    let plan = simple_plan(1, 20, vec![simple_step(1, SubagentRole::Review, None)]);
+    let before_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let res = run_delegation(
+        &SlowReplanDriver,
+        None,
+        &timeout_cfg,
+        build_delegation_input(plan),
+    )
+    .await
+    .expect("replan timeout should stop cleanly with StepTimeout");
+    let after_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+
+    assert_eq!(res.final_status, PlanStatus::Stopped);
+    let (step_index, started_at_ms, via) = match &res.stop_reason {
+        Some(PlanStopReason::StepTimeout {
+            step_index,
+            started_at_ms,
+            via,
+            ..
+        }) => (*step_index, *started_at_ms, via.as_str()),
+        other => panic!("expected replan StepTimeout, got {other:?}"),
+    };
+    assert_eq!(step_index, 0);
+    assert_eq!(via, "replan");
+    assert!(
+        started_at_ms >= before_ms && started_at_ms <= after_ms,
+        "replan started_at_ms={started_at_ms} must fall within dispatch window [{before_ms}, {after_ms}]"
+    );
+
+    let direct_mapping =
+        crate::agent::run_state::map_plan_stop_reason(res.stop_reason.as_ref().unwrap());
+    let json: serde_json::Value = serde_json::to_value(&direct_mapping.reason).unwrap();
+    assert_eq!(json["reason"], "timeout");
+    assert_eq!(json["kind"]["timeout_kind"], "step_execution");
+    assert_eq!(json["kind"]["step_index"], 0);
+    assert_eq!(json["kind"]["started_at_ms"], started_at_ms);
+    assert_eq!(json["kind"]["via"], "replan");
 }
 
 #[tokio::test]

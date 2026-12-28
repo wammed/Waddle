@@ -63,12 +63,30 @@ pub enum PlannedStepGate {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PlanStopReason {
-    StepLimitExceeded { actual_steps: usize, max_steps: u32 },
-    StepTimeout { step_index: u32, timeout_secs: u64 },
-    ApprovalRequired { step_index: u32 },
-    BlockedByPolicy { step_index: u32, reason: String },
-    ReplanLimitExceeded { replans: u32, max_replans: u32 },
-    Failed { reason: String },
+    StepLimitExceeded {
+        actual_steps: usize,
+        max_steps: u32,
+    },
+    StepTimeout {
+        step_index: u32,
+        timeout_secs: u64,
+        started_at_ms: i64,
+        via: String,
+    },
+    ApprovalRequired {
+        step_index: u32,
+    },
+    BlockedByPolicy {
+        step_index: u32,
+        reason: String,
+    },
+    ReplanLimitExceeded {
+        replans: u32,
+        max_replans: u32,
+    },
+    Failed {
+        reason: String,
+    },
     UserCancelled,
 }
 

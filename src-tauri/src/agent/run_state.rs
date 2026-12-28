@@ -100,7 +100,12 @@ pub enum RunLimitKind {
 #[serde(tag = "timeout_kind", rename_all = "snake_case")]
 pub enum RunTimeoutKind {
     /// Per-step execution timeout (default 120s, no automatic continuation).
-    StepExecution { step_index: u32, timeout_secs: u64 },
+    StepExecution {
+        step_index: u32,
+        timeout_secs: u64,
+        started_at_ms: i64,
+        via: String,
+    },
     /// Approval request expired before user decision (`ApprovalState::TimedOut`).
     ApprovalExpired {
         approval_id: String,
@@ -457,12 +462,16 @@ pub fn map_plan_stop_reason(stop_reason: &PlanStopReason) -> RunStopMapping {
         PlanStopReason::StepTimeout {
             step_index,
             timeout_secs,
+            started_at_ms,
+            via,
         } => RunStopMapping {
             target_state: AgentRunState::Failed,
             reason: RunTransitionReason::Timeout {
                 kind: RunTimeoutKind::StepExecution {
                     step_index: *step_index,
                     timeout_secs: *timeout_secs,
+                    started_at_ms: *started_at_ms,
+                    via: via.clone(),
                 },
             },
         },
@@ -558,12 +567,16 @@ pub fn map_aggregated_outcome(outcome: &AggregatedOutcomeStatus) -> Option<RunSt
         AggregatedOutcomeStatus::StoppedStepTimeout {
             step_index,
             timeout_secs,
+            started_at_ms,
+            via,
         } => Some(RunStopMapping {
             target_state: AgentRunState::Failed,
             reason: RunTransitionReason::Timeout {
                 kind: RunTimeoutKind::StepExecution {
                     step_index: *step_index,
                     timeout_secs: *timeout_secs,
+                    started_at_ms: *started_at_ms,
+                    via: via.clone(),
                 },
             },
         }),
@@ -1688,6 +1701,8 @@ mod tests {
                     kind: RunTimeoutKind::StepExecution {
                         step_index: 2,
                         timeout_secs: 120,
+                        started_at_ms: 2_000,
+                        via: "delegation".to_string(),
                     },
                 },
                 122_000,
@@ -1832,6 +1847,8 @@ mod tests {
                 PlanStopReason::StepTimeout {
                     step_index: 1,
                     timeout_secs: 120,
+                    started_at_ms: 1_000,
+                    via: "delegation".to_string(),
                 },
                 AgentRunState::Failed,
             ),

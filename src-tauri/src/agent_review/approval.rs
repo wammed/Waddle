@@ -2098,6 +2098,7 @@ pub fn record_phase4_outcome_audit(
                 AggregatedOutcomeStatus::StoppedStepTimeout {
                     step_index,
                     timeout_secs,
+                    ..
                 } => {
                     entries.push(build_masked_audit_entry(
                         "aud_p4_lim",

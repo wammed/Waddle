@@ -504,6 +504,7 @@ pub async fn run_delegation(
 
             current_plan.steps[idx].status = PlanStepStatus::Running;
             total_steps_executed += 1;
+            let started_at_ms = current_epoch_ms();
             let started = Instant::now();
 
             let step_exec = tokio::time::timeout(
@@ -528,6 +529,8 @@ pub async fn run_delegation(
                     let stop_reason = PlanStopReason::StepTimeout {
                         step_index: step_snapshot.step_index,
                         timeout_secs,
+                        started_at_ms,
+                        via: "delegation".to_string(),
                     };
                     current_plan.steps[idx].status = PlanStepStatus::Stopped;
                     current_plan.mark_stopped(stop_reason.clone());
@@ -720,6 +723,7 @@ pub async fn run_delegation(
 
             replans_used += 1;
             let next_revision = current_plan.revision.saturating_add(1);
+            let replan_started_at_ms = current_epoch_ms();
             let replan_res = tokio::time::timeout(
                 config.step_timeout,
                 driver.replan_task(&reason, next_revision, remaining_budget, &ctx),
@@ -731,6 +735,8 @@ pub async fn run_delegation(
                     current_plan.mark_stopped(PlanStopReason::StepTimeout {
                         step_index: 0,
                         timeout_secs: config.step_timeout.as_secs().max(1),
+                        started_at_ms: replan_started_at_ms,
+                        via: "replan".to_string(),
                     });
                     break 'plan_loop;
                 }
@@ -788,6 +794,13 @@ pub async fn run_delegation(
         step_logs_for_sliding_window: ctx.recent_step_logs,
         older_step_summaries: ctx.older_step_summaries,
     })
+}
+
+fn current_epoch_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
 }
 
 fn check_step_policy_gate(

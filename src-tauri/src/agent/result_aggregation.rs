@@ -45,7 +45,12 @@ pub enum AggregatedOutcomeStatus {
     /// Stopped because per-run cumulative step budget was exhausted (§7.3).
     StoppedStepLimitExceeded { actual_steps: usize, max_steps: u32 },
     /// Stopped because per-step timeout elapsed (§7.3: no automatic continuation).
-    StoppedStepTimeout { step_index: u32, timeout_secs: u64 },
+    StoppedStepTimeout {
+        step_index: u32,
+        timeout_secs: u64,
+        started_at_ms: i64,
+        via: String,
+    },
     /// Stopped because Option B replanning budget was exhausted.
     StoppedReplanLimitExceeded { replans: u32, max_replans: u32 },
     /// Stopped by explicit user cancellation.
@@ -526,9 +531,13 @@ fn resolve_outcome_status(
             PlanStopReason::StepTimeout {
                 step_index,
                 timeout_secs,
+                started_at_ms,
+                via,
             } => AggregatedOutcomeStatus::StoppedStepTimeout {
                 step_index: *step_index,
                 timeout_secs: *timeout_secs,
+                started_at_ms: *started_at_ms,
+                via: via.clone(),
             },
             PlanStopReason::ApprovalRequired { step_index } => {
                 AggregatedOutcomeStatus::IncompleteAwaitingApproval {
