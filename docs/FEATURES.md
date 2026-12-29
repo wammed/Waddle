@@ -14,7 +14,7 @@ Welcome to the comprehensive feature guide for **Waddle**, the AI-integrated, pr
 6. [🔎 In-Terminal Log Search (`Ctrl + Shift + F` / `Ctrl + F`)](#6--in-terminal-log-search-ctrl--shift--f--ctrl--f)
 7. [🚨 Intelligent Error Diagnosis & Smart False-Positive Suppression](#7--intelligent-error-diagnosis--smart-false-positive-suppression)
 8. [💬 Context-Aware Waddle Dock Sidebar & Chat Session Export](#8--context-aware-waddle-dock-sidebar--chat-session-export)
-9. [🦙 Auto-Discovery of Local Ollama Models & Line-Buffered Streaming](#9--auto-discovery-of-local-ollama-models--line-buffered-streaming)
+9. [🦙 Local AI Backends (Ollama / OpenAI-Compatible) & Line-Buffered Streaming](#9--local-ai-backends-ollama--openai-compatible--line-buffered-streaming)
 10. [⚡ High-Performance PTY & Zero-Lag 2D Canvas Acceleration](#10--high-performance-pty--zero-lag-2d-canvas-acceleration)
 11. [🎨 22 Premium Themes & High-Voltage Neon Collection](#11--22-premium-themes--high-voltage-neon-collection)
 12. [🌐 Multi-Language Support (English US / UK, 日本語)](#12--multi-language-support-english-us--uk-日本語)
@@ -29,7 +29,9 @@ Welcome to the comprehensive feature guide for **Waddle**, the AI-integrated, pr
 21. [🔗 Visual Pipeline Builder (`Ctrl + Shift + P`)](#21--visual-pipeline-builder-ctrl--shift--p)
 22. [📜 Project-Specific & Global Common AI Rules (`.waddle/` & `~/.config/waddle/`)](#22--project-specific--global-common-ai-rules-waddle--configwaddle)
 23. [📜 High-Performance Overlay Scrollbar](#23--high-performance-overlay-scrollbar)
-24. [⌨️ Complete Keybindings Reference](#️-complete-keybindings-reference)
+24. [🐚 Shell Integration (OSC 133)](#27--shell-integration-osc-133)
+25. [⚙️ Configuration & Settings Reference (`config.json`)](#28-️-configuration--settings-reference-configjson)
+26. [⌨️ Complete Keybindings Reference](#29-️-complete-keybindings-reference)
 
 ---
 
@@ -290,17 +292,26 @@ Rather than building an all-encompassing heavyweight editor, Waddle intentionall
 
 ---
 
-### 9. 🦙 Auto-Discovery of Local Ollama Models & Line-Buffered Streaming
+### 9. 🦙 Local AI Backends (Ollama / OpenAI-Compatible) & Line-Buffered Streaming
 
-- **Model Auto-Detection**:
-  - Dynamically queries `http://localhost:11434/api/tags` to populate installed models (`llama3.2`, `qwen2.5-coder`, `deepseek-r1`, `codellama`, etc.).
-- **Line-Buffered Chunk Assembler**:
-  - HTTP chunks from Ollama are accumulated into a buffer across TCP packet boundaries.
-  - Incomplete JSON lines are reconstructed before deserialization, completely eliminating dropped tokens or truncated responses.
-- **64KB Chunk Buffer Guard**:
-  - Enforces a 64KB line length limit in `stream_ollama` to guard against memory exhaustion from malformed streaming streams.
-- **100% Offline**:
-  - Zero telemetry, zero external API keys, zero cloud egress.
+Waddle supports three local server styles across two backend providers (`ollama` and `openai_compatible`): **Ollama**, **LM Studio**, and **llama.cpp** (`llama-server`).
+
+- **Endpoint Format & Security Constraints (`LocalAiEndpoint::parse`)**:
+  - Allowed URLs must use `http://` or `https://`, literal IPv4 `127.0.0.1`, and an explicit non-privileged port (`1024..=65535`).
+  - Defaults: Ollama `http://127.0.0.1:11434`, OpenAI-compatible (LM Studio / `llama-server` etc.) `http://127.0.0.1:1234/v1`.
+  - Hostnames (including `localhost`), IPv6 (`::1`), RFC1918 LAN IPs, remote IPs, queries, fragments, and userinfo (`@`) are strictly rejected. Legacy `localhost` entries show a one-click migration banner to `127.0.0.1` in Settings (`Ctrl + ,`).
+- **Model Discovery & Selection**:
+  - **Ollama**: Queries `http://127.0.0.1:11434/api/tags` to populate installed models (`llama3.2`, `qwen2.5-coder`, etc.).
+  - **OpenAI-Compatible**: Queries the configured `/v1/models` endpoint (LM Studio, `llama-server`, etc.) after clicking **Check Connection** in Settings, or lets you pick/enter the served model ID.
+- **Credential Storage (Bearer Tokens)**:
+  - Optional Bearer tokens for local OpenAI-compatible servers are persisted exclusively by the Rust backend at `$XDG_CONFIG_HOME/waddle/ai_credentials.json` (typically `~/.config/waddle/ai_credentials.json`) with directory mode `0700` and file mode `0600`.
+  - Secrets are never stored in `config.json` or `localStorage`, and only the redacted `AuthStatus` (`configured` state, never the token value) is sent to the frontend.
+- **Daily-Use Workflow**:
+  - Switch providers and models in Settings (`Ctrl + ,` → AI Backend). For typical local workflows, run `ollama serve` or start LM Studio / `llama-server` bound to `127.0.0.1`, click **Check Connection**, select the model, and save.
+- **Line-Buffered Chunk Assembler & 64KB Guard**:
+  - HTTP chunks are accumulated across TCP packet boundaries and decoded line-by-line to prevent dropped tokens or truncated JSON lines, guarded by a 64KB line-length cap.
+- **100% Local**:
+  - Zero telemetry and zero cloud egress (`ReqwestLocalTransport` sets `.no_proxy()` and `Policy::none()`).
 
 ---
 
@@ -373,7 +384,7 @@ Rather than building an all-encompassing heavyweight editor, Waddle intentionall
 - **Sensitive Credential Shield**:
   - Completely blocks reading, writing, and deletion of SSH private keys (`~/.ssh/id_rsa`, `id_ed25519`, etc.), GPG private keys (`~/.gnupg/private-keys-v1.d`), Linux keyrings (`~/.local/share/keyrings`), shell startup files (`.bashrc`, `.zshrc`, etc.), and `~/.config` root. Public keys (`.pub`) and `known_hosts` remain safely readable.
 - **Ollama SSRF & Cloud Metadata Defense**:
-  - `validate_ollama_endpoint` strictly blocks local link-local and cloud metadata addresses (`169.254.169.254`, IPv6 `[fd00:ec2::254]`), preventing SSRF attacks aimed at exfiltrating AWS/GCP/Azure instance IAM credentials.
+  - `LocalAiEndpoint::parse` strictly permits only `http(s)://127.0.0.1:<1024..=65535>` IPv4 literals (blocking link-local, cloud metadata, LAN, and remote addresses), while `ReqwestLocalTransport` disables proxies and redirects.
 - **Git Branch Ref Strict Sanitization**:
   - `git_checkout_branch` and `git_create_branch` sanitize branch arguments, strictly rejecting leading hyphens (preventing CLI option injection like `-D` or `--help`), control characters, spaces, and `..` path sequences.
 - **Indirect Prompt Injection Defense**:
@@ -757,15 +768,12 @@ flowchart TD
      - Unchecked piped remote execution: `curl ... | bash`, `wget ... | sh`, `bash <(...)`, `python <(...)`
    - Rejected unconditionally at the Rust kernel boundary (`Err`), preventing even confirmed executions.
 
-#### 2. SSRF, DNS Rebinding & HTTP Redirect Defense (`validate_ollama_endpoint`)
-- **Pre-Flight Synchronous DNS Resolution**:
-  - Resolves hostnames via `std::net::ToSocketAddrs` to inspect the exact resolved IP addresses prior to initiating any HTTP requests.
-  - Neutralizes DNS Rebinding attacks by rejecting connections if *any* resolved address belongs to:
-    - IPv4 Link-Local / Cloud Metadata: `169.254.0.0/16` (including `169.254.169.254`)
-    - IPv6 Cloud Metadata: `[fd00:ec2::254]`
-    - IPv6 Link-Local: `fe80::/10`
-- **Redirect Disablement**:
-  - Configures `reqwest::redirect::Policy::none()` on all internal AI HTTP clients, preventing attackers from using external servers to 302-redirect requests into internal AWS/GCP/Azure instance metadata services.
+#### 2. Local-Only AI Endpoint Isolation & HTTP Redirect Defense (`LocalAiEndpoint::parse`)
+- **Strict IPv4 Loopback Allowlist**:
+  - Validates AI backend URLs strictly against `http(s)://127.0.0.1:<1024..=65535>` with Stage-2 structural verification via `reqwest::Url::parse` (`verify_url_invariants`).
+  - Rejects `localhost`, `::1`, RFC1918 LAN IPs, link-local/cloud metadata (`169.254.0.0/16`, `fd00:ec2::254`, `fe80::/10`), DNS hostnames, remote IPs, alternate IPv4 notations, userinfo, queries, and fragments.
+- **No DNS Resolution, Proxy Bypass & Redirect Blocking**:
+  - Performs no DNS resolution for AI requests (eliminating DNS rebinding). `ReqwestLocalTransport` sets `.no_proxy()` and `reqwest::redirect::Policy::none()`, re-verifies the target URL before sending, and explicitly rejects 3xx responses.
 
 #### 3. Untrusted Project Rules & LLM Output Clamping
 - **Untrusted Context Encapsulation**:
@@ -829,7 +837,40 @@ flowchart TD
 
 ---
 
-## 27. ⌨️ Complete Keybindings Reference
+### 27. 🐚 Shell Integration (OSC 133)
+
+- **How It Works**:
+  - Waddle injects lightweight shell integration scripts (`auto` mode by default) that emit **OSC 133** markers to track prompt boundaries, command execution start/end, exit codes, and durations. These events power reliable command history recording, error diagnosis, and Watchdog triggers.
+- **Supported Shells**:
+  - **`bash`**, **`zsh`**, and **`fish`** (verified in the Phase 10 Step 10.2 Shell Matrix).
+- **Modes (`terminal.shell_integration`)**:
+  - `auto` (default): Automatically injects integration for supported shells.
+  - `off`: Disables integration completely (`disabled` state).
+- **Behavior When `off`, `unsupported`, or `fallback`**:
+  - The terminal continues to work normally as a standard interactive shell. Only automated OSC 133-dependent features (precise command boundary detection, exit-code-based history capture, and automatic duration recording) are inactive.
+
+---
+
+### 28. ⚙️ Configuration & Settings Reference (`config.json`)
+
+- **Configuration File Location**:
+  - Stored at `$XDG_CONFIG_HOME/waddle/config.json` (typically `~/.config/waddle/config.json`), protected with directory permissions `0700` and file permissions `0600`.
+  - AI Bearer tokens are stored separately in `$XDG_CONFIG_HOME/waddle/ai_credentials.json` (`0600`), never inside `config.json`.
+- **Key Settings Groups (Settings Modal: `Ctrl + ,`)**:
+  - **AI Backend**: Provider (`ollama` / `openai_compatible`), endpoints (`127.0.0.1` only), model selection, connection check, and Bearer token status (see [§9](#9--local-ai-backends-ollama--openai-compatible--line-buffered-streaming)).
+  - **Watchdog Toggles** (`terminal.*`):
+    - `watchdog_enabled` (default: `true`): Master switch for autonomous error monitoring.
+    - `watchdog_auto_analyze` (default: `true`): Automatically requests local AI analysis on detected failures (disabled when `watchdog_enabled` is off).
+  - **D-B4 Relaxation Toggles** (`ai.*`, independent per route, all default: `false`):
+    - `agent_allow_file_creation` / `agent_allow_tee`: Allows new-file creation (`touch` / single-target `cp` / `mkdir` / non-existing redirects) or `tee` in Agent runs as approval-gated `Review` instead of `Block`.
+    - `pipeline_allow_file_creation` / `pipeline_allow_tee`: Same opt-in controls independently for Pipelines (capped at `Review`).
+    - Current on/off states are displayed (read-only) inside the Agent and Pipeline Dock tabs.
+  - **Shell Integration**: `terminal.shell_integration` (`auto` / `off`, default: `auto`; see [§27](#27--shell-integration-osc-133)).
+  - **Build Identifier (D-P10-22)**: Displayed in the Settings modal **About / Licenses** section (full form: `Build <hash> · <date> · clean|dirty`) and the **modal footer left corner** (short form: `v0.1.0+<hash>`). Also logged once to `stderr` at startup (`waddle build: ...`).
+
+---
+
+## 29. ⌨️ Complete Keybindings Reference
 
 | Shortcut | Context | Action |
 | :--- | :--- | :--- |

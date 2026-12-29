@@ -70,7 +70,9 @@
 - [Ollama](https://ollama.com/) (完全ローカル AI エンジン)
 - **Nerd Fonts (推奨)**: Waddle はフォントを同梱しません。グリフやアイコンを最適に描画するため、ホスト OS に JetBrainsMono NF、FiraCode NF 等のインストールを推奨します（詳細は[ライセンス条項](#フォントおよびライセンスについて-fonts--licensing)参照）。
 
-### 2. Ollama のセットアップ
+### 2. ローカル AI バックエンドのセットアップ (Ollama / OpenAI 互換)
+
+Waddle は **Ollama** に加え、**LM Studio** や **llama.cpp**（`llama-server`）等のローカル **OpenAI 互換** サーバにも対応しています。エンドポイントは `http(s)://127.0.0.1:<1024..=65535>` のみに厳格制限されています（既定値：Ollama `http://127.0.0.1:11434`、OpenAI 互換 `http://127.0.0.1:1234/v1`）。
 
 ```bash
 # Ollama デーモンを起動
@@ -82,6 +84,8 @@ ollama pull llama3.2
 # またはコーディング特化モデル
 ollama pull qwen2.5-coder
 ```
+
+> 📖 **OpenAI 互換バックエンド（LM Studio / llama.cpp）の設定方法、モデル選択、資格情報の保存先（`ai_credentials.json`）については [docs/FEATURES.ja.md §9](docs/FEATURES.ja.md#9--ローカル-ai-バックエンドollama--openai-互換--行バッファリングストリーミング) を参照してください。**
 
 ### 3. 開発モードでの起動
 
@@ -118,13 +122,15 @@ npm run install:local
 
 > 💡 **起動方法**: インストール完了後、COSMIC ランチャー（`Super` キー）またはアプリケーションライブラリから **"Waddle"** を検索して起動できます。また、ターミナルから `waddle` コマンドでも起動可能です（`$HOME/.local/bin` が `$PATH` に含まれている必要があります）。
 
-### 5. プロダクションビルド & Pacman パッケージング
+### 5. プロダクションビルド & ローカル Pacman パッケージング
+
+Waddle の配布形態は **ソースコードのみ公開**（ビルド済みバイナリ・パッケージの公式配布は行いません）です。以下のスクリプトは Arch Linux / CachyOS 環境でのローカルビルド・インストール用です：
 
 ```bash
-# Arch Linux 向けネイティブ Pacman パッケージ (.pkg.tar.zst) をビルド
+# Arch Linux 向けネイティブ Pacman パッケージ (.pkg.tar.zst) をローカルビルド
 npm run package
 
-# システムへのインストール (Arch Linux / CachyOS / Manjaro):
+# ローカルビルドしたパッケージのインストール (Arch Linux / CachyOS / Manjaro):
 sudo pacman -U src-tauri/target/release/bundle/pacman/waddle-0.1.0-1-x86_64.pkg.tar.zst
 ```
 *スタンドアロン実行ファイル出力先: `src-tauri/target/release/waddle` (~18 MB)。*
@@ -138,7 +144,7 @@ sudo pacman -U src-tauri/target/release/bundle/pacman/waddle-0.1.0-1-x86_64.pkg.
 - 📝 **設定ファイル特化・安全設計の内蔵エディタ (`Ctrl + E`)**: dotfiles や YAML/JSON 等の安全な編集に特化。Monaco 不採用の超軽量デュアルレイヤー、ReDoS 排除、UID 所有権検証、最大 6 世代 AutoSave を完備。
 - 🪟 **柔軟なマルチペイン分割**: 1〜4 画面（全10プリセット）に対応し、キーボードや境界線ドラッグによるリサイズ・スワップ・ズーム（`Alt + Z`）をサポート。
 - 🖼️ **Kitty 画像プロトコル完全対応**: `yazi`, `ranger`, `fastfetch` 等の CLI/TUI ツールからの画像描画を完全サポート。安全なサンドボックスで DoS を防御。
-- 🛡️ **Rust コア集約セキュリティ境界 (`CommandPolicy`)**: 全コマンドを `Safe`, `Review`, `Block` で機械的判定。SSRF/DNS Pinning やリアルタイム機密情報マスク（`SecretMasker`）を内蔵。
+- 🛡️ **Rust コア集約セキュリティ境界 (`CommandPolicy`)**: 全コマンドを `Safe`, `Review`, `Block` で機械的判定。ローカル限定 AI エンドポイント隔離（`127.0.0.1` 許可リスト・`.no_proxy()`・リダイレクト拒否）やリアルタイム機密情報マスク（`SecretMasker`）を内蔵。
 - 🎨 **全22種のネオンテーマ & 背景壁紙**: 透過・ぼかしのリアルタイムプレビュー、ホスト OS の Nerd Fonts による美しいターミナル描画。
 
 > 📖 **全 24 機能の詳細解説や内蔵エディタの機能制限マトリクスは [💡 機能仕様書 (docs/FEATURES.ja.md)](docs/FEATURES.ja.md) をご覧ください。**
@@ -171,7 +177,7 @@ Waddle の詳しいアーキテクチャや技術ドキュメントは `docs/` �
 - **[💡 機能仕様書 (docs/FEATURES.ja.md)](docs/FEATURES.ja.md)**: 全24機能の網羅的な技術仕様 & 設計思想
 - **[⌨️ ショートカットキー操作ガイド (docs/SHORTCUTS.ja.md)](docs/SHORTCUTS.ja.md)**: キーバインドの完全リファレンス
 - **[📐 アーキテクチャ解説 (docs/ARCHITECTURE.ja.md)](docs/ARCHITECTURE.ja.md)**: PTYコア、IPC境界、プロセス管理の内部機構
-- **[🛡️ セキュリティポリシー (docs/SECURITY.ja.md)](docs/SECURITY.ja.md)**: 脅威モデル、多層防御、SSRF/DNS Pinning仕様
+- **[🛡️ セキュリティポリシー (docs/SECURITY.ja.md)](docs/SECURITY.ja.md)**: 脅威モデル、多層防御、ローカル限定 AI エンドポイント隔離（`127.0.0.1` 許可リスト・`.no_proxy()`・リダイレクト拒否）
 - **[📄 ライセンスおよびサードパーティ通知 (LICENSES.ja.md)](LICENSES.ja.md)**: ソース配布方針、依存クレート管理（`cargo-deny`）、フォント規約
 - **[🛡️ IP デューデリジェンス記録書 (IP_COMPLIANCE.ja.md)](IP_COMPLIANCE.ja.md)**: アイコン意匠プロヴェナンス、類似性検証、IPデューデリジェンス記録
 - **[🎨 アイコンデザイン・IPレビュー履歴 (ICON_DESIGN_HISTORY.ja.md)](ICON_DESIGN_HISTORY.ja.md)**: Waddle アイコンのAI生成・類似性監査履歴
@@ -180,7 +186,7 @@ Waddle の詳しいアーキテクチャや技術ドキュメントは `docs/` �
 
 ## 🧪 テスト & 品質保証
 
-Waddle は、単一コマンドおよび Git フック（Lefthook）で連動する多層テストパイプラインを備えています：
+Waddle は、単一コマンド・Git フック（Lefthook）・GitHub Actions CI（6 ジョブ：`Security & Dependency Audit`、`Rust Backend Tests & Clippy`、`Frontend Unit & Coverage`、`Build Verification`、`Playwright Memory Audit`、`Playwright Visual Regression`）で連動する多層テストパイプラインを備えています：
 
 ```bash
 # 全自動テストパイプラインの実行 (Security + Unit/Coverage + Visual + Memory)
@@ -188,8 +194,19 @@ npm run test:all
 
 # 各個別テストの実行
 npm run test:unit      # Vitest (カバレッジ計測) + Cargo test
-npm run test:security  # Gitleaks + Secretlint + cargo-audit + cargo-deny
+npm run test:security  # Gitleaks + Secretlint + cargo-audit + cargo-deny + security_regression
+npm run test:visual    # Playwright 視覚的回帰スナップショット
+npm run test:memory    # Playwright CDP メモリ & DOM リーク監査
 ```
+
+---
+
+## ⚠️ 既知の制限
+
+以下は極端な合成出力負荷の計測（Step 10.6、HEAD `c2dc182`）で確認された制限事項であり、通常のビルド・テスト・対話利用の範囲では観測されていません：
+
+- **大量出力継続時のメモリ増大**: 複数ペインで大量行を高速に出力し続けると（例：4 ペイン連続洪水）、Web プロセスのメモリ使用量が大きく増えることがあります（実測ピーク PSS 合計 約 3.26GB）。出力停止後もアイドル水準まで完全には戻りません（実測 約 758MB で横ばい、アイドル時 約 532MB）。
+- **出力洪水中の表示遅延**: 上記の状況では打鍵の表示が追いつかなくなることがあります。`Ctrl+C` による中断は有効です。
 
 ---
 

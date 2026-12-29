@@ -89,7 +89,7 @@ Waddle is built on a hybrid architecture combining a high-performance **Rust bac
 - **Subsystem Modules**:
   - `pty.rs`: Pseudo-terminal allocation, output stream coalescing, UTF-8 decoders, process group lifecycle control, non-blocking `waitpid` zombie harvesting, and Git branch ref validation.
   - `command_policy.rs`: Absolute Rust-level execution security engine evaluating commands into `Safe`, `Review`, and `Block` tiers before writing to PTY.
-  - `ai.rs`: Ollama HTTP client, line-buffered SSE chunk assembly, prompt templates, SSRF/DNS-rebinding protection with synchronous IP verification, redirect prevention, untrusted project rules isolation, and two-tier hierarchical AI rules resolution.
+  - `ai_backend/`: Local AI backend adapters (Ollama & OpenAI-compatible such as LM Studio / `llama.cpp`), line-buffered SSE/JSON chunk assembly, prompt templates, strict `127.0.0.1` IPv4 allowlist (`LocalAiEndpoint::parse`), `.no_proxy()` and redirect prevention (`ReqwestLocalTransport`), untrusted project rules isolation, and Rust-only credential storage (`ai_credentials.json`).
   - `config.rs`: Atomic read/write operations for `~/.config/waddle/config.json`, wallpaper management, and legacy migration.
   - `kitty.rs`: Sandboxed local image reader with path canonicalization, symlink escape checks, decompression bomb defenses, Base64 encoder, and temporary file auto-unlinking.
   - `clipboard_ops.rs`: Linux Wayland 5-MIME simultaneous advertisement (`wl-clipboard-rs`), GTK3 selection synchronization (`SELECTION_CLIPBOARD` & `SELECTION_PRIMARY`), and bidirectional IPC bridge.
@@ -466,11 +466,10 @@ flowchart TD
   - Commands evaluated as `Review` (`sh -c`, `python -c`, `xargs`, `env`, `sudo`, `eval`, `$(...)`, `` `...` ``, `base64 -d | sh`, `git reset --hard`, `git push --force`) mandate an explicit `confirmed: Some(true)` flag, which can only be supplied after user verification in the modal UI.
   - Harmless display/search commands (`echo "rm -rf"`, `cat /var/log/delete.log`, `grep "format" disk.txt`, `git status`, `cargo test`, `npm run build`) are preserved as `Safe`.
   - All file and git IPC commands (`write_file`, `editor_save_file`, `delete_file`/`delete_entry`, `rename_file`/`rename_entry`, `git_push`, `git_pull`) strictly distrust frontend inputs, enforcing canonical path normalization, system directory isolation, and process EUID matching (`libc::geteuid() == file_uid`).
-- **SSRF, DNS Rebinding & Static DNS Pinning Defense**:
-  - `validate_ollama_endpoint` performs synchronous DNS lookup (`ToSocketAddrs`) to verify all resolved IPs before initiating network connections.
-  - Link-local (`169.254.0.0/16`, `fe80::/10`) and cloud instance metadata addresses (`169.254.169.254`, `[fd00:ec2::254]`, `metadata.google.internal`) are completely blocked.
-  - **Static DNS Pinning via `reqwest::ClientBuilder::resolve`**: The exact IP address validated during initial inspection is statically pinned into the HTTP client socket configuration. This guarantees that the inspected IP is identical to the packet transmission destination, completely neutralizing DNS Rebinding and TOCTOU vulnerabilities.
-  - HTTP redirects are disabled via `reqwest::redirect::Policy::none()`.
+- **Local-Only AI Endpoint Isolation & Redirect Defense**:
+  - `LocalAiEndpoint::parse` (`src-tauri/src/ai_backend/types.rs`) strictly accepts only `http(s)://127.0.0.1:<1024..=65535>` IPv4 literals with Stage-2 `reqwest::Url::parse` verification (`verify_url_invariants`).
+  - Hostnames (including `localhost`), IPv6 (`::1`), private LAN IPs, remote IPs, queries, fragments, and userinfo are rejected. No DNS resolution is performed for AI backend requests.
+  - `ReqwestLocalTransport` (`src-tauri/src/ai_backend/transport.rs`) enforces `.no_proxy()`, `.redirect(reqwest::redirect::Policy::none())`, pre-send URL re-verification, and explicit 3xx rejection.
 - **Project Rules Untrusted Isolation**:
   - Repository-level `.waddle/rules.md` files are treated as untrusted inputs, sanitized against closing tags, and isolated within `<untrusted_project_rules>` blocks in the AI prompt.
   - LLM-generated output is deterministically passed through `CommandPolicy::evaluate` before being presented or executed.
@@ -484,7 +483,7 @@ To guarantee production robustness and prevent security regressions, any Waddle 
 | Gate | Scope | Command / Tool | Pass Threshold |
 | :--- | :--- | :--- | :--- |
 | **1. Static Security & Secrets Gate** | Gitleaks secret detection, Secretlint credentials audit, Cargo Audit (RUSTSEC), Cargo Deny (Licenses, Bans, Advisories, Sources) | `npm run test:security` | 0 secrets, 0 leaked credentials, 0 security advisories, 0 license violations |
-| **2. Security Regression Gate** | 6 Defense Pillars: CommandPolicy, SSRF DNS Pinning, Path Traversal, Symlink Escape, Untrusted Rules, Secret Masking | `cargo test --test security_regression` | 100% PASS (6/6 Pillars) with 0 errors |
+| **2. Security Regression Gate** | 6 Defense Pillars: CommandPolicy, Local-Only AI Endpoint Isolation, Path Traversal, Symlink Escape, Untrusted Rules, Secret Masking | `cargo test --test security_regression` | 100% PASS (6/6 Pillars) with 0 errors |
 | **3. CommandPolicy Corpus Gate** | 100+ attack/safe matrix (shell indirect execution, dynamic eval, process substitutions, privilege elevation, obfuscation, FP prevention) | `cargo test --test command_policy_corpus` | 100% PASS (All test vectors verified) |
 | **4. Unit & Coverage Gate** | Frontend Vitest (V8 coverage) & Backend Cargo unittests | `npm run test:unit` | 4 V8 coverage metrics >= 80% (Statements, Branches, Functions, Lines), 100% Cargo tests PASS |
 | **5. Visual & Resource Leak Gate** | Playwright visual regression snapshots & Chromium CDP memory audit | `npm run test:visual && npm run test:memory` | 100% pixel match on themes/canvas, Heap memory ceiling < 300MB, 0 lingering DOM nodes, 0 PTY zombies |

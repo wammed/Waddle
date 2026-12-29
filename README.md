@@ -70,7 +70,9 @@
 - [Ollama](https://ollama.com/) (Local AI Engine)
 - **Nerd Fonts (Recommended)**: Waddle does not bundle fonts. For optimal icon and powerline glyph rendering, installing JetBrainsMono NF or FiraCode NF on your host system is recommended (see [Fonts & Licensing](#fonts--licensing)).
 
-### 2. Ollama Setup
+### 2. Local AI Backend Setup (Ollama / OpenAI-Compatible)
+
+Waddle supports **Ollama** as well as local **OpenAI-compatible** servers (such as **LM Studio** or **llama.cpp** `llama-server`). Endpoints are strictly restricted to `http(s)://127.0.0.1:<1024..=65535>` (default Ollama: `http://127.0.0.1:11434`, OpenAI-compatible: `http://127.0.0.1:1234/v1`).
 
 ```bash
 # Start the Ollama daemon
@@ -82,6 +84,8 @@ ollama pull llama3.2
 # Or pull a coding-specialized model
 ollama pull qwen2.5-coder
 ```
+
+> 📖 **For OpenAI-compatible backend setup (LM Studio / llama.cpp), model selection, and credential storage (`ai_credentials.json`), see [docs/FEATURES.md §9](docs/FEATURES.md#9--local-ai-backends-ollama--openai-compatible--line-buffered-streaming).**
 
 ### 3. Launch Development Mode
 
@@ -118,13 +122,15 @@ npm run install:local
 
 > 💡 **Launching**: After installation, press the `Super` key to open the COSMIC Launcher and search for **"Waddle"**, or run `waddle` directly from any terminal (ensure `$HOME/.local/bin` is in your `$PATH`).
 
-### 5. Production Build & Packaging
+### 5. Production Build & Local Packaging
+
+Waddle is distributed as **source code only** (pre-built binaries and packages are not published). The script below is provided strictly for building and installing locally on your own Arch Linux / CachyOS machine:
 
 ```bash
-# Build native Pacman package (.pkg.tar.zst) for Arch Linux / CachyOS
+# Build native Pacman package (.pkg.tar.zst) locally for Arch Linux / CachyOS
 npm run package
 
-# Install package (Arch Linux / CachyOS / Manjaro):
+# Install locally built package (Arch Linux / CachyOS / Manjaro):
 sudo pacman -U src-tauri/target/release/bundle/pacman/waddle-0.1.0-1-x86_64.pkg.tar.zst
 ```
 *Standalone binary output: `src-tauri/target/release/waddle` (~18 MB).*
@@ -138,7 +144,7 @@ sudo pacman -U src-tauri/target/release/bundle/pacman/waddle-0.1.0-1-x86_64.pkg.
 - 📝 **Lightweight Config-Focused Editor (`Ctrl + E`)**: Purpose-built for config files (dotfiles, YAML, TOML, JSON, env) and scripts. Fast dual-layer architecture, ReDoS prevention, UID ownership verification, and 6-generation AutoSave.
 - 🪟 **Flexible Multi-Pane Splitting**: 1 to 4 split panes with 10 presets, keyboard/drag resizing, pane swapping, and instant zoom (`Alt + Z`).
 - 🖼️ **Kitty Graphics Protocol Support**: Direct in-terminal image rendering for CLI/TUI tools (`yazi`, `ranger`, `fastfetch`) protected by a strict security sandbox.
-- 🛡️ **Rust-Native Security Boundary (`CommandPolicy`)**: Deterministic evaluation (`Safe`, `Review`, `Block`) on every command, SSRF prevention with static DNS Pinning, and live secret masking (`SecretMasker`).
+- 🛡️ **Rust-Native Security Boundary (`CommandPolicy`)**: Deterministic evaluation (`Safe`, `Review`, `Block`) on every command, local-only AI endpoint isolation (`127.0.0.1` allowlist, `.no_proxy()`, no redirects), and live secret masking (`SecretMasker`).
 - 🎨 **22 Neon Themes & Custom Wallpapers**: 60 FPS real-time blur/opacity preview and seamless compatibility with locally installed Nerd Fonts.
 
 > 📖 **For exhaustive specifications of all 24 features and the editor design matrix, see [💡 Feature Specifications (docs/FEATURES.md)](docs/FEATURES.md).**
@@ -171,7 +177,7 @@ Detailed technical documentation and guides are organized under `docs/` and root
 - **[💡 Feature Specifications (docs/FEATURES.md)](docs/FEATURES.md)**: Comprehensive deep dive into all 24 features & architecture decisions
 - **[⌨️ Shortcuts Guide (docs/SHORTCUTS.md)](docs/SHORTCUTS.md)**: Complete keybinding reference and navigation guide
 - **[📐 Architecture Guide (docs/ARCHITECTURE.md)](docs/ARCHITECTURE.md)**: PTY engine, IPC boundaries, WebKitGTK optimization
-- **[🛡️ Security Policy (docs/SECURITY.md)](docs/SECURITY.md)**: Threat modeling, defense-in-depth, SSRF/DNS Pinning specs
+- **[🛡️ Security Policy (docs/SECURITY.md)](docs/SECURITY.md)**: Threat modeling, defense-in-depth, local-only AI endpoint isolation (`127.0.0.1` allowlist, `.no_proxy()`, no redirects)
 - **[📄 Licensing & Third-Party Notice (LICENSES.md)](LICENSES.md)**: Source distribution model, crate compliance (`cargo-deny`), font governance
 - **[🛡️ IP Compliance Due Diligence (IP_COMPLIANCE.md)](IP_COMPLIANCE.md)**: Icon provenance, similarity audit, and IP due-diligence record
 - **[🎨 Icon Design & IP Review History (ICON_DESIGN_HISTORY.md)](ICON_DESIGN_HISTORY.md)**: AI icon generation logs and design iterations for Waddle
@@ -180,7 +186,7 @@ Detailed technical documentation and guides are organized under `docs/` and root
 
 ## 🧪 Testing & Quality Assurance
 
-Waddle includes an automated multi-layer test suite connected with Git hooks (Lefthook):
+Waddle includes an automated multi-layer test suite connected with Git hooks (Lefthook) and GitHub Actions CI (6 jobs: `Security & Dependency Audit`, `Rust Backend Tests & Clippy`, `Frontend Unit & Coverage`, `Build Verification`, `Playwright Memory Audit`, and `Playwright Visual Regression`):
 
 ```bash
 # Run the full automated test suite (Security + Unit/Coverage + Visual + Memory)
@@ -188,8 +194,19 @@ npm run test:all
 
 # Run individual test layers
 npm run test:unit      # Vitest (V8 coverage) + Cargo test
-npm run test:security  # Gitleaks + Secretlint + cargo-audit + cargo-deny
+npm run test:security  # Gitleaks + Secretlint + cargo-audit + cargo-deny + security_regression
+npm run test:visual    # Playwright visual regression snapshots
+npm run test:memory    # Playwright CDP memory & DOM leak audit
 ```
+
+---
+
+## ⚠️ Known Limitations
+
+The following limitations were observed under extreme synthetic output flood testing (Step 10.6, recorded at HEAD `c2dc182`) and are **not** observed during normal builds, tests, or interactive use:
+
+- **Memory growth under sustained heavy output**: When multiple panes continuously emit high-rate output floods (e.g., 4-pane continuous flood), Web process memory can grow substantially (measured peak combined PSS: ~3.26 GB). After output stops, memory does not fully return to idle levels (measured plateau: ~758 MB vs. ~532 MB idle).
+- **Display lag during flood**: Typing echo can lag behind during sustained flood output. Interrupting with `Ctrl+C` remains effective.
 
 ---
 
