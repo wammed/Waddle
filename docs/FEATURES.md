@@ -614,10 +614,10 @@ Waddle supports three local server styles across two backend providers (`ollama`
 
 ### 18. ⏳ Session Time Travel & Snapshot History (`Ctrl + Shift + H`)
 
-- **Timeline Interface (`SessionHistoryModal`)**:
+- **Timeline Interface** (planned):
   - Planned: displays chronological history of executed commands with execution timestamps, exit status (success: green, failure: red), working directory, and terminal output snapshots in a timeline interface. Note: `Ctrl + Shift + H` currently opens the History tab in Waddle Dock; the dedicated timeline interface is not yet implemented.
 - **State Restoration & Replay**:
-  - Select any historical command to re-run it in the active terminal pane or copy it to the clipboard with one click.
+  - Planned: select any historical command to re-run it in the active terminal pane or copy it to the clipboard with one click.
   - Session history records persist automatically to `localStorage` across app launches.
 
 ---
@@ -908,6 +908,6 @@ flowchart TD
 | `Ctrl + ,` | Global | Open **Settings** (Theme, Font, Ollama, Wallpaper, Language, Git, About / Licenses) |
 | `Git Badge (Status Bar)` | Status Bar | Toggle **Git Quick Popover** |
 | `Ctrl + Enter` | Git Popover | Commit staged changes |
-| `Enter` | AI Modal | Insert generated command into terminal prompt |
-| `Ctrl + Enter` | AI Modal | Execute generated command in terminal immediately |
+| `Enter` | Waddle Dock input | Submit the message / instruction (Command mode starts generation; execution requires approval) |
+| `Shift + Enter` | Waddle Dock input | Insert a newline |
 | `Esc` | Global | Dismiss active modal, search overlay, or popover |

@@ -71,7 +71,6 @@ Waddle は、高速・堅牢な **Rust バックエンド** と、最新の **Re
   - `src/services/kittyGraphics/`: Kitty Graphics Protocol（APC パース、テクスチャ管理、256MB LRU キャッシュ、アニメーションループ、Unicode プレースホルダー豆腐抑止）。
   - `src/services/clipboardService.ts`: 双方向クリップボード抽象化レイヤー。Rust IPC (`clipboard_write_text`, `clipboard_read_text`)、`navigator.clipboard`、および DOM `execCommand` による 3 重フォールバック機構。
 - **モーダル & ビジュアルツール**:
-  - `SessionHistoryModal.tsx`: セッションタイムトラベル & 履歴復元 (`Ctrl+Shift+H`)。
   - `PipelineBuilderPanel.tsx`: Waddle Dock の Pipeline タブ内に統合されたビジュアルパイプラインビルダー (`Ctrl+Shift+P`)。
   - `RichPreviewModal.tsx`: Markdown 組版、CSV ソート・検索テーブル、JSON 折りたたみツリープレビュー。
   - `TestPlanModal.tsx`: 87項目・10スイートのリアルタイム合否判定 & エビデンス記録フォーム。
