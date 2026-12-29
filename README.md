@@ -56,7 +56,7 @@
 - **Validated OS**: **CachyOS + COSMIC Desktop Environment**
   - *Note: Other desktop environments or distributions are untested.*
 - [Rust (Cargo)](https://rustup.rs/) (1.80+, latest Stable recommended / Tested: 1.98.1)
-- [Node.js & npm](https://nodejs.org/) (Node 18+, recommended: Node 20 LTS)
+- [Node.js & npm](https://nodejs.org/) (Node 22.18+, recommended: Node 24 LTS)
 - **Tauri 2.0 / WebKitGTK System Build Dependencies**:
   - **Arch Linux / CachyOS**:
     ```bash
@@ -140,7 +140,7 @@ sudo pacman -U src-tauri/target/release/bundle/pacman/waddle-1.0.0-1-x86_64.pkg.
 ## 💡 Key Features
 
 - 🤖 **100% Local AI Integration**: Powered by Ollama with zero external telemetry. Provides command generation (`Ctrl + K`), autonomous error diagnostics (Watchdog), and context-aware chat.
-- ⚡ **Zero-Latency PTY Core**: 32KB output coalescing and kernel-coordinated flow control guarantee instant responsiveness and sub-300MB memory usage even under high-throughput streaming.
+- ⚡ **Zero-Latency PTY Core**: 32KB output coalescing and kernel-coordinated flow control keep the terminal responsive even under high-throughput streaming. Memory usage depends on the workload (see Known Limitations); the automated memory audit caps the test harness at 300MB heap / 10,000 DOM nodes to catch regressions.
 - 📝 **Lightweight Config-Focused Editor (`Ctrl + E`)**: Purpose-built for config files (dotfiles, YAML, TOML, JSON, env) and scripts. Fast dual-layer architecture, ReDoS prevention, UID ownership verification, and 6-generation AutoSave.
 - 🪟 **Flexible Multi-Pane Splitting**: 1 to 4 split panes with 10 presets, keyboard/drag resizing, pane swapping, and instant zoom (`Alt + Z`).
 - 🖼️ **Kitty Graphics Protocol Support**: Direct in-terminal image rendering for CLI/TUI tools (`yazi`, `ranger`, `fastfetch`) protected by a strict security sandbox.
@@ -161,7 +161,7 @@ sudo pacman -U src-tauri/target/release/bundle/pacman/waddle-1.0.0-1-x86_64.pkg.
 | `Alt + 1 ~ 4` | Switch Layout (**Single, 2-Split, 3-Split, 2x2 Grid**) |
 | `Alt + Z` | **Zoom / Unzoom** active split pane |
 | `Ctrl + T` / `Ctrl + W` | Open new terminal tab / Close active tab |
-| `Ctrl + Shift + H` | Open **Session Timeline & History** modal |
+| `Ctrl + Shift + H` | Open the **History tab** in **Waddle Dock** |
 | `Ctrl + Shift + F` | Toggle **Terminal Log Search** bar |
 | `Ctrl + ,` | Open **Settings Modal** (theme, fonts, AI, wallpaper, etc.) |
 

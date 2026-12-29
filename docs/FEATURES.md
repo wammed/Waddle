@@ -615,7 +615,7 @@ Waddle supports three local server styles across two backend providers (`ollama`
 ### 18. ⏳ Session Time Travel & Snapshot History (`Ctrl + Shift + H`)
 
 - **Timeline Interface (`SessionHistoryModal`)**:
-  - Activated via `Ctrl + Shift + H`. Displays chronological history of executed commands with execution timestamps, exit status (success: green, failure: red), working directory, and terminal output snapshots.
+  - Planned: displays chronological history of executed commands with execution timestamps, exit status (success: green, failure: red), working directory, and terminal output snapshots in a timeline interface. Note: `Ctrl + Shift + H` currently opens the History tab in Waddle Dock; the dedicated timeline interface is not yet implemented.
 - **State Restoration & Replay**:
   - Select any historical command to re-run it in the active terminal pane or copy it to the clipboard with one click.
   - Session history records persist automatically to `localStorage` across app launches.
@@ -890,7 +890,7 @@ flowchart TD
 | `Ctrl + V` / `Ctrl + Shift + V` | Terminal | **Paste from clipboard into terminal** |
 | `Ctrl + Shift + A` | Terminal | **Select all text in terminal** |
 | `Ctrl + Shift + F` / `Ctrl + F` | Terminal | Toggle **In-Terminal Log Search** |
-| `Ctrl + Shift + H` | Global | Open **Session Timeline & History Restoration** modal |
+| `Ctrl + Shift + H` | Global | Open the **History tab** in **Waddle Dock** |
 | `Ctrl + Shift + P` | Global | Toggle **Waddle Dock (Pipeline tab)** |
 | `Enter` | Search Bar | Find next match in scrollback buffer |
 | `Shift + Enter` | Search Bar | Find previous match in scrollback buffer |

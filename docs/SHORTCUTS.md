@@ -25,9 +25,8 @@ Powered by your local Ollama instance with zero external cloud dependencies.
 | Shortcut | Context | Action |
 | :--- | :--- | :--- |
 | `Ctrl + K` | Global | Toggle **Waddle Dock (Chat tab, Command mode)** |
-| `Enter` | AI Modal | Insert generated command into the terminal prompt (review/edit before running) |
-| `Ctrl + Enter` | AI Modal | **Execute generated command immediately** in the active terminal |
-| `Esc` | AI Modal | Close modal |
+| `Enter` | Waddle Dock input | Submit the message / instruction (in Command mode this starts generation; execution always requires approval) |
+| `Shift + Enter` | Waddle Dock input | Insert a newline |
 
 > 💡 **Safety by Design**: Dangerous commands (e.g. `rm -rf /`) are flagged with warning badges evaluated deterministically by the native Rust `CommandPolicy` engine.
 
@@ -92,7 +91,7 @@ Fast and safe in-terminal editing for config files (dotfiles, YAML, TOML, JSON, 
 | :--- | :--- | :--- |
 | `Ctrl + Shift + F` | Terminal | Toggle **Terminal Log Search** bar |
 | `Enter` / `Shift + Enter` | Search Bar | Find next / previous match |
-| `Ctrl + Shift + H` | Global | Open **Session Timeline & History Recovery** modal |
+| `Ctrl + Shift + H` | Global | Open the **History tab** in **Waddle Dock** |
 | `Ctrl + Shift + P` | Global | Toggle **Waddle Dock (Pipeline tab)** |
 | `Ctrl + B` | Global | Toggle **File Tree Sidebar** |
 
@@ -120,7 +119,7 @@ Fast and safe in-terminal editing for config files (dotfiles, YAML, TOML, JSON, 
 | `Alt + 1 ~ 4` | Global | Layout Preset (Single / 2-Split / 3-Split / 2x2 Grid) |
 | `Alt + Z` | Split Pane | Maximize / Restore Active Pane |
 | `Ctrl + Shift + S` | Split Pane | Swap Pane Positions |
-| `Ctrl + Shift + H` | Global | ⏳ Session Timeline & History |
+| `Ctrl + Shift + H` | Global | 🔗 Waddle Dock (History tab) |
 | `Ctrl + Shift + P` | Global | 🔗 Waddle Dock (Pipeline tab) |
 | `Ctrl + Shift + F` | Terminal | 🔍 Search Terminal Output |
 | `Ctrl + ,` | Global | ⚙️ Open Settings |

@@ -56,7 +56,7 @@
 - **検証済み動作環境**: **CachyOS + COSMIC Desktop Environment**
   - *※ KDE Plasma, GNOME, XFCE 等の他環境や他ディストリビューションでは動作未検証です。*
 - [Rust (Cargo)](https://rustup.rs/) (1.80 以上、最新 Stable 推奨 / 実機検証: 1.98.1)
-- [Node.js & npm](https://nodejs.org/) (Node 18 以上、推奨: Node 20 LTS)
+- [Node.js & npm](https://nodejs.org/) (Node 22.18 以上、推奨: Node 24 LTS)
 - **Tauri 2.0 / WebKitGTK システムビルド依存パッケージ**:
   - **Arch Linux / CachyOS**:
     ```bash
@@ -140,7 +140,7 @@ sudo pacman -U src-tauri/target/release/bundle/pacman/waddle-1.0.0-1-x86_64.pkg.
 ## 💡 主な特徴 (Features)
 
 - 🤖 **100% 完全ローカル AI**: Ollama をバックエンドとし、クラウド通信ゼロでコマンド生成（`Ctrl + K`）、自律型エラー監視（Watchdog）、コンテキスト認識チャットを提供。
-- ⚡ **超低遅延 PTY コア**: 32KB 出力コアレッシングとカーネル協調フロー制御により、大量ストリーミング時でも遅延ゼロ・メモリ 300MB 未満を保証。
+- ⚡ **超低遅延 PTY コア**: 32KB 出力コアレッシングとカーネル協調フロー制御により、大量ストリーミング時でも応答性を維持します。メモリ使用量は負荷によって変わります（既知の制限を参照）。自動メモリ監査では、テストハーネスのヒープ 300MB／DOM 10,000 を上限として回帰を検出しています。
 - 📝 **設定ファイル特化・安全設計の内蔵エディタ (`Ctrl + E`)**: dotfiles や YAML/JSON 等の安全な編集に特化。Monaco 不採用の超軽量デュアルレイヤー、ReDoS 排除、UID 所有権検証、最大 6 世代 AutoSave を完備。
 - 🪟 **柔軟なマルチペイン分割**: 1〜4 画面（全10プリセット）に対応し、キーボードや境界線ドラッグによるリサイズ・スワップ・ズーム（`Alt + Z`）をサポート。
 - 🖼️ **Kitty 画像プロトコル完全対応**: `yazi`, `ranger`, `fastfetch` 等の CLI/TUI ツールからの画像描画を完全サポート。安全なサンドボックスで DoS を防御。
@@ -161,7 +161,7 @@ sudo pacman -U src-tauri/target/release/bundle/pacman/waddle-1.0.0-1-x86_64.pkg.
 | `Alt + 1 ~ 4` | レイアウト切り替え（**1画面、左右2分割、左メイン3分割、2×2グリッド**） |
 | `Alt + Z` | 分割ペインの **最大化（ズーム） / 復元** |
 | `Ctrl + T` / `Ctrl + W` | 新規ターミナルタブを開く / 現在のタブを閉じる |
-| `Ctrl + Shift + H` | **セッション タイムライン & 履歴復元** モーダルを開く |
+| `Ctrl + Shift + H` | **Waddle Dock** の **履歴タブ** を開く |
 | `Ctrl + Shift + F` | **ターミナルログ検索** バーの開閉 |
 | `Ctrl + ,` | **設定画面**（テーマ、フォント、AI、壁紙、言語等）を開く |
 
