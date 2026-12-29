@@ -37,15 +37,15 @@
 
 ## 📸 スクリーンショット
 
-| 🐧 超高速ターミナル & 背景壁紙 | 🤖 AI コマンド生成アシスタント (`Ctrl + K`) |
+| 🐧 超高速ターミナル & レイアウト選択 | 🤖 Agent モード（承認ゲート付き実行） |
 | :---: | :---: |
-| ![Terminal View](images/screenshots/waddle-ss01.png) | ![AI Command Assistant](images/screenshots/waddle-ss02.png) |
-| *CachyOS, Fish Shell, Powerline Nerd Fonts & 透過サイバーパンク壁紙* | *自然言語でのコマンド生成・危険コマンド警告・即時実行* |
+| ![ターミナル画面とレイアウト選択](images/screenshots/waddle-ss01.jpg) | ![Waddle Dock の Agent Run](images/screenshots/waddle-ss02.jpg) |
+| *CachyOS、Fish Shell、Powerline Nerd Fonts、ファイルツリー、透過壁紙 & 10種の分割レイアウト選択* | *Waddle Dock の Agent タブ：ステップ計画、セッションロック、ポリシー理由・副作用表示付きの明示的承認カード* |
 
-| 📝 簡易内蔵コードエディタ (`Ctrl + E`) | 💬 コンテキスト認識型 AI Copilot サイドバー |
+| 🔗 ビジュアルパイプラインビルダー (`Ctrl + Shift + P`) | 📝 簡易内蔵コードエディタ (`Ctrl + E`) |
 | :---: | :---: |
-| ![Embedded Editor](images/screenshots/waddle-ss03.png) | ![AI Copilot Sidebar](images/screenshots/waddle-ss04.png) |
-| *2画面分割編集、クイックオープン、AIリファクタリング (`Ctrl + Shift + K`)* | *カレントディレクトリ・Gitブランチ・コマンド履歴を把握した対話アシスタント* |
+| ![Waddle Dock の Pipeline ビルダー](images/screenshots/waddle-ss03.jpg) | ![内蔵コードエディタ](images/screenshots/waddle-ss04.jpg) |
+| *Waddle Dock の Pipeline タブ：ステージ編集、プリセット、コマンドプレビュー、実行結果（LLM 呼び出し 0 回）* | *ターミナル・ファイルツリー併設の内蔵エディタ（複数タブ、読み取り専用保護、プレビュー、AI 編集、ワンクリック実行）* |
 
 ---
 

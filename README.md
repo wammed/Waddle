@@ -37,15 +37,15 @@
 
 ## 📸 Screenshots
 
-| 🐧 Ultra-Fast Terminal & Background Wallpaper | 🤖 AI Command Assistant (`Ctrl + K`) |
+| 🐧 Ultra-Fast Terminal & Layout Selector | 🤖 Agent Mode — Approval-Gated Execution |
 | :---: | :---: |
-| ![Terminal View](images/screenshots/waddle-ss01.png) | ![AI Command Assistant](images/screenshots/waddle-ss02.png) |
-| *CachyOS, Fish Shell, Powerline Nerd Fonts & Transparent Cyberpunk Wallpaper* | *Natural language command generation, destructive action warnings & instant execution* |
+| ![Terminal View with Layout Selector](images/screenshots/waddle-ss01.jpg) | ![Agent Run in Waddle Dock](images/screenshots/waddle-ss02.jpg) |
+| *CachyOS, Fish Shell, Powerline Nerd Fonts, File Tree, Transparent Wallpaper & 10-preset Layout Selector* | *Waddle Dock Agent tab with step-by-step plan, session lock, and explicit approval card showing policy reason & side effects* |
 
-| 📝 Lightweight Embedded Editor (`Ctrl + E`) | 💬 Context-Aware AI Copilot Sidebar |
+| 🔗 Visual Pipeline Builder (`Ctrl + Shift + P`) | 📝 Lightweight Embedded Editor (`Ctrl + E`) |
 | :---: | :---: |
-| ![Embedded Editor](images/screenshots/waddle-ss03.png) | ![AI Copilot Sidebar](images/screenshots/waddle-ss04.png) |
-| *2-pane split editing, quick file open, AI refactoring (`Ctrl + Shift + K`)* | *Interactive assistant aware of CWD, Git branch, and recent command history* |
+| ![Pipeline Builder in Waddle Dock](images/screenshots/waddle-ss03.jpg) | ![Embedded Editor](images/screenshots/waddle-ss04.jpg) |
+| *Waddle Dock Pipeline tab with stage editing, presets, command preview, and execution result (LLM-free)* | *Embedded editor alongside terminal and file tree with multi-tab view, read-only guard, preview, AI edit & one-click run* |
 
 ---
 
