@@ -232,6 +232,8 @@ export function App() {
     setActiveTabId,
     activeTab,
     activePane,
+    paneError,
+    dismissPaneError,
     createNewTab,
     closeTab,
     updatePane,
@@ -549,6 +551,57 @@ export function App() {
                 }}
               />
             )}
+
+            {paneError && (() => {
+              const rawLang = config.general?.language;
+              const lang = rawLang && rawLang in translations ? rawLang : 'en-US';
+              const paneStrings = translations[lang].panes;
+              const message =
+                paneError.kind === 'layout_partial_failure'
+                  ? paneStrings.layoutPartialFailure(
+                      paneError.created ?? 0,
+                      paneError.requested ?? 0,
+                      paneError.detail
+                    )
+                  : paneStrings.createPtyFailed(paneError.detail);
+              return (
+                <div
+                  data-testid="pane-error-banner"
+                  role="alert"
+                  style={{
+                    position: 'relative',
+                    zIndex: 20,
+                    padding: '6px 12px',
+                    borderBottom: '1px solid rgba(244, 63, 94, 0.45)',
+                    background: 'rgba(127, 29, 29, 0.85)',
+                    color: '#fee2e2',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: '12px',
+                    fontSize: '12px',
+                  }}
+                >
+                  <span>{message}</span>
+                  <button
+                    type="button"
+                    onClick={dismissPaneError}
+                    style={{
+                      background: 'transparent',
+                      border: '1px solid rgba(254, 226, 226, 0.35)',
+                      color: '#fee2e2',
+                      borderRadius: '4px',
+                      padding: '2px 8px',
+                      fontSize: '11px',
+                      cursor: 'pointer',
+                      flexShrink: 0,
+                    }}
+                  >
+                    {paneStrings.dismissError}
+                  </button>
+                </div>
+              );
+            })()}
 
             {watchdogAlert && isWatchdogEnabled(config.terminal) && (
               <AiErrorBanner

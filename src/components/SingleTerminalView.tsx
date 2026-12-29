@@ -143,6 +143,10 @@ export const SingleTerminalView: React.FC<SingleTerminalViewProps> = ({
   // Refs for callbacks to prevent re-triggering terminal recreation
   const onUpdatePaneRef = useRef(onUpdatePane);
   onUpdatePaneRef.current = onUpdatePane;
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const totalPanesRef = useRef(totalPanes);
+  totalPanesRef.current = totalPanes;
   const onWatchdogAlertRef = useRef(onWatchdogAlert);
   onWatchdogAlertRef.current = onWatchdogAlert;
   const watchdogEnabledRef = useRef<boolean>(isWatchdogEnabled(config.terminal));
@@ -716,7 +720,9 @@ export const SingleTerminalView: React.FC<SingleTerminalViewProps> = ({
     // Send user input to PTY
     inputLineStateRef.current = createInputLineState();
     const onDataDisposable = term.onData((data) => {
-      TauriApi.writePty(pane.sessionId, data);
+      TauriApi.writePty(pane.sessionId, data).catch((err) => {
+        console.error('Failed to write to PTY:', err);
+      });
 
       const { state: nextState, event } = consumeTerminalInput(inputLineStateRef.current, data);
       inputLineStateRef.current = nextState;
@@ -770,14 +776,30 @@ export const SingleTerminalView: React.FC<SingleTerminalViewProps> = ({
       }
 
       // Intercept Kitty APC sequences before passing clean text to xterm
-      let textToWrite = kittyManager ? kittyManager.filterPtyOutput(output) : output;
+      let textToWrite = output;
+      if (kittyManager) {
+        try {
+          textToWrite = kittyManager.filterPtyOutput(output);
+        } catch (err) {
+          console.warn('Kitty filterPtyOutput failed:', err);
+          textToWrite = output;
+        }
+      }
       if (textToWrite) {
         // Real-time secret masking if enabled (capped at 16KB to avoid regex CPU starvation on runaway dumps)
         if (config.terminal.mask_secrets !== false && textToWrite.length <= 16000) {
-          textToWrite = maskSecrets(textToWrite).maskedText;
+          try {
+            textToWrite = maskSecrets(textToWrite).maskedText;
+          } catch (err) {
+            console.warn('maskSecrets failed:', err);
+          }
         }
         // Drive OSC 133/633;E/7 execution tracker at exact chunk boundaries without mutating xterm stream
-        executionTracker.feedPtyOutput(textToWrite);
+        try {
+          executionTracker.feedPtyOutput(textToWrite);
+        } catch (err) {
+          console.warn('executionTracker.feedPtyOutput failed:', err);
+        }
 
         // Flow control: use xterm.js drain callback to resume PTY reading when backpressure clears
         term.write(textToWrite, () => {
@@ -819,7 +841,7 @@ export const SingleTerminalView: React.FC<SingleTerminalViewProps> = ({
       }
       unlistenOutput = unlisten;
       if (shellIntegrationRef.current?.state === 'active') {
-        const nonce = await TauriApi.getShellIntegrationNonce(pane.sessionId);
+        const nonce = await TauriApi.getShellIntegrationNonce(pane.sessionId).catch(() => null);
         if (!disposed && nonce) {
           executionTracker.setExpectedNonce(nonce);
         }
@@ -828,17 +850,25 @@ export const SingleTerminalView: React.FC<SingleTerminalViewProps> = ({
         // Start streaming now that frontend listener and expectedNonce are ready
         TauriApi.startPty(pane.sessionId);
       }
+    }).catch((err) => {
+      console.error('Failed to listen to PTY output:', err);
     });
 
     TauriApi.onPtyExit(pane.sessionId, () => {
       executionTracker.handleProcessExit();
-      if (totalPanes > 1) {
-        onClose();
+      if (totalPanesRef.current > 1) {
+        onCloseRef.current();
       } else {
         term.writeln('\r\n\x1b[90m[Process completed]\x1b[0m');
       }
     }).then((unlisten) => {
+      if (disposed) {
+        unlisten();
+        return;
+      }
       unlistenExit = unlisten;
+    }).catch((err) => {
+      console.error('Failed to listen to PTY exit:', err);
     });
 
     // Resize observer with requestAnimationFrame throttling

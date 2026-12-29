@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import { PaneLayout, TerminalPaneInfo, TerminalTab } from '../types';
 import type { CopilotTab } from '../components/AiSidebar';
 import type { ChatMode } from '../components/CommandSuggestionCard';
@@ -239,65 +239,16 @@ export function focusActiveTerminalPane(
 }
 
 export function useGlobalShortcuts(options: UseGlobalShortcutsOptions) {
-  const {
-    activeTab,
-    activePane,
-    activeTabId,
-    handleClosePane,
-    handleApplyLayout,
-    handleDirectionalFocus,
-    handleSwapPanes,
-    handleToggleZoomPane,
-    createNewTab,
-    closeTab,
-    onOpenCommandTab,
-    onOpenPipelineTab,
-    setIsEditorOpen,
-    setIsFileTreeOpen,
-    setIsSettingsOpen,
-    onOpenHistoryTab,
-  } = options;
+  const optionsRef = useRef(options);
+  optionsRef.current = options;
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) =>
-      handleGlobalShortcutKeyDown(e, {
-        activeTab,
-        activePane,
-        activeTabId,
-        handleClosePane,
-        handleApplyLayout,
-        handleDirectionalFocus,
-        handleSwapPanes,
-        handleToggleZoomPane,
-        createNewTab,
-        closeTab,
-        onOpenCommandTab,
-        onOpenPipelineTab,
-        setIsEditorOpen,
-        setIsFileTreeOpen,
-        setIsSettingsOpen,
-        onOpenHistoryTab,
-      });
+      handleGlobalShortcutKeyDown(e, optionsRef.current);
 
     // Use capture phase so shortcuts are handled reliably before DOM child elements
+    // and keep the listener stably attached across tab/pane updates.
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [
-    activeTab,
-    activePane,
-    activeTabId,
-    handleClosePane,
-    handleApplyLayout,
-    handleDirectionalFocus,
-    handleSwapPanes,
-    handleToggleZoomPane,
-    createNewTab,
-    closeTab,
-    onOpenCommandTab,
-    onOpenPipelineTab,
-    setIsEditorOpen,
-    setIsFileTreeOpen,
-    setIsSettingsOpen,
-    onOpenHistoryTab,
-  ]);
+  }, []);
 }

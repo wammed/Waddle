@@ -68,6 +68,9 @@ export interface Translations {
     closePane: string;
     activePaneBadge: string;
     toggle4Split: string;
+    createPtyFailed: (detail: string) => string;
+    layoutPartialFailure: (created: number, requested: number, detail: string) => string;
+    dismissError: string;
   };
   fileTree: {
     title: string;
@@ -746,6 +749,10 @@ export const translations: Record<Language, Translations> = {
       closePane: 'Close pane (Ctrl+Shift+W)',
       activePaneBadge: 'Active',
       toggle4Split: '4-Way Split Grid (Alt+4)',
+      createPtyFailed: (detail: string) => `Failed to create terminal session: ${detail}`,
+      layoutPartialFailure: (created: number, requested: number, detail: string) =>
+        `Created ${created} of ${requested} requested panes (${detail}). Layout matched to actual pane count.`,
+      dismissError: 'Dismiss',
     },
     fileTree: {
       title: 'Files',
@@ -1459,6 +1466,10 @@ export const translations: Record<Language, Translations> = {
       closePane: 'Close pane (Ctrl+Shift+W)',
       activePaneBadge: 'Active',
       toggle4Split: '4-Way Split Grid (Alt+4)',
+      createPtyFailed: (detail: string) => `Failed to create terminal session: ${detail}`,
+      layoutPartialFailure: (created: number, requested: number, detail: string) =>
+        `Created ${created} of ${requested} requested panes (${detail}). Layout matched to actual pane count.`,
+      dismissError: 'Dismiss',
     },
     fileTree: {
       title: 'Files',
@@ -2172,6 +2183,10 @@ export const translations: Record<Language, Translations> = {
       closePane: 'ペインを閉じる (Ctrl+Shift+W)',
       activePaneBadge: 'アクティブ',
       toggle4Split: '4分割グリッド (Alt+4)',
+      createPtyFailed: (detail: string) => `ターミナルセッションの作成に失敗しました: ${detail}`,
+      layoutPartialFailure: (created: number, requested: number, detail: string) =>
+        `要求された ${requested} ペイン中 ${created} ペインのみ作成できました（${detail}）。実際のペイン数に合わせてレイアウトを調整しました。`,
+      dismissError: '閉じる',
     },
     fileTree: {
       title: 'ファイル',

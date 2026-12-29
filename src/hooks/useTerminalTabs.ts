@@ -1,6 +1,14 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { PaneLayout, SavedSessionState, TerminalPaneInfo, TerminalTab } from '../types';
 import { TauriApi } from '../services/tauriApi';
+import {
+  getRequiredPaneCount,
+  PaneOperationError,
+  TerminalTabOpsCoordinator,
+} from './terminalTabOps';
+
+export { getRequiredPaneCount };
+export type { PaneOperationError };
 
 const SESSION_STORAGE_KEY = 'waddle_session_state';
 
@@ -18,12 +26,10 @@ export const generatePaneId = () => {
   return `pane-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 };
 
-export const getRequiredPaneCount = (layout: PaneLayout): number => {
-  if (layout === 'single') return 1;
-  if (layout.startsWith('split-2-')) return 2;
-  if (layout.startsWith('split-3-')) return 3;
-  if (layout.startsWith('split-4-') || layout === 'grid-4') return 4;
-  return 1;
+const formatErr = (err: unknown): string => {
+  if (err instanceof Error) return err.message;
+  if (typeof err === 'string') return err;
+  return String(err);
 };
 
 interface UseTerminalTabsOptions {
@@ -31,10 +37,52 @@ interface UseTerminalTabsOptions {
 }
 
 export function useTerminalTabs({ isFileTreeOpen }: UseTerminalTabsOptions) {
-  const [tabs, setTabs] = useState<TerminalTab[]>([]);
-  const [activeTabId, setActiveTabId] = useState<string>('');
+  const [tabs, setTabsState] = useState<TerminalTab[]>([]);
+  const [activeTabId, setActiveTabIdState] = useState<string>('');
+  const [paneError, setPaneError] = useState<PaneOperationError | null>(null);
+  const tabsRef = useRef<TerminalTab[]>([]);
+  const activeTabIdRef = useRef<string>('');
+  const isFileTreeOpenRef = useRef(isFileTreeOpen);
+  isFileTreeOpenRef.current = isFileTreeOpen;
   const isInitializedRef = useRef(false);
   const isRestoredRef = useRef(false);
+
+  const commitTabs = useCallback(
+    (updater: (prev: TerminalTab[]) => TerminalTab[]): TerminalTab[] => {
+      const next = updater(tabsRef.current);
+      tabsRef.current = next;
+      setTabsState(updater);
+      return next;
+    },
+    []
+  );
+
+  const setTabs = useCallback(
+    (value: React.SetStateAction<TerminalTab[]>) => {
+      if (typeof value === 'function') {
+        commitTabs(value);
+      } else {
+        tabsRef.current = value;
+        setTabsState(value);
+      }
+    },
+    [commitTabs]
+  );
+
+  const setActiveTabId = useCallback((value: React.SetStateAction<string>) => {
+    if (typeof value === 'function') {
+      const next = value(activeTabIdRef.current);
+      activeTabIdRef.current = next;
+      setActiveTabIdState(value);
+    } else {
+      activeTabIdRef.current = value;
+      setActiveTabIdState(value);
+    }
+  }, []);
+
+  const dismissPaneError = useCallback(() => {
+    setPaneError(null);
+  }, []);
 
   const activeTab = tabs.find((t) => t.id === activeTabId) || tabs[0];
   const activePane: TerminalPaneInfo | undefined =
@@ -43,7 +91,7 @@ export function useTerminalTabs({ isFileTreeOpen }: UseTerminalTabsOptions) {
 
   const updatePane = useCallback(
     (tabId: string, paneId: string, updates: Partial<TerminalPaneInfo>) => {
-      setTabs((prev) =>
+      commitTabs((prev) =>
         prev.map((tab) => {
           if (tab.id !== tabId) return tab;
           const newPanes = tab.panes.map((pane) =>
@@ -70,50 +118,92 @@ export function useTerminalTabs({ isFileTreeOpen }: UseTerminalTabsOptions) {
         })
       );
     },
-    []
+    [commitTabs]
   );
 
-  const handleSelectPane = useCallback((tabId: string, paneId: string) => {
-    setTabs((prev) =>
-      prev.map((tab) => {
-        if (tab.id !== tabId) return tab;
-        const targetPane = tab.panes.find((p) => p.id === paneId);
-        if (!targetPane) return tab;
-        return {
-          ...tab,
-          activePaneId: paneId,
-          title: targetPane.title,
-          sessionId: targetPane.sessionId,
-          cwd: targetPane.cwd,
-          gitStatus: targetPane.gitStatus,
-          lastCommand: targetPane.lastCommand,
-          lastExitCode: targetPane.lastExitCode,
-          lastOutput: targetPane.lastOutput,
-        };
-      })
-    );
-  }, []);
+  const handleSelectPane = useCallback(
+    (tabId: string, paneId: string) => {
+      commitTabs((prev) =>
+        prev.map((tab) => {
+          if (tab.id !== tabId) return tab;
+          const targetPane = tab.panes.find((p) => p.id === paneId);
+          if (!targetPane) return tab;
+          return {
+            ...tab,
+            activePaneId: paneId,
+            title: targetPane.title,
+            sessionId: targetPane.sessionId,
+            cwd: targetPane.cwd,
+            gitStatus: targetPane.gitStatus,
+            lastCommand: targetPane.lastCommand,
+            lastExitCode: targetPane.lastExitCode,
+            lastOutput: targetPane.lastOutput,
+          };
+        })
+      );
+    },
+    [commitTabs]
+  );
 
-  const handleToggleZoomPane = useCallback((tabId: string) => {
-    setTabs((prev) =>
-      prev.map((tab) => {
-        if (tab.id !== tabId) return tab;
+  const handleToggleZoomPane = useCallback(
+    (tabId: string) => {
+      commitTabs((prev) =>
+        prev.map((tab) => {
+          if (tab.id !== tabId) return tab;
+          return {
+            ...tab,
+            isZoomed: !tab.isZoomed,
+          };
+        })
+      );
+    },
+    [commitTabs]
+  );
+
+  const coordinatorRef = useRef<TerminalTabOpsCoordinator | null>(null);
+  const createNewTabRef = useRef<() => Promise<void>>(async () => {});
+
+  if (!coordinatorRef.current) {
+    coordinatorRef.current = new TerminalTabOpsCoordinator({
+      getTabs: () => tabsRef.current,
+      commitTabs,
+      getActiveTabId: () => activeTabIdRef.current,
+      setActiveTabId,
+      createPty: (rows, cols, cwd) => TauriApi.createPty(rows, cols, cwd),
+      closePty: (sessionId) => TauriApi.closePty(sessionId),
+      generatePaneId,
+      getSplitDimensions: (targetCount) => {
+        const w = typeof window !== 'undefined' ? window.innerWidth : 1700;
+        const h = typeof window !== 'undefined' ? window.innerHeight : 1440;
+        const sidebarOffset = isFileTreeOpenRef.current ? 260 : 0;
         return {
-          ...tab,
-          isZoomed: !tab.isZoomed,
+          cols: Math.max(
+            40,
+            Math.floor((w - 24 - sidebarOffset) / (targetCount <= 2 ? 18 : 24))
+          ),
+          rows: Math.max(12, Math.floor((h - 80) / (targetCount > 2 ? 35 : 18))),
         };
-      })
-    );
-  }, []);
+      },
+      onCreateNewTab: () => createNewTabRef.current(),
+      onError: (err) => setPaneError(err),
+    });
+  }
 
   const createNewTab = useCallback(async () => {
+    const startEpoch = coordinatorRef.current?.getEpoch() ?? 0;
     try {
       const w = typeof window !== 'undefined' ? window.innerWidth : 1700;
       const h = typeof window !== 'undefined' ? window.innerHeight : 1440;
-      const sidebarOffset = isFileTreeOpen ? 260 : 0;
+      const sidebarOffset = isFileTreeOpenRef.current ? 260 : 0;
       const initialCols = Math.max(80, Math.floor((w - 24 - sidebarOffset) / 9.2));
       const initialRows = Math.max(24, Math.floor((h - 80) / 17.5));
       const pty = await TauriApi.createPty(initialRows, initialCols);
+
+      if ((coordinatorRef.current?.getEpoch() ?? 0) !== startEpoch) {
+        await TauriApi.closePty(pty.id).catch(() => {});
+        return;
+      }
+
       const newTabId = generateTabId();
       const newPaneId = generatePaneId();
       const initialPane: TerminalPaneInfo = {
@@ -145,12 +235,25 @@ export function useTerminalTabs({ isFileTreeOpen }: UseTerminalTabsOptions) {
         },
       };
 
-      setTabs((prev) => {
-        if (prev.some((t) => t.id === newTab.id || t.sessionId === newTab.sessionId)) {
+      let duplicate = false;
+      commitTabs((prev) => {
+        if (
+          prev.some(
+            (t) =>
+              t.id === newTab.id ||
+              t.sessionId === newTab.sessionId ||
+              t.panes.some((p) => p.sessionId === newTab.sessionId)
+          )
+        ) {
+          duplicate = true;
           return prev;
         }
         return [...prev, newTab];
       });
+      if (duplicate) {
+        await TauriApi.closePty(pty.id).catch(() => {});
+        return;
+      }
       setActiveTabId(newTab.id);
 
       TauriApi.getGitStatus(pty.cwd)
@@ -160,207 +263,28 @@ export function useTerminalTabs({ isFileTreeOpen }: UseTerminalTabsOptions) {
         .catch(() => {});
     } catch (err) {
       console.error('Failed to create tab PTY:', err);
+      setPaneError({ kind: 'create_pty_failed', detail: formatErr(err) });
     }
-  }, [isFileTreeOpen, updatePane]);
+  }, [commitTabs, setActiveTabId, updatePane]);
 
-  const closeTab = useCallback(
-    async (tabId: string, e?: React.MouseEvent) => {
-      if (e) e.stopPropagation();
-      const tabToClose = tabs.find((t) => t.id === tabId);
-      if (!tabToClose) return;
+  createNewTabRef.current = createNewTab;
 
-      if (tabToClose.panes && tabToClose.panes.length > 0) {
-        await Promise.all(
-          tabToClose.panes.map((p) => TauriApi.closePty(p.sessionId).catch(() => {}))
-        );
-      } else if (tabToClose.sessionId) {
-        await TauriApi.closePty(tabToClose.sessionId).catch(() => {});
-      }
+  const closeTab = useCallback(async (tabId: string, e?: React.MouseEvent) => {
+    if (e) e.stopPropagation();
+    await coordinatorRef.current?.closeTab(tabId);
+  }, []);
 
-      const nextTabs = tabs.filter((t) => t.id !== tabId);
-      setTabs(nextTabs);
+  const handleClosePane = useCallback(async (tabId: string, paneId: string) => {
+    await coordinatorRef.current?.closePane(tabId, paneId);
+  }, []);
 
-      if (activeTabId === tabId) {
-        if (nextTabs.length > 0) {
-          setActiveTabId(nextTabs[nextTabs.length - 1].id);
-        } else {
-          createNewTab();
-        }
-      }
-    },
-    [tabs, activeTabId, createNewTab]
-  );
-
-  const handleClosePane = useCallback(
-    async (tabId: string, paneId: string) => {
-      const tab = tabs.find((t) => t.id === tabId);
-      if (!tab) return;
-
-      if (tab.panes.length <= 1) {
-        await closeTab(tabId);
-        return;
-      }
-
-      const paneToClose = tab.panes.find((p) => p.id === paneId);
-      if (paneToClose) {
-        await TauriApi.closePty(paneToClose.sessionId).catch(() => {});
-      }
-
-      const remainingPanes = tab.panes.filter((p) => p.id !== paneId);
-      let newActiveId = tab.activePaneId;
-      if (newActiveId === paneId) {
-        newActiveId = remainingPanes[0]?.id || '';
-      }
-      const newActivePane =
-        remainingPanes.find((p) => p.id === newActiveId) || remainingPanes[0];
-
-      let nextLayout: PaneLayout = 'single';
-      if (remainingPanes.length === 2) {
-        nextLayout =
-          tab.layout === 'split-2-v' || tab.layout === 'split-3-v'
-            ? 'split-2-v'
-            : 'split-2-h';
-      } else if (remainingPanes.length === 3) {
-        nextLayout = 'split-3-left-main';
-      }
-
-      setTabs((prev) =>
-        prev.map((t) => {
-          if (t.id !== tabId) return t;
-          return {
-            ...t,
-            layout: nextLayout,
-            panes: remainingPanes,
-            activePaneId: newActiveId,
-            isZoomed: false,
-            sessionId: newActivePane.sessionId,
-            cwd: newActivePane.cwd,
-            title: newActivePane.title,
-            gitStatus: newActivePane.gitStatus,
-            lastCommand: newActivePane.lastCommand,
-            lastExitCode: newActivePane.lastExitCode,
-            lastOutput: newActivePane.lastOutput,
-          };
-        })
-      );
-    },
-    [tabs, closeTab]
-  );
-
-  const handleApplyLayout = useCallback(
-    async (newLayout: PaneLayout) => {
-      if (!activeTab) return;
-      const targetCount = getRequiredPaneCount(newLayout);
-      const currentPanes = activeTab.panes || [];
-      const currentCount = currentPanes.length;
-
-      if (currentCount === targetCount) {
-        setTabs((prev) =>
-          prev.map((t) =>
-            t.id === activeTab.id ? { ...t, layout: newLayout, isZoomed: false } : t
-          )
-        );
-        return;
-      }
-
-      if (currentCount < targetCount) {
-        const needed = targetCount - currentCount;
-        const spawnCwd = activePane?.cwd || activeTab.cwd;
-        const w = typeof window !== 'undefined' ? window.innerWidth : 1700;
-        const h = typeof window !== 'undefined' ? window.innerHeight : 1440;
-        const sidebarOffset = isFileTreeOpen ? 260 : 0;
-        const initialCols = Math.max(
-          40,
-          Math.floor((w - 24 - sidebarOffset) / (targetCount <= 2 ? 18 : 24))
-        );
-        const initialRows = Math.max(
-          12,
-          Math.floor((h - 80) / (targetCount > 2 ? 35 : 18))
-        );
-
-        const newPanes: TerminalPaneInfo[] = [];
-        for (let i = 0; i < needed; i++) {
-          try {
-            const pty = await TauriApi.createPty(initialRows, initialCols, spawnCwd);
-            const newPane: TerminalPaneInfo = {
-              id: generatePaneId(),
-              sessionId: pty.id,
-              cwd: pty.cwd,
-              title: 'bash',
-              shellIntegration: pty.shell_integration,
-              gitStatus: {
-                is_repo: false,
-                modified_count: 0,
-                untracked_count: 0,
-              },
-            };
-            newPanes.push(newPane);
-          } catch (err) {
-            console.error('Failed to create split pane PTY:', err);
-          }
-        }
-
-        const mergedPanes = [...currentPanes, ...newPanes];
-        setTabs((prev) =>
-          prev.map((t) =>
-            t.id === activeTab.id
-              ? {
-                  ...t,
-                  layout: newLayout,
-                  panes: mergedPanes,
-                  isZoomed: false,
-                }
-              : t
-          )
-        );
-      } else {
-        let retainedPanes: TerminalPaneInfo[] = [];
-        const activeIdx = currentPanes.findIndex(
-          (p) => p.id === activeTab.activePaneId
-        );
-        if (activeIdx >= 0 && activeIdx < targetCount) {
-          retainedPanes = currentPanes.slice(0, targetCount);
-        } else if (activeIdx >= targetCount && activePane) {
-          retainedPanes = [...currentPanes.slice(0, targetCount - 1), activePane];
-        } else {
-          retainedPanes = currentPanes.slice(0, targetCount);
-        }
-
-        const retainedIds = new Set(retainedPanes.map((p) => p.id));
-        const panesToClose = currentPanes.filter((p) => !retainedIds.has(p.id));
-
-        await Promise.all(
-          panesToClose.map((p) => TauriApi.closePty(p.sessionId).catch(() => {}))
-        );
-
-        const nextActivePane =
-          retainedPanes.find((p) => p.id === activeTab.activePaneId) ||
-          retainedPanes[0];
-
-        setTabs((prev) =>
-          prev.map((t) =>
-            t.id === activeTab.id
-              ? {
-                  ...t,
-                  layout: newLayout,
-                  panes: retainedPanes,
-                  activePaneId: nextActivePane.id,
-                  sessionId: nextActivePane.sessionId,
-                  cwd: nextActivePane.cwd,
-                  title: nextActivePane.title,
-                  gitStatus: nextActivePane.gitStatus,
-                  lastCommand: nextActivePane.lastCommand,
-                  lastExitCode: nextActivePane.lastExitCode,
-                  lastOutput: nextActivePane.lastOutput,
-                  isZoomed: false,
-                }
-              : t
-          )
-        );
-      }
-    },
-    [activeTab, activePane, isFileTreeOpen]
-  );
+  const handleApplyLayout = useCallback(async (newLayout: PaneLayout) => {
+    const currentTabs = tabsRef.current;
+    const targetTab =
+      currentTabs.find((t) => t.id === activeTabIdRef.current) || currentTabs[0];
+    if (!targetTab) return;
+    await coordinatorRef.current?.applyLayout(targetTab.id, newLayout);
+  }, []);
 
   const handleDirectionalFocus = useCallback(
     (direction: 'up' | 'down' | 'left' | 'right') => {
@@ -423,32 +347,35 @@ export function useTerminalTabs({ isFileTreeOpen }: UseTerminalTabsOptions) {
     [activeTab, handleSelectPane]
   );
 
-  const handleSwapPanes = useCallback((tabId: string) => {
-    setTabs((prev) =>
-      prev.map((t) => {
-        if (t.id !== tabId || !t.panes || t.panes.length <= 1) return t;
-        const currentIdx = t.panes.findIndex((p) => p.id === t.activePaneId);
-        if (currentIdx === -1) return t;
-        const nextIdx = (currentIdx + 1) % t.panes.length;
-        const newPanes = [...t.panes];
-        const temp = newPanes[currentIdx];
-        newPanes[currentIdx] = newPanes[nextIdx];
-        newPanes[nextIdx] = temp;
-        return {
-          ...t,
-          panes: newPanes,
-        };
-      })
-    );
-  }, []);
+  const handleSwapPanes = useCallback(
+    (tabId: string) => {
+      commitTabs((prev) =>
+        prev.map((t) => {
+          if (t.id !== tabId || !t.panes || t.panes.length <= 1) return t;
+          const currentIdx = t.panes.findIndex((p) => p.id === t.activePaneId);
+          if (currentIdx === -1) return t;
+          const nextIdx = (currentIdx + 1) % t.panes.length;
+          const newPanes = [...t.panes];
+          const temp = newPanes[currentIdx];
+          newPanes[currentIdx] = newPanes[nextIdx];
+          newPanes[nextIdx] = temp;
+          return {
+            ...t,
+            panes: newPanes,
+          };
+        })
+      );
+    },
+    [commitTabs]
+  );
 
   const handleUpdateSplitRatios = useCallback(
     (tabId: string, splitRatios: Record<string, number>) => {
-      setTabs((prev) =>
+      commitTabs((prev) =>
         prev.map((t) => (t.id === tabId ? { ...t, splitRatios } : t))
       );
     },
-    []
+    [commitTabs]
   );
 
   // Restore session from localStorage or create initial tab
@@ -568,10 +495,12 @@ export function useTerminalTabs({ isFileTreeOpen }: UseTerminalTabsOptions) {
   }, [restoreOrCreateTabs]);
 
   const handleRefreshAll = useCallback(async () => {
+    coordinatorRef.current?.reset();
     try {
       // 1. Close all PTY sessions across all tabs and panes
       const closePromises: Promise<any>[] = [];
-      for (const tab of tabs) {
+      const currentTabs = tabsRef.current;
+      for (const tab of currentTabs) {
         if (tab.panes && tab.panes.length > 0) {
           for (const pane of tab.panes) {
             closePromises.push(TauriApi.closePty(pane.sessionId).catch(() => {}));
@@ -592,7 +521,7 @@ export function useTerminalTabs({ isFileTreeOpen }: UseTerminalTabsOptions) {
       // 3. Create fresh single PTY session in default home directory
       const w = typeof window !== 'undefined' ? window.innerWidth : 1700;
       const h = typeof window !== 'undefined' ? window.innerHeight : 1440;
-      const sidebarOffset = isFileTreeOpen ? 260 : 0;
+      const sidebarOffset = isFileTreeOpenRef.current ? 260 : 0;
       const initialCols = Math.max(80, Math.floor((w - 24 - sidebarOffset) / 9.2));
       const initialRows = Math.max(24, Math.floor((h - 80) / 17.5));
       const pty = await TauriApi.createPty(initialRows, initialCols);
@@ -630,6 +559,7 @@ export function useTerminalTabs({ isFileTreeOpen }: UseTerminalTabsOptions) {
 
       setTabs([newTab]);
       setActiveTabId(newTabId);
+      setPaneError(null);
 
       TauriApi.getGitStatus(pty.cwd)
         .then((gitStatus) => {
@@ -638,8 +568,9 @@ export function useTerminalTabs({ isFileTreeOpen }: UseTerminalTabsOptions) {
         .catch(() => {});
     } catch (err) {
       console.error('Failed to refresh workspace:', err);
+      setPaneError({ kind: 'create_pty_failed', detail: formatErr(err) });
     }
-  }, [tabs, isFileTreeOpen, updatePane]);
+  }, [setTabs, setActiveTabId, updatePane]);
 
   return {
     tabs,
@@ -648,6 +579,8 @@ export function useTerminalTabs({ isFileTreeOpen }: UseTerminalTabsOptions) {
     setActiveTabId,
     activeTab,
     activePane,
+    paneError,
+    dismissPaneError,
     createNewTab,
     closeTab,
     updatePane,
