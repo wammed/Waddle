@@ -1,6 +1,6 @@
 [package]
 name = "waddle"
-version = "0.1.0"
+version = "1.0.0"
 description = "Waddle - AI-Integrated Linux Terminal Emulator"
 authors = ["Susie"]
 edition = "2021"
