@@ -14,7 +14,6 @@ use crate::agent::delegation::DelegationResult;
 use crate::agent::result_aggregation::{AggregatedOutcomeStatus, AggregatedRunResult};
 use crate::agent::task_planner::{PlannedStep, PlannedStepGate, TaskPlan};
 use crate::agent::types::{EvaluatedAgentCommand, Phase4ExecutionGate};
-use crate::agent_review::block_policy::inspect_build_or_test_command;
 use crate::agent_review::block_policy::AgentBlockClassification;
 use crate::agent_review::normalization::{
     evaluate_workspace_boundary, pin_any_executable, verify_any_executable_unchanged,
@@ -792,26 +791,29 @@ impl ApprovalRequest {
         Ok(())
     }
 
-    /// Produces structured display information for Step 6.6 Approval UI.
+    /// Produces structured display information for Step 6.6 Approval UI in the given locale.
     ///
     /// Always keeps `was_executed == false` in Phase 6 so approval is never conflated with execution.
-    pub fn to_display_info(&self) -> ApprovalDisplayInfo {
-        let state_notice = match self.state {
-            ApprovalState::Pending => {
-                "承認待ち（未実行）: 内容確認後にこのステップのみ承認または拒否できます".to_string()
-            }
-            ApprovalState::ApprovedNotExecuted => {
-                "承認済み・未実行: 実行は Phase 7 Execution Engine へ引き渡されるまで行われません"
-                    .to_string()
-            }
-            ApprovalState::Consumed => {
-                "チケット消費済み（再利用不可）: 同一コマンドの再実行には再承認が必要です"
-                    .to_string()
-            }
-            ApprovalState::Denied => "拒否済み（未実行）: このステップは実行されません".to_string(),
-            ApprovalState::TimedOut => {
-                "タイムアウト（未実行）: 承認期限切れのため実行されません".to_string()
-            }
+    pub fn to_display_info_for_locale(
+        &self,
+        locale: crate::messages::Locale,
+    ) -> ApprovalDisplayInfo {
+        let state_notice = state_notice_for_locale(self.state, locale).to_string();
+        let side_effects =
+            assess_command_side_effects_for_locale(&self.raw_command, &self.evaluation, locale);
+        let policy_reason = if !self.evaluation.file_write_targets.is_empty()
+            && matches!(
+                self.evaluation.matched_pattern.as_deref(),
+                Some("file_creation_allowed_by_setting") | Some("tee_allowed_by_setting")
+            ) {
+            self.evaluation
+                .file_write_targets
+                .iter()
+                .map(|t| t.format_reason_for_locale(locale))
+                .collect::<Vec<_>>()
+                .join("; ")
+        } else {
+            self.evaluation.reason.clone()
         };
 
         ApprovalDisplayInfo {
@@ -822,9 +824,9 @@ impl ApprovalRequest {
             full_command: self.raw_command.clone(),
             command_masked: self.command_masked.clone(),
             policy_action: self.evaluation.action,
-            policy_reason: self.evaluation.reason.clone(),
+            policy_reason,
             matched_pattern: self.evaluation.matched_pattern.clone(),
-            side_effects: self.side_effects.clone(),
+            side_effects,
             state: self.state,
             state_notice,
             can_execute_phase7_handoff: self.state.can_consume_once(),
@@ -838,6 +840,58 @@ impl ApprovalRequest {
             file_write_targets: self.evaluation.file_write_targets.clone(),
         }
     }
+
+    /// Produces structured display information for Step 6.6 Approval UI (defaulting to Japanese
+    /// for existing internal callers; IPC endpoints use `to_display_info_for_locale`).
+    pub fn to_display_info(&self) -> ApprovalDisplayInfo {
+        self.to_display_info_for_locale(crate::messages::Locale::Ja)
+    }
+}
+
+pub const fn state_notice_for_locale(
+    state: ApprovalState,
+    locale: crate::messages::Locale,
+) -> &'static str {
+    match (state, locale) {
+        (ApprovalState::Pending, crate::messages::Locale::En) => {
+            "Awaiting approval (not executed): review details before approving or denying this step only"
+        }
+        (ApprovalState::Pending, crate::messages::Locale::Ja) => {
+            "承認待ち（未実行）: 内容確認後にこのステップのみ承認または拒否できます"
+        }
+        (ApprovalState::ApprovedNotExecuted, crate::messages::Locale::En) => {
+            "Approved (not executed): execution does not occur until handed off to the Phase 7 Execution Engine"
+        }
+        (ApprovalState::ApprovedNotExecuted, crate::messages::Locale::Ja) => {
+            "承認済み・未実行: 実行は Phase 7 Execution Engine へ引き渡されるまで行われません"
+        }
+        (ApprovalState::Consumed, crate::messages::Locale::En) => {
+            "Ticket consumed (single-use): re-approval is required to run the same command again"
+        }
+        (ApprovalState::Consumed, crate::messages::Locale::Ja) => {
+            "チケット消費済み（再利用不可）: 同一コマンドの再実行には再承認が必要です"
+        }
+        (ApprovalState::Denied, crate::messages::Locale::En) => {
+            "Denied (not executed): this step will not be executed"
+        }
+        (ApprovalState::Denied, crate::messages::Locale::Ja) => {
+            "拒否済み（未実行）: このステップは実行されません"
+        }
+        (ApprovalState::TimedOut, crate::messages::Locale::En) => {
+            "Timed out (not executed): approval expired and this step will not run"
+        }
+        (ApprovalState::TimedOut, crate::messages::Locale::Ja) => {
+            "タイムアウト（未実行）: 承認期限切れのため実行されません"
+        }
+    }
+}
+
+pub const fn safe_no_approval_reason(locale: crate::messages::Locale) -> &'static str {
+    crate::messages::pick(
+        locale,
+        "AgentSafe command requires no approval (eligible for Phase 7 execution)",
+        "AgentSafe コマンドのため承認不要です（Phase 7 実行対象）",
+    )
 }
 
 fn map_anchor_error(
@@ -1334,6 +1388,32 @@ impl ApprovalRegistry {
                 })
             }
             Err(err) => Err(err),
+        }
+    }
+
+    /// Localizes a single `ApprovalDisplayInfo` produced by this registry for the given locale.
+    pub fn localize_display_for_locale(
+        &self,
+        approval_id: &str,
+        info: ApprovalDisplayInfo,
+        locale: crate::messages::Locale,
+    ) -> ApprovalDisplayInfo {
+        self.requests
+            .get(approval_id)
+            .map(|req| req.to_display_info_for_locale(locale))
+            .unwrap_or(info)
+    }
+
+    /// Localizes every `ApprovalDisplayInfo` item in `snapshot` for the given locale.
+    pub fn localize_snapshot_for_locale(
+        &self,
+        snapshot: &mut AgentApprovalSnapshot,
+        locale: crate::messages::Locale,
+    ) {
+        for item in &mut snapshot.items {
+            if let Some(req) = self.requests.get(&item.approval_id) {
+                *item = req.to_display_info_for_locale(locale);
+            }
         }
     }
 
@@ -2358,6 +2438,17 @@ pub fn assess_command_side_effects(
     raw_command: &str,
     evaluation: &AgentPolicyEvaluation,
 ) -> SideEffectSummary {
+    assess_command_side_effects_for_locale(raw_command, evaluation, crate::messages::Locale::Ja)
+}
+
+/// Locale-aware deterministic, passive side-effect assessment for Step 6.6 approval UI display.
+pub fn assess_command_side_effects_for_locale(
+    raw_command: &str,
+    evaluation: &AgentPolicyEvaluation,
+    locale: crate::messages::Locale,
+) -> SideEffectSummary {
+    use crate::messages::{pick, Locale};
+
     if evaluation.action == AgentPolicyAction::AgentBlock {
         return SideEffectSummary {
             categories: vec![SideEffectCategory::ProcessOrShellControl],
@@ -2365,7 +2456,13 @@ pub fn assess_command_side_effects(
             may_modify_workspace: true,
             may_access_network: true,
             may_spawn_external_process: true,
-            summary_text: format!("AgentBlock 禁止操作（承認不可）: {}", evaluation.reason),
+            summary_text: match locale {
+                Locale::En => format!(
+                    "AgentBlock prohibited (cannot be approved): {}",
+                    evaluation.reason
+                ),
+                Locale::Ja => format!("AgentBlock 禁止操作（承認不可）: {}", evaluation.reason),
+            },
             warnings: vec![evaluation.reason.clone()],
             artifact_destinations: Vec::new(),
         };
@@ -2393,27 +2490,46 @@ pub fn assess_command_side_effects(
         for target in &evaluation.file_write_targets {
             match target.kind {
                 RelaxedFileWriteKind::NewFile => {
-                    let msg = format!(
-                        "新規ファイル作成（宛先は存在しない）: {}",
-                        target.resolved_path.display()
-                    );
+                    let msg = match locale {
+                        Locale::En => format!(
+                            "New file creation (destination does not exist): {}",
+                            target.resolved_path.display()
+                        ),
+                        Locale::Ja => format!(
+                            "新規ファイル作成（宛先は存在しない）: {}",
+                            target.resolved_path.display()
+                        ),
+                    };
                     warnings.push(msg);
                     artifact_destinations.push(target.resolved_path.display().to_string());
                 }
                 RelaxedFileWriteKind::NewDir => {
-                    let msg = format!(
-                        "新規ディレクトリ作成（宛先は存在しない）: {}",
-                        target.resolved_path.display()
-                    );
+                    let msg = match locale {
+                        Locale::En => format!(
+                            "New directory creation (destination does not exist): {}",
+                            target.resolved_path.display()
+                        ),
+                        Locale::Ja => format!(
+                            "新規ディレクトリ作成（宛先は存在しない）: {}",
+                            target.resolved_path.display()
+                        ),
+                    };
                     warnings.push(msg);
                     artifact_destinations.push(target.resolved_path.display().to_string());
                 }
                 RelaxedFileWriteKind::TeeAppendExisting { size_bytes } => {
-                    let msg = format!(
-                        "tee 追記: {}（現在サイズ: {} bytes）",
-                        target.resolved_path.display(),
-                        size_bytes
-                    );
+                    let msg = match locale {
+                        Locale::En => format!(
+                            "tee append: {} (current size: {} bytes)",
+                            target.resolved_path.display(),
+                            size_bytes
+                        ),
+                        Locale::Ja => format!(
+                            "tee 追記: {}（現在サイズ: {} bytes）",
+                            target.resolved_path.display(),
+                            size_bytes
+                        ),
+                    };
                     warnings.push(msg);
                     artifact_destinations.push(format!(
                         "{} (append, {} bytes)",
@@ -2422,11 +2538,18 @@ pub fn assess_command_side_effects(
                     ));
                 }
                 RelaxedFileWriteKind::TeeOverwriteExisting { size_bytes } => {
-                    let msg = format!(
-                        "tee 上書き: {}（現在サイズ: {} bytes。承認には上書き確認チェックが必要です）",
-                        target.resolved_path.display(),
-                        size_bytes
-                    );
+                    let msg = match locale {
+                        Locale::En => format!(
+                            "tee overwrite: {} (current size: {} bytes; overwrite acknowledgement required to approve)",
+                            target.resolved_path.display(),
+                            size_bytes
+                        ),
+                        Locale::Ja => format!(
+                            "tee 上書き: {}（現在サイズ: {} bytes。承認には上書き確認チェックが必要です）",
+                            target.resolved_path.display(),
+                            size_bytes
+                        ),
+                    };
                     warnings.push(msg);
                     artifact_destinations.push(format!(
                         "{} (overwrite, {} bytes)",
@@ -2440,7 +2563,14 @@ pub fn assess_command_side_effects(
 
     if lower.contains('>') || lower.contains("tee ") {
         push_unique_cat(&mut categories, SideEffectCategory::FileMutation);
-        warnings.push("出力リダイレクト／ファイル書き込みを含む可能性があります".to_string());
+        warnings.push(
+            pick(
+                locale,
+                "May include output redirection or file writes",
+                "出力リダイレクト／ファイル書き込みを含む可能性があります",
+            )
+            .to_string(),
+        );
         may_modify_workspace = true;
     }
 
@@ -2450,14 +2580,27 @@ pub fn assess_command_side_effects(
     ) || (first_base == "sed" && tokens.iter().any(|t| *t == "-i" || t.starts_with("-i")))
     {
         push_unique_cat(&mut categories, SideEffectCategory::FileMutation);
-        warnings.push("作業ディレクトリ内のファイル／ディレクトリ変更を伴います".to_string());
+        warnings.push(
+            pick(
+                locale,
+                "Modifies files or directories in the working directory",
+                "作業ディレクトリ内のファイル／ディレクトリ変更を伴います",
+            )
+            .to_string(),
+        );
         may_modify_workspace = true;
     }
 
     let build_inspection = if raw_tokens.is_empty() {
         None
     } else {
-        Some(inspect_build_or_test_command(first_base, &raw_tokens[1..]))
+        Some(
+            crate::agent_review::block_policy::inspect_build_or_test_command_for_locale(
+                first_base,
+                &raw_tokens[1..],
+                locale,
+            ),
+        )
     };
 
     if matches!(
@@ -2473,14 +2616,23 @@ pub fn assess_command_side_effects(
         if let Some(insp) = &build_inspection {
             if !insp.expected_artifact_destinations.is_empty() {
                 artifact_destinations.extend(insp.expected_artifact_destinations.clone());
-                warnings.push(format!(
-                    "承認済み Build/Test 成果物・キャッシュの想定保存先: {}（D-B4 によりユーザー管理ファイルへの直接書き込み対象外）",
-                    insp.expected_artifact_destinations.join(", ")
-                ));
+                let joined = insp.expected_artifact_destinations.join(", ");
+                warnings.push(match locale {
+                    Locale::En => format!(
+                        "Expected approved Build/Test artifact/cache destinations: {joined} (excluded from direct user-managed file writes per D-B4)"
+                    ),
+                    Locale::Ja => format!(
+                        "承認済み Build/Test 成果物・キャッシュの想定保存先: {joined}（D-B4 によりユーザー管理ファイルへの直接書き込み対象外）"
+                    ),
+                });
             } else {
                 warnings.push(
-                    "ビルド成果物やロック／キャッシュの生成・テストスクリプト実行を伴います"
-                        .to_string(),
+                    pick(
+                        locale,
+                        "Generates build artifacts, lock/cache files, or executes test scripts",
+                        "ビルド成果物やロック／キャッシュの生成・テストスクリプト実行を伴います",
+                    )
+                    .to_string(),
                 );
             }
         }
@@ -2505,7 +2657,14 @@ pub fn assess_command_side_effects(
         may_modify_workspace = true;
         may_access_network = true;
         may_spawn_external_process = true;
-        warnings.push("パッケージ／環境状態の変更を伴う可能性があります".to_string());
+        warnings.push(
+            pick(
+                locale,
+                "May change packages or system/environment state",
+                "パッケージ／環境状態の変更を伴う可能性があります",
+            )
+            .to_string(),
+        );
     }
 
     if matches!(first_base, "curl" | "wget" | "ssh" | "scp" | "rsync")
@@ -2513,7 +2672,14 @@ pub fn assess_command_side_effects(
     {
         push_unique_cat(&mut categories, SideEffectCategory::NetworkOrRemoteAccess);
         may_access_network = true;
-        warnings.push("ネットワーク通信または外部リモートアクセスを行います".to_string());
+        warnings.push(
+            pick(
+                locale,
+                "Performs network communication or remote access",
+                "ネットワーク通信または外部リモートアクセスを行います",
+            )
+            .to_string(),
+        );
     }
 
     if first_base == "git"
@@ -2535,7 +2701,14 @@ pub fn assess_command_side_effects(
     {
         push_unique_cat(&mut categories, SideEffectCategory::GitStateChange);
         may_modify_workspace = true;
-        warnings.push("Git リポジトリ状態／作業ツリーを変更する可能性があります".to_string());
+        warnings.push(
+            pick(
+                locale,
+                "May modify Git repository state or working tree",
+                "Git リポジトリ状態／作業ツリーを変更する可能性があります",
+            )
+            .to_string(),
+        );
     }
 
     if lower.contains('|')
@@ -2548,14 +2721,25 @@ pub fn assess_command_side_effects(
     {
         push_unique_cat(&mut categories, SideEffectCategory::ProcessOrShellControl);
         may_spawn_external_process = true;
-        warnings.push("シェル制御演算子またはサブプロセス起動を含みます".to_string());
+        warnings.push(
+            pick(
+                locale,
+                "Contains shell control operators or subprocess invocations",
+                "シェル制御演算子またはサブプロセス起動を含みます",
+            )
+            .to_string(),
+        );
     }
 
     if categories.is_empty() {
         categories.push(SideEffectCategory::ReadOnlyOrUnknown);
         warnings.push(
-            "AgentSafe 限定リスト外（未検証コマンドまたは任意パス／引数）のため内容確認が必要です"
-                .to_string(),
+            pick(
+                locale,
+                "Outside the AgentSafe allowlist (unverified command or path/args); review required",
+                "AgentSafe 限定リスト外（未検証コマンドまたは任意パス／引数）のため内容確認が必要です",
+            )
+            .to_string(),
         );
     }
 
@@ -2569,14 +2753,22 @@ pub fn assess_command_side_effects(
         SideEffectRiskLevel::Low
     };
 
-    let summary_text = format!(
-        "AgentReview 対象（{}）: {}",
-        risk_label(risk_level),
-        warnings
-            .first()
-            .map(String::as_str)
-            .unwrap_or(&evaluation.reason)
-    );
+    let detail = warnings
+        .first()
+        .map(String::as_str)
+        .unwrap_or(&evaluation.reason);
+    let summary_text = match locale {
+        Locale::En => format!(
+            "AgentReview ({}): {}",
+            risk_label_for_locale(risk_level, locale),
+            detail
+        ),
+        Locale::Ja => format!(
+            "AgentReview 対象（{}）: {}",
+            risk_label_for_locale(risk_level, locale),
+            detail
+        ),
+    };
 
     SideEffectSummary {
         categories,
@@ -2596,12 +2788,19 @@ fn push_unique_cat(vec: &mut Vec<SideEffectCategory>, cat: SideEffectCategory) {
     }
 }
 
-const fn risk_label(level: SideEffectRiskLevel) -> &'static str {
-    match level {
-        SideEffectRiskLevel::Low => "低リスク／要確認",
-        SideEffectRiskLevel::Medium => "中リスク／副作用あり",
-        SideEffectRiskLevel::High => "高リスク／変更・破壊懸念",
-        SideEffectRiskLevel::Prohibited => "禁止 (AgentBlock)",
+pub const fn risk_label_for_locale(
+    level: SideEffectRiskLevel,
+    locale: crate::messages::Locale,
+) -> &'static str {
+    match (level, locale) {
+        (SideEffectRiskLevel::Low, crate::messages::Locale::En) => "Low risk / review",
+        (SideEffectRiskLevel::Low, crate::messages::Locale::Ja) => "低リスク／要確認",
+        (SideEffectRiskLevel::Medium, crate::messages::Locale::En) => "Medium risk / side effects",
+        (SideEffectRiskLevel::Medium, crate::messages::Locale::Ja) => "中リスク／副作用あり",
+        (SideEffectRiskLevel::High, crate::messages::Locale::En) => "High risk / modification",
+        (SideEffectRiskLevel::High, crate::messages::Locale::Ja) => "高リスク／変更・破壊懸念",
+        (SideEffectRiskLevel::Prohibited, crate::messages::Locale::En) => "Prohibited (AgentBlock)",
+        (SideEffectRiskLevel::Prohibited, crate::messages::Locale::Ja) => "禁止 (AgentBlock)",
     }
 }
 
@@ -4579,5 +4778,78 @@ mod tests {
         .unwrap();
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn i18n_approval_display_and_policy_labels_support_en_and_ja() {
+        let mut reg = ApprovalRegistry::new();
+        let ws = std::env::temp_dir().join(format!("waddle_i18n_apr_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&ws, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let ctx =
+            AgentNormalizationContext::with_workspace_and_cwd_paths(Some(&ws), Some(&ws), false);
+        let submit = reg
+            .submit_step_command(
+                ApprovalRequestParams {
+                    approval_id: "apr_i18n_1".to_string(),
+                    run_id: "run_i18n".to_string(),
+                    step_index: 1,
+                    session_id: "sess_i18n".to_string(),
+                    pane_id: None,
+                    workspace_root: Some(ws.to_string_lossy().to_string()),
+                    cwd: ws.to_string_lossy().to_string(),
+                    raw_command: "cargo test".to_string(),
+                    created_at_ms: 1_000,
+                    timeout_ms: Some(60_000),
+                },
+                &ctx,
+            )
+            .unwrap();
+        let base_display = match submit {
+            AgentApprovalSubmitResult::Pending { display } => display,
+            other => panic!("expected Pending, got {other:?}"),
+        };
+
+        let en = reg.localize_display_for_locale(
+            "apr_i18n_1",
+            base_display.clone(),
+            crate::messages::Locale::En,
+        );
+        assert!(en.state_notice.contains("Awaiting approval (not executed)"));
+        assert!(en.side_effects.summary_text.contains("AgentReview ("));
+        assert!(!en
+            .state_notice
+            .chars()
+            .any(|c| ('\u{3040}'..='\u{9fff}').contains(&c)));
+        assert!(!en
+            .side_effects
+            .summary_text
+            .chars()
+            .any(|c| ('\u{3040}'..='\u{9fff}').contains(&c)));
+
+        let ja = reg.localize_display_for_locale(
+            "apr_i18n_1",
+            base_display,
+            crate::messages::Locale::Ja,
+        );
+        assert!(ja.state_notice.contains("承認待ち（未実行）"));
+        assert!(ja.side_effects.summary_text.contains("AgentReview 対象（"));
+
+        assert!(
+            crate::agent_review::block_policy::AgentBlockCategory::FileModification
+                .label_for_locale(crate::messages::Locale::En)
+                .contains("Blocked in v1")
+        );
+        assert!(
+            crate::agent_review::block_policy::AgentBlockCategory::FileModification
+                .label_for_locale(crate::messages::Locale::Ja)
+                .contains("v1 禁止")
+        );
+
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }

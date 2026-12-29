@@ -34,8 +34,8 @@ pub use sanitizer::{
 };
 pub use settings_api::{
     build_backend_adapter, check_backend_connection_for_settings, check_backend_with_adapter,
-    is_legacy_localhost_url, migrate_legacy_localhost_endpoint, to_user_error, AiBackendErrorInfo,
-    AiBackendStatusPayload, MODEL_SWITCH_HINT,
+    is_legacy_localhost_url, migrate_legacy_localhost_endpoint, model_switch_hint, to_user_error,
+    to_user_error_for_locale, AiBackendErrorInfo, AiBackendStatusPayload, MODEL_SWITCH_HINT,
 };
 pub use transport::{
     ApiPath, HttpMethod, LocalHttpRequest, LocalHttpResponse, LocalHttpStreamResponse,

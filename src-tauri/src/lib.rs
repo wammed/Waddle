@@ -12,6 +12,7 @@ pub mod fs_ops;
 pub mod git_ops;
 pub mod history_store;
 pub mod kitty;
+pub mod messages;
 pub mod project_rules;
 pub mod pty;
 pub mod secret_masker;
@@ -277,7 +278,13 @@ async fn resolve_active_ai_backend(
 ) -> Result<(Box<dyn ai_backend::AiBackend>, String), String> {
     resolve_active_ai_backend_raw(state, ai_cfg)
         .await
-        .map_err(|err| ai_backend::to_user_error(&err).message)
+        .map_err(|err| {
+            ai_backend::to_user_error_for_locale(
+                &err,
+                messages::current_locale(&state.config_manager),
+            )
+            .message
+        })
 }
 
 #[tauri::command]
@@ -362,11 +369,13 @@ fn ai_backend_migrate_localhost_endpoint(
 
 #[tauri::command]
 fn ai_backend_validate_endpoint(
+    state: State<'_, AppState>,
     endpoint: String,
 ) -> Result<String, ai_backend::AiBackendErrorInfo> {
+    let locale = messages::current_locale(&state.config_manager);
     ai_backend::LocalAiEndpoint::parse(&endpoint)
         .map(|ep| ep.normalized_base_url())
-        .map_err(|err| ai_backend::to_user_error(&err))
+        .map_err(|err| ai_backend::to_user_error_for_locale(&err, locale))
 }
 
 #[tauri::command]
@@ -379,6 +388,7 @@ async fn generate_command(
     if context.language.is_none() {
         context.language = Some(config.general.language.clone());
     }
+    let locale = messages::Locale::from_language_tag(&config.general.language);
     let (backend, model) = resolve_active_ai_backend(&state, &config.ai).await?;
     generate_command_with_backend(
         backend.as_ref(),
@@ -389,7 +399,7 @@ async fn generate_command(
         &config.ai,
     )
     .await
-    .map_err(|err| ai_backend::to_user_error(&err).message)
+    .map_err(|err| ai_backend::to_user_error_for_locale(&err, locale).message)
 }
 
 #[tauri::command]
@@ -404,6 +414,7 @@ async fn explain_error(
     if context.language.is_none() {
         context.language = Some(config.general.language.clone());
     }
+    let locale = messages::Locale::from_language_tag(&config.general.language);
     let (backend, model) = resolve_active_ai_backend(&state, &config.ai).await?;
     explain_error_with_backend(
         backend.as_ref(),
@@ -416,7 +427,7 @@ async fn explain_error(
         &config.ai,
     )
     .await
-    .map_err(|err| ai_backend::to_user_error(&err).message)
+    .map_err(|err| ai_backend::to_user_error_for_locale(&err, locale).message)
 }
 
 #[tauri::command]
@@ -431,6 +442,7 @@ async fn stream_ai_chat(
     if context.language.is_none() {
         context.language = Some(config.general.language.clone());
     }
+    let locale = messages::Locale::from_language_tag(&config.general.language);
     let (backend, model) = resolve_active_ai_backend(&state, &config.ai).await?;
     let chunk_event = format!("ai-chat-chunk-{chat_id}");
     let done_event = format!("ai-chat-done-{chat_id}");
@@ -449,7 +461,7 @@ async fn stream_ai_chat(
         },
     )
     .await
-    .map_err(|err| ai_backend::to_user_error(&err).message)
+    .map_err(|err| ai_backend::to_user_error_for_locale(&err, locale).message)
 }
 
 #[tauri::command]
@@ -462,8 +474,9 @@ async fn ai_edit_code(
     edit_mode: Option<String>,
     selected_code: Option<String>,
 ) -> Result<String, String> {
+    let locale = messages::current_locale(&state.config_manager);
     let parsed_mode = AiEditMode::parse(edit_mode.as_deref())
-        .map_err(|err| ai_backend::to_user_error(&err).message)?;
+        .map_err(|err| ai_backend::to_user_error_for_locale(&err, locale).message)?;
     let config = state.config_manager.load();
     if context.language.is_none() {
         context.language = Some(config.general.language.clone());
@@ -482,7 +495,7 @@ async fn ai_edit_code(
         selected_code.as_deref(),
     )
     .await
-    .map_err(|err| ai_backend::to_user_error(&err).message)
+    .map_err(|err| ai_backend::to_user_error_for_locale(&err, locale).message)
 }
 
 #[tauri::command]
@@ -721,7 +734,8 @@ async fn watchdog_run_diagnosis(
     let (backend, model) = match resolve_active_ai_backend_raw(&state, &cfg.ai).await {
         Ok(pair) => pair,
         Err(ai_err) => {
-            let failure = WatchdogDiagnosisFailure::from_ai_error(&req, ai_err);
+            let locale = messages::Locale::from_language_tag(&cfg.general.language);
+            let failure = WatchdogDiagnosisFailure::from_ai_error_for_locale(&req, ai_err, locale);
             let fail_audit_err = record_watchdog_diagnosis_failure_audit(
                 Some(&state.history_store),
                 &req,
@@ -788,11 +802,12 @@ async fn agent_create_approval_request(
     )
     .with_file_write_policy(cfg.ai.agent_allow_file_creation, cfg.ai.agent_allow_tee)
     .with_home_dir(dirs::home_dir());
+    let locale = messages::Locale::from_language_tag(&cfg.general.language);
     let mut registry = state.approval_registry.lock().await;
-    registry
+    let res = registry
         .submit_step_command_with_audit(
             ApprovalRequestParams {
-                approval_id,
+                approval_id: approval_id.clone(),
                 run_id,
                 step_index,
                 session_id,
@@ -806,7 +821,17 @@ async fn agent_create_approval_request(
             &ctx,
             Some(&state.history_store),
         )
-        .map_err(|e| format!("{:?}", e))
+        .map_err(|e| format!("{:?}", e))?;
+    Ok(match res {
+        AgentApprovalSubmitResult::Pending { display } => AgentApprovalSubmitResult::Pending {
+            display: registry.localize_display_for_locale(&approval_id, display, locale),
+        },
+        AgentApprovalSubmitResult::Safe { command_masked, .. } => AgentApprovalSubmitResult::Safe {
+            command_masked,
+            reason: agent_review::approval::safe_no_approval_reason(locale).to_string(),
+        },
+        other => other,
+    })
 }
 
 #[tauri::command]
@@ -815,10 +840,13 @@ async fn agent_list_approval_items(
     run_id: Option<String>,
 ) -> Result<AgentApprovalSnapshot, String> {
     let now_ms = current_epoch_ms();
+    let locale = messages::current_locale(&state.config_manager);
     let mut registry = state.approval_registry.lock().await;
-    registry
+    let mut snap = registry
         .list_snapshot_with_audit(now_ms, run_id.as_deref(), Some(&state.history_store))
-        .map_err(|e| format!("{:?}", e))
+        .map_err(|e| format!("{:?}", e))?;
+    registry.localize_snapshot_for_locale(&mut snap, locale);
+    Ok(snap)
 }
 
 #[tauri::command]
@@ -831,6 +859,7 @@ async fn agent_approve_approval_request(
 ) -> Result<ApprovalDisplayInfo, String> {
     let now_ms = current_epoch_ms();
     let cfg = state.config_manager.load();
+    let locale = messages::Locale::from_language_tag(&cfg.general.language);
     let ws_path = workspace_root
         .as_deref()
         .map(str::trim)
@@ -854,7 +883,7 @@ async fn agent_approve_approval_request(
         AgentNormalizationContext::with_workspace_and_cwd_paths(ws_path.as_deref(), cwd_opt, false)
             .with_file_write_policy(allow_create, allow_tee)
             .with_home_dir(dirs::home_dir());
-    registry
+    let display = registry
         .approve_single_step_display_with_ack_and_audit(
             &approval_id,
             now_ms,
@@ -863,7 +892,8 @@ async fn agent_approve_approval_request(
             &ctx,
             Some(&state.history_store),
         )
-        .map_err(|e| format!("{:?}", e))
+        .map_err(|e| format!("{:?}", e))?;
+    Ok(registry.localize_display_for_locale(&approval_id, display, locale))
 }
 
 #[tauri::command]
@@ -873,10 +903,12 @@ async fn agent_deny_approval_request(
     note: Option<String>,
 ) -> Result<ApprovalDisplayInfo, String> {
     let now_ms = current_epoch_ms();
+    let locale = messages::current_locale(&state.config_manager);
     let mut registry = state.approval_registry.lock().await;
-    registry
+    let display = registry
         .deny_single_step_display_with_audit(&approval_id, now_ms, note, Some(&state.history_store))
-        .map_err(|e| format!("{:?}", e))
+        .map_err(|e| format!("{:?}", e))?;
+    Ok(registry.localize_display_for_locale(&approval_id, display, locale))
 }
 
 // --- Phase 8 (Step 8.0 / D-P8-02): Agent Run IPC Commands ---
@@ -908,9 +940,10 @@ async fn agent_start_run(
     }
 
     let cfg = state.config_manager.load();
+    let locale = messages::Locale::from_language_tag(&cfg.general.language);
     let (backend_box, model) = resolve_active_ai_backend_raw(&state, &cfg.ai)
         .await
-        .map_err(|err| ai_backend::to_user_error(&err).message)?;
+        .map_err(|err| ai_backend::to_user_error_for_locale(&err, locale).message)?;
     let routing = AgentModelRouting::single_model(backend_box.kind(), model);
     let backend: Arc<dyn ai_backend::AiBackend> = Arc::from(backend_box);
 
@@ -966,7 +999,7 @@ async fn agent_start_run(
         Ok(res) => res,
         Err(err) => {
             let _ = state.pty_manager.close(&session_id).await;
-            return Err(ai_backend::to_user_error(&err).message);
+            return Err(ai_backend::to_user_error_for_locale(&err, locale).message);
         }
     };
 
@@ -993,7 +1026,7 @@ async fn agent_start_run(
         Ok(res) => res,
         Err(err) => {
             let _ = state.pty_manager.close(&session_id).await;
-            return Err(ai_backend::to_user_error(&err).message);
+            return Err(ai_backend::to_user_error_for_locale(&err, locale).message);
         }
     };
 
@@ -1055,9 +1088,10 @@ async fn agent_resume_run(
     run_id: String,
 ) -> Result<AgentRunSnapshot, String> {
     let cfg = state.config_manager.load();
+    let locale = messages::Locale::from_language_tag(&cfg.general.language);
     let (backend_box, model) = resolve_active_ai_backend_raw(&state, &cfg.ai)
         .await
-        .map_err(|err| ai_backend::to_user_error(&err).message)?;
+        .map_err(|err| ai_backend::to_user_error_for_locale(&err, locale).message)?;
     let routing = AgentModelRouting::single_model(backend_box.kind(), model);
     let driver_source = RunDriverSource::LiveBackend {
         backend: Arc::from(backend_box),
@@ -1495,7 +1529,8 @@ async fn pipeline_submit_approval(
     segments: Vec<String>,
 ) -> Result<PipelineApprovalSubmitResponse, String> {
     let cfg = state.config_manager.load();
-    pipeline_submit_approval_impl_with_policy(
+    let locale = messages::Locale::from_language_tag(&cfg.general.language);
+    let mut res = pipeline_submit_approval_impl_with_policy(
         &state.pty_manager,
         &state.approval_registry,
         &state.history_store,
@@ -1506,7 +1541,12 @@ async fn pipeline_submit_approval(
         cfg.ai.pipeline_allow_file_creation,
         cfg.ai.pipeline_allow_tee,
     )
-    .await
+    .await?;
+    if let (Some(approval_id), Some(display)) = (res.approval_id.clone(), res.display.take()) {
+        let reg = state.approval_registry.lock().await;
+        res.display = Some(reg.localize_display_for_locale(&approval_id, display, locale));
+    }
+    Ok(res)
 }
 
 #[tauri::command]

@@ -339,48 +339,106 @@ impl WatchdogDiagnosisFailure {
     }
 
     pub fn from_ai_error(request: &WatchdogDiagnosisRequest, err: AiBackendError) -> Self {
-        let (kind, message) = match &err {
-            AiBackendError::ConnectionFailed { reason } => (
+        Self::from_ai_error_for_locale(request, err, crate::messages::Locale::En)
+    }
+
+    pub fn from_ai_error_for_locale(
+        request: &WatchdogDiagnosisRequest,
+        err: AiBackendError,
+        locale: crate::messages::Locale,
+    ) -> Self {
+        use crate::messages::Locale;
+
+        let (kind, message) = match (&err, locale) {
+            (AiBackendError::ConnectionFailed { reason }, Locale::En) => (
                 WatchdogDiagnosisFailureKind::ConnectionFailed,
                 format!(
                     "AI diagnosis could not connect to backend (server status unasserted without explicit connection check): {reason}"
                 ),
             ),
-            AiBackendError::Timeout { phase, timeout_ms } => (
+            (AiBackendError::ConnectionFailed { reason }, Locale::Ja) => (
+                WatchdogDiagnosisFailureKind::ConnectionFailed,
+                format!(
+                    "AI 診断でバックエンドに接続できませんでした（明示的な接続確認なしにサーバー停止とは断定しません）: {reason}"
+                ),
+            ),
+            (AiBackendError::Timeout { phase, timeout_ms }, Locale::En) => (
                 WatchdogDiagnosisFailureKind::Timeout,
                 format!("AI diagnosis timed out during {phase} after {timeout_ms}ms"),
             ),
-            AiBackendError::ModelNotFound { model } => (
+            (AiBackendError::Timeout { phase, timeout_ms }, Locale::Ja) => (
+                WatchdogDiagnosisFailureKind::Timeout,
+                format!("AI 診断がタイムアウトしました（{phase} / {timeout_ms}ms）"),
+            ),
+            (AiBackendError::ModelNotFound { model }, Locale::En) => (
                 WatchdogDiagnosisFailureKind::ModelNotFound,
                 format!("AI diagnosis model not found: {model}"),
             ),
-            AiBackendError::AuthenticationFailed { reason } => (
+            (AiBackendError::ModelNotFound { model }, Locale::Ja) => (
+                WatchdogDiagnosisFailureKind::ModelNotFound,
+                format!("AI 診断用のモデルが見つかりません: {model}"),
+            ),
+            (AiBackendError::AuthenticationFailed { reason }, Locale::En) => (
                 WatchdogDiagnosisFailureKind::AuthenticationFailed,
                 format!("AI diagnosis authentication failed: {reason}"),
             ),
-            AiBackendError::UnsupportedFeature {
-                backend,
-                feature,
-                reason,
-            } => (
+            (AiBackendError::AuthenticationFailed { reason }, Locale::Ja) => (
+                WatchdogDiagnosisFailureKind::AuthenticationFailed,
+                format!("AI 診断の認証に失敗しました: {reason}"),
+            ),
+            (
+                AiBackendError::UnsupportedFeature {
+                    backend,
+                    feature,
+                    reason,
+                },
+                Locale::En,
+            ) => (
                 WatchdogDiagnosisFailureKind::UnsupportedFeature,
                 format!("AI diagnosis unsupported feature {feature} on {backend}: {reason}"),
             ),
-            AiBackendError::MalformedModelOutput { reason, .. } => (
+            (
+                AiBackendError::UnsupportedFeature {
+                    backend,
+                    feature,
+                    reason,
+                },
+                Locale::Ja,
+            ) => (
+                WatchdogDiagnosisFailureKind::UnsupportedFeature,
+                format!("AI 診断に必要な機能 {feature} は {backend} でサポートされていません: {reason}"),
+            ),
+            (AiBackendError::MalformedModelOutput { reason, .. }, Locale::En) => (
                 WatchdogDiagnosisFailureKind::MalformedModelOutput,
                 format!("AI diagnosis output failed schema/safety validation: {reason}"),
             ),
-            AiBackendError::InvalidRequest { reason } => (
+            (AiBackendError::MalformedModelOutput { reason, .. }, Locale::Ja) => (
+                WatchdogDiagnosisFailureKind::MalformedModelOutput,
+                format!("AI 診断の出力がスキーマ／安全検証に失敗しました: {reason}"),
+            ),
+            (AiBackendError::InvalidRequest { reason }, Locale::En) => (
                 WatchdogDiagnosisFailureKind::InvalidRequest,
                 format!("Invalid AI diagnosis request: {reason}"),
             ),
-            AiBackendError::Cancelled => (
+            (AiBackendError::InvalidRequest { reason }, Locale::Ja) => (
+                WatchdogDiagnosisFailureKind::InvalidRequest,
+                format!("無効な AI 診断リクエストです: {reason}"),
+            ),
+            (AiBackendError::Cancelled, Locale::En) => (
                 WatchdogDiagnosisFailureKind::Cancelled,
                 "AI diagnosis was cancelled".to_string(),
             ),
-            _ => (
+            (AiBackendError::Cancelled, Locale::Ja) => (
+                WatchdogDiagnosisFailureKind::Cancelled,
+                "AI 診断はキャンセルされました".to_string(),
+            ),
+            (_, Locale::En) => (
                 WatchdogDiagnosisFailureKind::BackendError,
                 format!("AI diagnosis backend error: {err}"),
+            ),
+            (_, Locale::Ja) => (
+                WatchdogDiagnosisFailureKind::BackendError,
+                format!("AI 診断バックエンドエラー: {err}"),
             ),
         };
 

@@ -40,22 +40,51 @@ pub enum AgentBlockCategory {
 }
 
 impl AgentBlockCategory {
-    /// Human-readable Japanese label for UI / audit logs.
-    pub const fn label_ja(self) -> &'static str {
-        match self {
-            Self::PermanentDestructive => "恒久禁止（大規模破壊・不可逆操作）",
-            Self::FileModification => "v1 禁止（ユーザー管理ファイルの変更・作成・削除 / D-B4）",
-            Self::InteractiveOrTtyBlocking => "v1 禁止（対話型・TTY 占有コマンド）",
-            Self::ShellInjectionOrControlSyntax => {
+    /// Human-readable label for UI / audit logs in the requested locale.
+    pub const fn label_for_locale(self, locale: crate::messages::Locale) -> &'static str {
+        match (self, locale) {
+            (Self::PermanentDestructive, crate::messages::Locale::En) => {
+                "Permanently blocked (destructive / irreversible operation)"
+            }
+            (Self::PermanentDestructive, crate::messages::Locale::Ja) => {
+                "恒久禁止（大規模破壊・不可逆操作）"
+            }
+            (Self::FileModification, crate::messages::Locale::En) => {
+                "Blocked in v1 (user-managed file modification, creation, or deletion / D-B4)"
+            }
+            (Self::FileModification, crate::messages::Locale::Ja) => {
+                "v1 禁止（ユーザー管理ファイルの変更・作成・削除 / D-B4）"
+            }
+            (Self::InteractiveOrTtyBlocking, crate::messages::Locale::En) => {
+                "Blocked in v1 (interactive / TTY-blocking command)"
+            }
+            (Self::InteractiveOrTtyBlocking, crate::messages::Locale::Ja) => {
+                "v1 禁止（対話型・TTY 占有コマンド）"
+            }
+            (Self::ShellInjectionOrControlSyntax, crate::messages::Locale::En) => {
+                "Blocked (command substitution, redirect, control char, or piped execution)"
+            }
+            (Self::ShellInjectionOrControlSyntax, crate::messages::Locale::Ja) => {
                 "禁止（コマンド置換・リダイレクト・制御文字・パイプ経由実行）"
             }
-            Self::SensitiveOrVirtualFsBoundary => {
+            (Self::SensitiveOrVirtualFsBoundary, crate::messages::Locale::En) => {
+                "Boundary blocked (virtual FS, device, or credential target / D-P0-08)"
+            }
+            (Self::SensitiveOrVirtualFsBoundary, crate::messages::Locale::Ja) => {
                 "境界禁止（仮想 FS・デバイス・機密資格情報対象 / D-P0-08）"
             }
-            Self::BuildArtifactEscapeOrUserWrite => {
+            (Self::BuildArtifactEscapeOrUserWrite, crate::messages::Locale::En) => {
+                "D-B4 exception violation (Build/Test output points to a user-managed file or directory)"
+            }
+            (Self::BuildArtifactEscapeOrUserWrite, crate::messages::Locale::Ja) => {
                 "D-B4 例外逸脱（Build/Test 出力先がユーザー管理ファイル・ディレクトリを指しています）"
             }
         }
+    }
+
+    /// Human-readable Japanese label for UI / audit logs.
+    pub const fn label_ja(self) -> &'static str {
+        self.label_for_locale(crate::messages::Locale::Ja)
     }
 
     /// Returns true if this category represents a permanent safety block rather than a v1-only
@@ -384,6 +413,49 @@ pub fn is_safe_build_artifact_target(raw_target: &str) -> bool {
 
     // Reject single-segment unknown filenames at root; only allow explicit build cache paths
     false
+}
+
+/// Inspects a command segment's executable base + arguments for Build/Test artifact exception
+/// compliance using the requested display locale.
+pub fn inspect_build_or_test_command_for_locale(
+    exec_base: &str,
+    args: &[String],
+    locale: crate::messages::Locale,
+) -> BuildTestArtifactInspection {
+    let mut insp = inspect_build_or_test_command(exec_base, args);
+    if !insp.expected_artifact_destinations.is_empty() {
+        insp.expected_artifact_destinations = insp
+            .expected_artifact_destinations
+            .into_iter()
+            .map(|entry| localize_artifact_destination(&entry, locale).to_string())
+            .collect();
+    }
+    insp
+}
+
+fn localize_artifact_destination(entry: &str, locale: crate::messages::Locale) -> &str {
+    match (entry, locale) {
+        ("target/ (ビルド成果物・コンパイルキャッシュ)", crate::messages::Locale::En) => {
+            "target/ (build artifacts and compile cache)"
+        }
+        (
+            "node_modules/.cache/・dist/・build/ (依存キャッシュ・バンドル出力)",
+            crate::messages::Locale::En,
+        ) => "node_modules/.cache/, dist/, build/ (dependency cache and bundle outputs)",
+        ("build/・out/ (ビルドオブジェクト・中間成果物)", crate::messages::Locale::En) => {
+            "build/, out/ (build objects and intermediate artifacts)"
+        }
+        (".pytest_cache/・__pycache__/ (テストキャッシュ)", crate::messages::Locale::En) => {
+            ".pytest_cache/, __pycache__/ (test cache)"
+        }
+        ("Go ビルドキャッシュ / 指定テスト・一時バイナリ", crate::messages::Locale::En) => {
+            "Go build cache / specified test or temp binary"
+        }
+        ("dist/・.cache/・coverage/ (コンパイル・テスト成果物)", crate::messages::Locale::En) => {
+            "dist/, .cache/, coverage/ (compile and test artifacts)"
+        }
+        _ => entry,
+    }
 }
 
 /// Inspects a command segment's executable base + arguments for Build/Test artifact exception compliance.

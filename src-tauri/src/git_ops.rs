@@ -94,15 +94,16 @@ pub async fn git_generate_commit_message(
     }
 
     let config = state.config_manager.load();
+    let locale = crate::messages::Locale::from_language_tag(&config.general.language);
     let (backend, configured_model) = crate::ai_backend::service::resolve_configured_backend(
         &config.ai,
         &state.ai_credential_store,
     )
-    .map_err(|err| crate::ai_backend::to_user_error(&err).message)?;
+    .map_err(|err| crate::ai_backend::to_user_error_for_locale(&err, locale).message)?;
     let model =
         crate::ai_backend::service::resolve_effective_model(backend.as_ref(), &configured_model)
             .await
-            .map_err(|err| crate::ai_backend::to_user_error(&err).message)?;
+            .map_err(|err| crate::ai_backend::to_user_error_for_locale(&err, locale).message)?;
     crate::ai_backend::service::generate_commit_message_with_backend(
         backend.as_ref(),
         &state.ai_capability_registry,
@@ -111,7 +112,7 @@ pub async fn git_generate_commit_message(
         &config.ai,
     )
     .await
-    .map_err(|err| crate::ai_backend::to_user_error(&err).message)
+    .map_err(|err| crate::ai_backend::to_user_error_for_locale(&err, locale).message)
 }
 
 #[cfg(test)]

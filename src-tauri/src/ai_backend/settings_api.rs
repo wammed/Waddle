@@ -36,79 +36,182 @@ pub struct AiBackendStatusPayload {
 pub const MODEL_SWITCH_HINT: &str =
     "This model's response could not be processed. Trying a different model may succeed.";
 
+pub const fn model_switch_hint(locale: crate::messages::Locale) -> &'static str {
+    crate::messages::pick(
+        locale,
+        MODEL_SWITCH_HINT,
+        "このモデルの応答を処理できませんでした。別のモデルに切り替えると成功する場合があります。",
+    )
+}
+
 /// Maps internal `AiBackendError` to a sanitized, user-facing diagnostic without raw HTTP bodies.
 pub fn to_user_error(err: &AiBackendError) -> AiBackendErrorInfo {
-    let (code, raw_message, retryable) = match err {
-        AiBackendError::InvalidEndpoint { reason } => (
+    to_user_error_for_locale(err, crate::messages::Locale::En)
+}
+
+/// Locale-aware variant of `to_user_error` for Tauri IPC commands.
+pub fn to_user_error_for_locale(
+    err: &AiBackendError,
+    locale: crate::messages::Locale,
+) -> AiBackendErrorInfo {
+    use crate::messages::Locale;
+
+    let (code, raw_message, retryable) = match (err, locale) {
+        (AiBackendError::InvalidEndpoint { reason }, Locale::En) => (
             "invalid_endpoint",
             format!("Invalid endpoint: {reason}"),
             false,
         ),
-        AiBackendError::ConnectionFailed { reason } => (
+        (AiBackendError::InvalidEndpoint { reason }, Locale::Ja) => (
+            "invalid_endpoint",
+            format!("無効なエンドポイントです: {reason}"),
+            false,
+        ),
+        (AiBackendError::ConnectionFailed { reason }, Locale::En) => (
             "connection_failed",
             format!("Unable to connect to local AI server ({reason})"),
             true,
         ),
-        AiBackendError::SecurityPolicyBlocked { reason } => (
+        (AiBackendError::ConnectionFailed { reason }, Locale::Ja) => (
+            "connection_failed",
+            format!("ローカル AI サーバーに接続できません ({reason})"),
+            true,
+        ),
+        (AiBackendError::SecurityPolicyBlocked { reason }, Locale::En) => (
             "security_policy_blocked",
             format!("Blocked by local-only security policy: {reason}"),
             false,
         ),
-        AiBackendError::Timeout { phase, timeout_ms } => (
+        (AiBackendError::SecurityPolicyBlocked { reason }, Locale::Ja) => (
+            "security_policy_blocked",
+            format!("ローカル限定セキュリティポリシーによりブロックされました: {reason}"),
+            false,
+        ),
+        (AiBackendError::Timeout { phase, timeout_ms }, Locale::En) => (
             "timeout",
             format!("Request timed out during {phase} ({timeout_ms}ms)"),
             true,
         ),
-        AiBackendError::AuthenticationFailed { .. } => (
+        (AiBackendError::Timeout { phase, timeout_ms }, Locale::Ja) => (
+            "timeout",
+            format!("リクエストがタイムアウトしました（{phase} / {timeout_ms}ms）"),
+            true,
+        ),
+        (AiBackendError::AuthenticationFailed { .. }, Locale::En) => (
             "authentication_failed",
             "Authentication failed: check or re-enter your API token.".to_string(),
             false,
         ),
-        AiBackendError::ModelNotFound { model } => (
+        (AiBackendError::AuthenticationFailed { .. }, Locale::Ja) => (
+            "authentication_failed",
+            "認証に失敗しました。API トークンを確認または再入力してください。".to_string(),
+            false,
+        ),
+        (AiBackendError::ModelNotFound { model }, Locale::En) => (
             "model_not_found",
             format!("Model '{model}' was not found on the local backend."),
             false,
         ),
-        AiBackendError::HttpError { status, .. } => (
+        (AiBackendError::ModelNotFound { model }, Locale::Ja) => (
+            "model_not_found",
+            format!("モデル '{model}' がローカルバックエンドに見つかりません。"),
+            false,
+        ),
+        (AiBackendError::HttpError { status, .. }, Locale::En) => (
             "http_error",
             format!("Backend returned HTTP {status}."),
             *status >= 500 || *status == 429,
         ),
-        AiBackendError::UnsupportedFeature {
-            backend,
-            feature,
-            reason,
-        } => (
+        (AiBackendError::HttpError { status, .. }, Locale::Ja) => (
+            "http_error",
+            format!("バックエンドが HTTP {status} を返しました。"),
+            *status >= 500 || *status == 429,
+        ),
+        (
+            AiBackendError::UnsupportedFeature {
+                backend,
+                feature,
+                reason,
+            },
+            Locale::En,
+        ) => (
             "unsupported_feature",
             format!("Feature '{feature}' is unsupported on '{backend}': {reason}"),
             false,
         ),
-        AiBackendError::InvalidRequest { reason } => (
+        (
+            AiBackendError::UnsupportedFeature {
+                backend,
+                feature,
+                reason,
+            },
+            Locale::Ja,
+        ) => (
+            "unsupported_feature",
+            format!("機能 '{feature}' は '{backend}' でサポートされていません: {reason}"),
+            false,
+        ),
+        (AiBackendError::InvalidRequest { reason }, Locale::En) => (
             "invalid_request",
             format!("Invalid request: {reason}"),
             false,
         ),
-        AiBackendError::StreamInterrupted { reason, .. } => (
+        (AiBackendError::InvalidRequest { reason }, Locale::Ja) => (
+            "invalid_request",
+            format!("無効なリクエストです: {reason}"),
+            false,
+        ),
+        (AiBackendError::StreamInterrupted { reason, .. }, Locale::En) => (
             "stream_interrupted",
             format!("Streaming ended prematurely: {reason}"),
             true,
         ),
-        AiBackendError::StreamProtocolError { reason } => (
+        (AiBackendError::StreamInterrupted { reason, .. }, Locale::Ja) => (
+            "stream_interrupted",
+            format!("ストリーミングが途中で中断されました: {reason}"),
+            true,
+        ),
+        (AiBackendError::StreamProtocolError { reason }, Locale::En) => (
             "stream_protocol_error",
             format!("Streaming protocol error: {reason}"),
             false,
         ),
-        AiBackendError::InvalidBackendResponse { reason } => (
+        (AiBackendError::StreamProtocolError { reason }, Locale::Ja) => (
+            "stream_protocol_error",
+            format!("ストリーミングプロトコルエラー: {reason}"),
+            false,
+        ),
+        (AiBackendError::InvalidBackendResponse { reason }, Locale::En) => (
             "invalid_backend_response",
             format!("Invalid backend response: {reason}"),
             false,
         ),
-        AiBackendError::MalformedModelOutput { reason, .. } => (
+        (AiBackendError::InvalidBackendResponse { reason }, Locale::Ja) => (
+            "invalid_backend_response",
+            format!("バックエンドから無効な応答が返されました: {reason}"),
+            false,
+        ),
+        (AiBackendError::MalformedModelOutput { reason, .. }, Locale::En) => (
             "malformed_model_output",
             format!("Model output structure could not be restored: {reason} {MODEL_SWITCH_HINT}"),
             false,
         ),
-        AiBackendError::Cancelled => ("cancelled", "Request was cancelled.".to_string(), false),
+        (AiBackendError::MalformedModelOutput { reason, .. }, Locale::Ja) => (
+            "malformed_model_output",
+            format!(
+                "モデル出力の構造を復元できませんでした: {reason} {}",
+                model_switch_hint(Locale::Ja)
+            ),
+            false,
+        ),
+        (AiBackendError::Cancelled, Locale::En) => {
+            ("cancelled", "Request was cancelled.".to_string(), false)
+        }
+        (AiBackendError::Cancelled, Locale::Ja) => (
+            "cancelled",
+            "リクエストはキャンセルされました。".to_string(),
+            false,
+        ),
     };
 
     let masked = mask_all(&raw_message).masked_text;
@@ -568,5 +671,30 @@ mod tests {
         assert_eq!(encoded["auth_status"]["status"], "not_required");
         let decoded: AiBackendStatusPayload = serde_json::from_value(encoded).unwrap();
         assert_eq!(decoded, payload);
+    }
+
+    #[test]
+    fn test_to_user_error_for_locale_en_and_ja() {
+        let err = AiBackendError::MalformedModelOutput {
+            reason: "bad json".to_string(),
+            raw_excerpt: String::new(),
+        };
+        let en = to_user_error_for_locale(&err, crate::messages::Locale::En);
+        assert!(en
+            .message
+            .contains("Model output structure could not be restored"));
+        assert!(en.message.contains(MODEL_SWITCH_HINT));
+
+        let ja = to_user_error_for_locale(&err, crate::messages::Locale::Ja);
+        assert!(ja
+            .message
+            .contains("モデル出力の構造を復元できませんでした"));
+        assert!(ja
+            .message
+            .contains(model_switch_hint(crate::messages::Locale::Ja)));
+
+        let cancel_ja =
+            to_user_error_for_locale(&AiBackendError::Cancelled, crate::messages::Locale::Ja);
+        assert_eq!(cancel_ja.message, "リクエストはキャンセルされました。");
     }
 }

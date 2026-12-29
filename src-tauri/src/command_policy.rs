@@ -76,25 +76,56 @@ impl RelaxedFileWriteTarget {
         }
     }
 
-    pub fn format_reason_ja(&self) -> String {
+    pub fn format_reason_for_locale(&self, locale: crate::messages::Locale) -> String {
         let p = self.resolved_path.display();
-        match self.kind {
-            RelaxedFileWriteKind::NewFile => {
+        match (&self.kind, locale) {
+            (RelaxedFileWriteKind::NewFile, crate::messages::Locale::En) => {
+                format!("New file creation (destination does not exist): {}", p)
+            }
+            (RelaxedFileWriteKind::NewFile, crate::messages::Locale::Ja) => {
                 format!("新規作成（宛先は存在しない）: {}", p)
             }
-            RelaxedFileWriteKind::NewDir => {
+            (RelaxedFileWriteKind::NewDir, crate::messages::Locale::En) => {
+                format!("New directory creation (destination does not exist): {}", p)
+            }
+            (RelaxedFileWriteKind::NewDir, crate::messages::Locale::Ja) => {
                 format!("新規ディレクトリ作成（宛先は存在しない）: {}", p)
             }
-            RelaxedFileWriteKind::TeeAppendExisting { size_bytes } => {
+            (
+                RelaxedFileWriteKind::TeeAppendExisting { size_bytes },
+                crate::messages::Locale::En,
+            ) => {
+                format!("tee append: {} (current size: {} bytes)", p, size_bytes)
+            }
+            (
+                RelaxedFileWriteKind::TeeAppendExisting { size_bytes },
+                crate::messages::Locale::Ja,
+            ) => {
                 format!("tee 追記: {} (現在サイズ: {} bytes)", p, size_bytes)
             }
-            RelaxedFileWriteKind::TeeOverwriteExisting { size_bytes } => {
+            (
+                RelaxedFileWriteKind::TeeOverwriteExisting { size_bytes },
+                crate::messages::Locale::En,
+            ) => {
+                format!(
+                    "tee overwrite: {} (current size: {} bytes; existing file will be overwritten)",
+                    p, size_bytes
+                )
+            }
+            (
+                RelaxedFileWriteKind::TeeOverwriteExisting { size_bytes },
+                crate::messages::Locale::Ja,
+            ) => {
                 format!(
                     "tee 上書き: {} (現在サイズ: {} bytes。既存ファイルが上書きされます)",
                     p, size_bytes
                 )
             }
         }
+    }
+
+    pub fn format_reason_ja(&self) -> String {
+        self.format_reason_for_locale(crate::messages::Locale::Ja)
     }
 }
 
