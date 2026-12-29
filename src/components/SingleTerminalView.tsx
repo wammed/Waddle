@@ -45,6 +45,7 @@ import {
 } from '../services/watchdogService';
 import { TerminalOverlayScrollbar } from './TerminalOverlayScrollbar';
 import { writeClipboardText, readClipboardText } from '../services/clipboardService';
+import { createRefitCoalescer, type RefitCoalescer } from '../services/refitCoalescer';
 
 interface SingleTerminalViewProps {
   pane: TerminalPaneInfo;
@@ -194,6 +195,7 @@ export const SingleTerminalView: React.FC<SingleTerminalViewProps> = ({
 
   const lastDimensionsRef = useRef<{ cols: number; rows: number }>({ cols: 0, rows: 0 });
   const fetchCwdAndGitRef = useRef<() => void>(() => {});
+  const refitCoalescerRef = useRef<RefitCoalescer | null>(null);
 
   const getTerminalPixelDimensions = useCallback((term: Terminal, rows: number, cols: number) => {
     const core = (term as any)?._core;
@@ -871,20 +873,22 @@ export const SingleTerminalView: React.FC<SingleTerminalViewProps> = ({
       console.error('Failed to listen to PTY exit:', err);
     });
 
-    // Resize observer with requestAnimationFrame throttling
-    let resizeRafId: number | null = null;
+    // Coalesce bursts of container resizes (e.g. sidebar/editor/file-tree animations
+    // and layout switches) so fit() + resizePty fire once after the size settles.
+    const refitCoalescer = createRefitCoalescer(() => {
+      if (disposed || isResizingRef.current) return;
+      fitTerminal();
+    });
+    refitCoalescerRef.current = refitCoalescer;
+
     const resizeObserver = new ResizeObserver((entries) => {
       // While dragging pane divider, do NOT wipe canvas or refit!
       // The CSS container smoothly clips/reveals without any flicker.
       if (isResizingRef.current) return;
       for (const entry of entries) {
         if (entry.contentRect.width > 50 && entry.contentRect.height > 40) {
-          if (resizeRafId === null) {
-            resizeRafId = requestAnimationFrame(() => {
-              resizeRafId = null;
-              fitTerminal();
-            });
-          }
+          refitCoalescer.schedule();
+          break;
         }
       }
     });
@@ -893,8 +897,9 @@ export const SingleTerminalView: React.FC<SingleTerminalViewProps> = ({
 
     return () => {
       disposed = true;
-      if (resizeRafId !== null) {
-        cancelAnimationFrame(resizeRafId);
+      refitCoalescer.cancel();
+      if (refitCoalescerRef.current === refitCoalescer) {
+        refitCoalescerRef.current = null;
       }
       cancelAnimationFrame(rafId);
       clearTimeout(settleTimeout);
@@ -969,8 +974,8 @@ export const SingleTerminalView: React.FC<SingleTerminalViewProps> = ({
     }
 
     if (isTabActive && isActivePane) {
+      refitCoalescerRef.current?.schedule();
       const timer = setTimeout(() => {
-        fitTerminal();
         focusTerminal();
       }, 30);
       return () => clearTimeout(timer);
@@ -981,6 +986,7 @@ export const SingleTerminalView: React.FC<SingleTerminalViewProps> = ({
   const prevIsResizingRef = useRef(isResizing);
   useEffect(() => {
     if (prevIsResizingRef.current && !isResizing) {
+      refitCoalescerRef.current?.cancel();
       fitTerminal();
     }
     prevIsResizingRef.current = isResizing;
