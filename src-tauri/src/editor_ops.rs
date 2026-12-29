@@ -1,7 +1,10 @@
+use crate::messages::{current_locale, pick, Locale};
+use crate::AppState;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use tauri::State;
 
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -76,6 +79,14 @@ pub fn get_autosave_file_path(canonical_path: &Path) -> Result<PathBuf, String> 
 
 /// Save a timestamped autosave snapshot and rotate to keep at most MAX_AUTOSAVE_GENERATIONS (6).
 pub fn save_autosave_snapshot(canonical_path: &Path, content: &str) -> Result<(), String> {
+    save_autosave_snapshot_for_locale(canonical_path, content, Locale::En)
+}
+
+pub fn save_autosave_snapshot_for_locale(
+    canonical_path: &Path,
+    content: &str,
+    locale: Locale,
+) -> Result<(), String> {
     let dir = get_autosave_dir()?;
     let base_name = path_to_autosave_filename(canonical_path);
     let now_millis = std::time::SystemTime::now()
@@ -86,11 +97,12 @@ pub fn save_autosave_snapshot(canonical_path: &Path, content: &str) -> Result<()
     let new_filename = format!("{}.{}", base_name, now_millis);
     let new_file_path = dir.join(&new_filename);
 
-    fs::write(&new_file_path, content).map_err(|e| {
-        format!(
+    fs::write(&new_file_path, content).map_err(|e| match locale {
+        Locale::En => format!("Failed to save autosave snapshot: {}", e),
+        Locale::Ja => format!(
             "自動バックアップスナップショットの保存に失敗しました: {}",
             e
-        )
+        ),
     })?;
 
     #[cfg(unix)]
@@ -194,32 +206,54 @@ pub fn get_autosave_history(canonical_path: &Path) -> Result<Vec<AutosaveEntry>,
 
 /// Safely load content of an autosave snapshot by ID with path traversal and canonicalization checks.
 pub fn load_autosave_content(cache_id: &str) -> Result<String, String> {
+    load_autosave_content_for_locale(cache_id, Locale::En)
+}
+
+pub fn load_autosave_content_for_locale(cache_id: &str, locale: Locale) -> Result<String, String> {
     if cache_id.is_empty()
         || cache_id.contains('/')
         || cache_id.contains('\\')
         || cache_id.contains("..")
     {
-        return Err("不正なキャッシュファイル名です（パストラバーサル防止）".to_string());
+        return Err(pick(
+            locale,
+            "Invalid cache file name (path traversal prevented).",
+            "不正なキャッシュファイル名です（パストラバーサル防止）",
+        )
+        .to_string());
     }
 
     let dir = get_autosave_dir()?;
     let target = dir.join(cache_id);
 
     if !target.exists() {
-        return Err("指定されたバックアップキャッシュファイルが存在しません".to_string());
+        return Err(pick(
+            locale,
+            "The specified backup cache file does not exist.",
+            "指定されたバックアップキャッシュファイルが存在しません",
+        )
+        .to_string());
     }
 
     let canon_dir = dir.canonicalize().unwrap_or(dir);
-    let canon_target = target
-        .canonicalize()
-        .map_err(|e| format!("キャッシュパスの解決に失敗しました: {}", e))?;
+    let canon_target = target.canonicalize().map_err(|e| match locale {
+        Locale::En => format!("Failed to resolve cache path: {}", e),
+        Locale::Ja => format!("キャッシュパスの解決に失敗しました: {}", e),
+    })?;
 
     if !canon_target.starts_with(&canon_dir) {
-        return Err("不正なキャッシュパスへのアクセスが拒否されました".to_string());
+        return Err(pick(
+            locale,
+            "Access to an invalid cache path was denied.",
+            "不正なキャッシュパスへのアクセスが拒否されました",
+        )
+        .to_string());
     }
 
-    fs::read_to_string(&canon_target)
-        .map_err(|e| format!("バックアップキャッシュの読み込みに失敗しました: {}", e))
+    fs::read_to_string(&canon_target).map_err(|e| match locale {
+        Locale::En => format!("Failed to read backup cache: {}", e),
+        Locale::Ja => format!("バックアップキャッシュの読み込みに失敗しました: {}", e),
+    })
 }
 
 /// Remove autosave files in the given directory that are older than max_age_secs.
@@ -316,11 +350,20 @@ pub fn is_shell_config(canonical_path: &Path, home_dir: &Path) -> bool {
 
 /// Validate if the current process is running as root (prohibited inside editor).
 pub fn validate_not_root() -> Result<(), String> {
+    validate_not_root_for_locale(Locale::En)
+}
+
+pub fn validate_not_root_for_locale(locale: Locale) -> Result<(), String> {
     #[cfg(unix)]
     {
         let euid = unsafe { libc::geteuid() };
         if euid == 0 {
-            return Err("[権限エラー] エディタ内での root 権限操作（sudo等）は禁止されています。ターミナルをご利用ください。".to_string());
+            return Err(pick(
+                locale,
+                "[Permission Error] Running as root (e.g., sudo) inside the editor is prohibited. Please use the terminal.",
+                "[権限エラー] エディタ内での root 権限操作（sudo等）は禁止されています。ターミナルをご利用ください。",
+            )
+            .to_string());
         }
     }
     Ok(())
@@ -328,13 +371,34 @@ pub fn validate_not_root() -> Result<(), String> {
 
 /// Check security restrictions for opening files (virtual FS, credentials).
 pub fn validate_editor_security(canonical_path: &Path) -> Result<(), String> {
+    validate_editor_security_for_locale(canonical_path, Locale::En)
+}
+
+pub fn validate_editor_security_for_locale(
+    canonical_path: &Path,
+    locale: Locale,
+) -> Result<(), String> {
     let path_str = canonical_path.to_string_lossy();
 
     // 1. Virtual filesystems
     if path_str.starts_with("/proc") || path_str.starts_with("/sys") || path_str.starts_with("/dev")
     {
-        return Err("[オープン拒否] システム仮想ディレクトリ（/proc, /sys, /dev 等）内のファイルは開くことができません。".to_string());
+        return Err(pick(
+            locale,
+            "[Open Denied] Files in system virtual directories (/proc, /sys, /dev, etc.) cannot be opened.",
+            "[オープン拒否] システム仮想ディレクトリ（/proc, /sys, /dev 等）内のファイルは開くことができません。",
+        )
+        .to_string());
     }
+
+    let credential_err = || {
+        pick(
+            locale,
+            "[Access Blocked] Sensitive credential files (SSH keys, encryption keys, auth tokens, etc.) cannot be opened for safety.",
+            "[アクセス遮断] 機密資格情報ファイル（SSH鍵/暗号化キー/認証トークン等）は安全のため開くことができません。",
+        )
+        .to_string()
+    };
 
     // 2. Sensitive credential stores
     if let Some(home) = dirs::home_dir() {
@@ -349,10 +413,10 @@ pub fn validate_editor_security(canonical_path: &Path) -> Result<(), String> {
                     || file_name.starts_with("authorized_keys")
                     || file_name.ends_with(".pub");
                 if !is_safe_ssh_file {
-                    return Err("[アクセス遮断] 機密資格情報ファイル（SSH鍵/暗号化キー/認証トークン等）は安全のため開くことができません。".to_string());
+                    return Err(credential_err());
                 }
             } else {
-                return Err("[アクセス遮断] 機密資格情報ファイル（SSH鍵/暗号化キー/認証トークン等）は安全のため開くことができません。".to_string());
+                return Err(credential_err());
             }
         }
 
@@ -360,20 +424,20 @@ pub fn validate_editor_security(canonical_path: &Path) -> Result<(), String> {
         if let Some(file_name) = canonical_path.file_name().and_then(|n| n.to_str()) {
             let sensitive_keys = ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"];
             if sensitive_keys.contains(&file_name) {
-                return Err("[アクセス遮断] 機密資格情報ファイル（SSH鍵/暗号化キー/認証トークン等）は安全のため開くことができません。".to_string());
+                return Err(credential_err());
             }
         }
 
         // GPG private keys
         let gpg_private = home_canon.join(".gnupg").join("private-keys-v1.d");
         if canonical_path.starts_with(&gpg_private) {
-            return Err("[アクセス遮断] 機密資格情報ファイル（SSH鍵/暗号化キー/認証トークン等）は安全のため開くことができません。".to_string());
+            return Err(credential_err());
         }
 
         // System keyrings
         let keyrings_dir = home_canon.join(".local").join("share").join("keyrings");
         if canonical_path.starts_with(&keyrings_dir) {
-            return Err("[アクセス遮断] 機密資格情報ファイル（SSH鍵/暗号化キー/認証トークン等）は安全のため開くことができません。".to_string());
+            return Err(credential_err());
         }
     }
 
@@ -394,56 +458,83 @@ fn expand_tilde_path(raw: &str) -> PathBuf {
     PathBuf::from(raw)
 }
 
-/// Open a file for editing with comprehensive security, symlink, and autosave checks.
-#[tauri::command]
-pub fn editor_open_file(path: String) -> Result<EditorOpenResult, String> {
-    validate_not_root()?;
+pub fn editor_open_file_for_locale(
+    path: String,
+    locale: Locale,
+) -> Result<EditorOpenResult, String> {
+    validate_not_root_for_locale(locale)?;
 
     let orig_p = expand_tilde_path(&path);
     if !orig_p.exists() {
-        return Err(format!("ファイルが見つかりません: {}", path));
+        return Err(match locale {
+            Locale::En => format!("File not found: {}", path),
+            Locale::Ja => format!("ファイルが見つかりません: {}", path),
+        });
     }
 
     // Check symlink status of the original path
     let is_symlink = match fs::symlink_metadata(&orig_p) {
         Ok(m) => m.file_type().is_symlink(),
-        Err(e) => return Err(format!("メタデータの取得に失敗しました: {}", e)),
+        Err(e) => {
+            return Err(match locale {
+                Locale::En => format!("Failed to read metadata: {}", e),
+                Locale::Ja => format!("メタデータの取得に失敗しました: {}", e),
+            })
+        }
     };
 
     // Canonicalize path to real target
-    let canonical_path = orig_p
-        .canonicalize()
-        .map_err(|e| format!("実体パスの解決に失敗しました: {}", e))?;
+    let canonical_path = orig_p.canonicalize().map_err(|e| match locale {
+        Locale::En => format!("Failed to resolve canonical path: {}", e),
+        Locale::Ja => format!("実体パスの解決に失敗しました: {}", e),
+    })?;
 
     // Security guard checks
-    validate_editor_security(&canonical_path)?;
+    validate_editor_security_for_locale(&canonical_path, locale)?;
 
     // Metadata of the canonical target
-    let metadata = fs::metadata(&canonical_path)
-        .map_err(|e| format!("ファイル情報の取得に失敗しました: {}", e))?;
+    let metadata = fs::metadata(&canonical_path).map_err(|e| match locale {
+        Locale::En => format!("Failed to read file metadata: {}", e),
+        Locale::Ja => format!("ファイル情報の取得に失敗しました: {}", e),
+    })?;
 
     if metadata.is_dir() {
-        return Err("ディレクトリを直接開くことはできません。".to_string());
+        return Err(pick(
+            locale,
+            "Directories cannot be opened directly.",
+            "ディレクトリを直接開くことはできません。",
+        )
+        .to_string());
     }
 
     // Size limit check (5MB)
     if metadata.len() > MAX_FILE_SIZE {
-        return Err("[サイズ超過] ファイルサイズが 5MB を超えているため開くことができません（ターミナルの less 等をご利用ください）。".to_string());
+        return Err(pick(
+            locale,
+            "[Size Exceeded] Files larger than 5MB cannot be opened (use a terminal pager such as less).",
+            "[サイズ超過] ファイルサイズが 5MB を超えているため開くことができません（ターミナルの less 等をご利用ください）。",
+        )
+        .to_string());
     }
 
     // Binary check: scan first 1KB for null bytes
-    let mut file = fs::File::open(&canonical_path)
-        .map_err(|e| format!("ファイルのオープンに失敗しました: {}", e))?;
+    let mut file = fs::File::open(&canonical_path).map_err(|e| match locale {
+        Locale::En => format!("Failed to open file: {}", e),
+        Locale::Ja => format!("ファイルのオープンに失敗しました: {}", e),
+    })?;
     let mut probe_buf = vec![0u8; BINARY_PROBE_SIZE.min(metadata.len() as usize)];
     if !probe_buf.is_empty() {
-        let bytes_read = file
-            .read(&mut probe_buf)
-            .map_err(|e| format!("ファイル読み込み検査に失敗しました: {}", e))?;
+        let bytes_read = file.read(&mut probe_buf).map_err(|e| match locale {
+            Locale::En => format!("Failed to inspect file contents: {}", e),
+            Locale::Ja => format!("ファイル読み込み検査に失敗しました: {}", e),
+        })?;
         if probe_buf[..bytes_read].contains(&0u8) {
-            return Err(
-                "[バイナリ検出] バイナリファイル形式のためエディタで開くことができません。"
-                    .to_string(),
-            );
+            return Err(pick(
+                locale,
+                "[Binary Detected] Binary files cannot be opened in the editor.",
+                "[バイナリ検出] バイナリファイル形式のためエディタで開くことができません。",
+            )
+            .to_string());
         }
     }
 
@@ -455,12 +546,25 @@ pub fn editor_open_file(path: String) -> Result<EditorOpenResult, String> {
     if !under_home {
         is_readonly = true;
         if is_symlink {
-            readonly_reason = Some(format!(
-                "[保存不可] このファイルはシンボリックリンクですが、リンク先の実ファイル ({}) が $HOME 外にあるため編集・保存は遮断されました。",
-                canonical_path.display()
-            ));
+            readonly_reason = Some(match locale {
+                Locale::En => format!(
+                    "[Cannot Save] This file is a symlink whose target ({}) is outside $HOME, so editing and saving are blocked.",
+                    canonical_path.display()
+                ),
+                Locale::Ja => format!(
+                    "[保存不可] このファイルはシンボリックリンクですが、リンク先の実ファイル ({}) が $HOME 外にあるため編集・保存は遮断されました。",
+                    canonical_path.display()
+                ),
+            });
         } else {
-            readonly_reason = Some("[保存不可] このファイルは $HOME ディレクトリ外にあるため、閲覧専用（Read-Only）です。".to_string());
+            readonly_reason = Some(
+                pick(
+                    locale,
+                    "[Cannot Save] This file is outside $HOME and is read-only.",
+                    "[保存不可] このファイルは $HOME ディレクトリ外にあるため、閲覧専用（Read-Only）です。",
+                )
+                .to_string(),
+            );
         }
     } else {
         // Owner UID check on Unix
@@ -471,8 +575,12 @@ pub fn editor_open_file(path: String) -> Result<EditorOpenResult, String> {
             if file_uid != process_euid {
                 is_readonly = true;
                 readonly_reason = Some(
-                    "[保存不可] 所有者が現在のユーザー ($USER) ではないため、変更できません。"
-                        .to_string(),
+                    pick(
+                        locale,
+                        "[Cannot Save] This file is not owned by the current user ($USER) and cannot be modified.",
+                        "[保存不可] 所有者が現在のユーザー ($USER) ではないため、変更できません。",
+                    )
+                    .to_string(),
                 );
             }
         }
@@ -480,13 +588,22 @@ pub fn editor_open_file(path: String) -> Result<EditorOpenResult, String> {
         // File write permission check
         if !is_readonly && metadata.permissions().readonly() {
             is_readonly = true;
-            readonly_reason = Some("[保存不可] ファイルに書き込み権限がありません。".to_string());
+            readonly_reason = Some(
+                pick(
+                    locale,
+                    "[Cannot Save] You do not have write permission for this file.",
+                    "[保存不可] ファイルに書き込み権限がありません。",
+                )
+                .to_string(),
+            );
         }
     }
 
     // Read file content
-    let content = fs::read_to_string(&canonical_path)
-        .map_err(|e| format!("ファイル内容の読み出しに失敗しました: {}", e))?;
+    let content = fs::read_to_string(&canonical_path).map_err(|e| match locale {
+        Locale::En => format!("Failed to read file content: {}", e),
+        Locale::Ja => format!("ファイル内容の読み出しに失敗しました: {}", e),
+    })?;
 
     // Check for existing autosave history (up to 6 generations)
     let mut has_autosave = false;
@@ -495,7 +612,7 @@ pub fn editor_open_file(path: String) -> Result<EditorOpenResult, String> {
 
     if let Ok(history) = get_autosave_history(&canonical_path) {
         if let Some(newest) = history.first() {
-            if let Ok(cache_text) = load_autosave_content(&newest.id) {
+            if let Ok(cache_text) = load_autosave_content_for_locale(&newest.id, locale) {
                 if cache_text != content {
                     has_autosave = true;
                     autosave_content = Some(cache_text);
@@ -511,7 +628,14 @@ pub fn editor_open_file(path: String) -> Result<EditorOpenResult, String> {
         if let Some(home) = dirs::home_dir() {
             let home_canon = home.canonicalize().unwrap_or(home);
             if is_shell_config(&canonical_path, &home_canon) {
-                warning_message = Some("⚠️ シェル設定ファイルです。構文ミスによりシェル起動に影響が出る恐れがあります（自動バックアップ有効）。".to_string());
+                warning_message = Some(
+                    pick(
+                        locale,
+                        "⚠️ This is a shell configuration file. Syntax errors may affect shell startup (auto-backup enabled).",
+                        "⚠️ シェル設定ファイルです。構文ミスによりシェル起動に影響が出る恐れがあります（自動バックアップ有効）。",
+                    )
+                    .to_string(),
+                );
             }
         }
     }
@@ -530,10 +654,21 @@ pub fn editor_open_file(path: String) -> Result<EditorOpenResult, String> {
     })
 }
 
-/// Atomically save file to disk, resolving symlink to target file and preserving permissions.
+/// Open a file for editing with comprehensive security, symlink, and autosave checks.
 #[tauri::command]
-pub fn editor_save_file(path: String, content: String) -> Result<EditorSaveResult, String> {
-    validate_not_root()?;
+pub fn editor_open_file(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<EditorOpenResult, String> {
+    editor_open_file_for_locale(path, current_locale(&state.config_manager))
+}
+
+pub fn editor_save_file_for_locale(
+    path: String,
+    content: String,
+    locale: Locale,
+) -> Result<EditorSaveResult, String> {
+    validate_not_root_for_locale(locale)?;
 
     let orig_p = Path::new(&path);
     let is_symlink = match fs::symlink_metadata(orig_p) {
@@ -542,33 +677,46 @@ pub fn editor_save_file(path: String, content: String) -> Result<EditorSaveResul
     };
 
     let canonical_path = if orig_p.exists() {
-        orig_p
-            .canonicalize()
-            .map_err(|e| format!("実体パスの解決に失敗しました: {}", e))?
+        orig_p.canonicalize().map_err(|e| match locale {
+            Locale::En => format!("Failed to resolve canonical path: {}", e),
+            Locale::Ja => format!("実体パスの解決に失敗しました: {}", e),
+        })?
     } else {
         // For new files, canonicalize the parent directory
         let parent = orig_p.parent().unwrap_or_else(|| Path::new("."));
-        let parent_canon = parent
-            .canonicalize()
-            .map_err(|e| format!("親ディレクトリの解決に失敗しました: {}", e))?;
-        let filename = orig_p
-            .file_name()
-            .ok_or_else(|| "無効なファイル名です".to_string())?;
+        let parent_canon = parent.canonicalize().map_err(|e| match locale {
+            Locale::En => format!("Failed to resolve parent directory: {}", e),
+            Locale::Ja => format!("親ディレクトリの解決に失敗しました: {}", e),
+        })?;
+        let filename = orig_p.file_name().ok_or_else(|| {
+            pick(locale, "Invalid file name.", "無効なファイル名です").to_string()
+        })?;
         parent_canon.join(filename)
     };
 
     // Security checks
-    validate_editor_security(&canonical_path)?;
+    validate_editor_security_for_locale(&canonical_path, locale)?;
 
     // Must be within $HOME
     if !is_under_home(&canonical_path) {
         if is_symlink {
-            return Err(format!(
-                "[保存不可] このファイルはシンボリックリンクですが、リンク先の実ファイル ({}) が $HOME 外にあるため編集・保存は遮断されました。",
-                canonical_path.display()
-            ));
+            return Err(match locale {
+                Locale::En => format!(
+                    "[Cannot Save] This file is a symlink whose target ({}) is outside $HOME, so editing and saving are blocked.",
+                    canonical_path.display()
+                ),
+                Locale::Ja => format!(
+                    "[保存不可] このファイルはシンボリックリンクですが、リンク先の実ファイル ({}) が $HOME 外にあるため編集・保存は遮断されました。",
+                    canonical_path.display()
+                ),
+            });
         } else {
-            return Err("[保存不可] このファイルは $HOME ディレクトリ外にあるため、閲覧専用（Read-Only）です。".to_string());
+            return Err(pick(
+                locale,
+                "[Cannot Save] This file is outside $HOME and is read-only.",
+                "[保存不可] このファイルは $HOME ディレクトリ外にあるため、閲覧専用（Read-Only）です。",
+            )
+            .to_string());
         }
     }
 
@@ -577,48 +725,66 @@ pub fn editor_save_file(path: String, content: String) -> Result<EditorSaveResul
     let mut original_mode: Option<u32> = None;
 
     if canonical_path.exists() {
-        let metadata = fs::metadata(&canonical_path)
-            .map_err(|e| format!("ファイルメタデータの取得に失敗しました: {}", e))?;
+        let metadata = fs::metadata(&canonical_path).map_err(|e| match locale {
+            Locale::En => format!("Failed to read file metadata: {}", e),
+            Locale::Ja => format!("ファイルメタデータの取得に失敗しました: {}", e),
+        })?;
 
         #[cfg(unix)]
         {
             let file_uid = metadata.uid();
             let process_euid = unsafe { libc::geteuid() };
             if file_uid != process_euid {
-                return Err(
-                    "[保存不可] 所有者が現在のユーザー ($USER) ではないため、変更できません。"
-                        .to_string(),
-                );
+                return Err(pick(
+                    locale,
+                    "[Cannot Save] This file is not owned by the current user ($USER) and cannot be modified.",
+                    "[保存不可] 所有者が現在のユーザー ($USER) ではないため、変更できません。",
+                )
+                .to_string());
             }
             original_mode = Some(metadata.permissions().mode());
         }
     }
 
     // Atomic write via temporary file in the same directory
-    let parent = canonical_path
-        .parent()
-        .ok_or_else(|| "親ディレクトリが見つかりません".to_string())?;
+    let parent = canonical_path.parent().ok_or_else(|| {
+        pick(
+            locale,
+            "Parent directory not found.",
+            "親ディレクトリが見つかりません",
+        )
+        .to_string()
+    })?;
 
     if !parent.exists() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("親ディレクトリの作成に失敗しました: {}", e))?;
+        fs::create_dir_all(parent).map_err(|e| match locale {
+            Locale::En => format!("Failed to create parent directory: {}", e),
+            Locale::Ja => format!("親ディレクトリの作成に失敗しました: {}", e),
+        })?;
     }
 
     let temp_name = format!(".waddle_tmp_{}", uuid::Uuid::new_v4());
     let temp_path = parent.join(temp_name);
 
     {
-        let mut temp_file = fs::File::create(&temp_path)
-            .map_err(|e| format!("一時ファイルの作成に失敗しました: {}", e))?;
+        let mut temp_file = fs::File::create(&temp_path).map_err(|e| match locale {
+            Locale::En => format!("Failed to create temporary file: {}", e),
+            Locale::Ja => format!("一時ファイルの作成に失敗しました: {}", e),
+        })?;
         temp_file
             .write_all(content.as_bytes())
-            .map_err(|e| format!("一時ファイルへの書き込みに失敗しました: {}", e))?;
-        temp_file
-            .flush()
-            .map_err(|e| format!("一時ファイルのフラッシュに失敗しました: {}", e))?;
-        temp_file
-            .sync_all()
-            .map_err(|e| format!("一時ファイルの同期に失敗しました: {}", e))?;
+            .map_err(|e| match locale {
+                Locale::En => format!("Failed to write to temporary file: {}", e),
+                Locale::Ja => format!("一時ファイルへの書き込みに失敗しました: {}", e),
+            })?;
+        temp_file.flush().map_err(|e| match locale {
+            Locale::En => format!("Failed to flush temporary file: {}", e),
+            Locale::Ja => format!("一時ファイルのフラッシュに失敗しました: {}", e),
+        })?;
+        temp_file.sync_all().map_err(|e| match locale {
+            Locale::En => format!("Failed to sync temporary file: {}", e),
+            Locale::Ja => format!("一時ファイルの同期に失敗しました: {}", e),
+        })?;
     }
 
     // Restore original file mode if it existed
@@ -630,16 +796,25 @@ pub fn editor_save_file(path: String, content: String) -> Result<EditorSaveResul
     // Atomic rename
     if let Err(e) = fs::rename(&temp_path, &canonical_path) {
         let _ = fs::remove_file(&temp_path);
-        return Err(format!("アトミック保存（名前変更）に失敗しました: {}", e));
+        return Err(match locale {
+            Locale::En => format!("Atomic save (rename) failed: {}", e),
+            Locale::Ja => format!("アトミック保存（名前変更）に失敗しました: {}", e),
+        });
     }
 
     // Retain 6-generation autosave history even after explicit save (preserves rewind capability)
 
     let message = if is_symlink {
-        Some(format!(
-            "[注意] シンボリックリンク先のファイルを保存しました: {}",
-            canonical_path.display()
-        ))
+        Some(match locale {
+            Locale::En => format!(
+                "[Notice] Saved symlink target file: {}",
+                canonical_path.display()
+            ),
+            Locale::Ja => format!(
+                "[注意] シンボリックリンク先のファイルを保存しました: {}",
+                canonical_path.display()
+            ),
+        })
     } else {
         None
     };
@@ -651,15 +826,33 @@ pub fn editor_save_file(path: String, content: String) -> Result<EditorSaveResul
     })
 }
 
+/// Atomically save file to disk, resolving symlink to target file and preserving permissions.
+#[tauri::command]
+pub fn editor_save_file(
+    state: State<'_, AppState>,
+    path: String,
+    content: String,
+) -> Result<EditorSaveResult, String> {
+    editor_save_file_for_locale(path, content, current_locale(&state.config_manager))
+}
+
 /// Write current buffer to autosave cache directory (~/.cache/waddle/autosave/) as a snapshot.
 #[tauri::command]
-pub fn editor_save_autosave(path: String, content: String) -> Result<(), String> {
-    editor_save_autosave_snapshot(path, content)
+pub fn editor_save_autosave(
+    state: State<'_, AppState>,
+    path: String,
+    content: String,
+) -> Result<(), String> {
+    editor_save_autosave_snapshot(state, path, content)
 }
 
 /// Save a timestamped autosave snapshot and rotate to keep at most 6 generations.
 #[tauri::command]
-pub fn editor_save_autosave_snapshot(path: String, content: String) -> Result<(), String> {
+pub fn editor_save_autosave_snapshot(
+    state: State<'_, AppState>,
+    path: String,
+    content: String,
+) -> Result<(), String> {
     let orig_p = Path::new(&path);
     let canonical_path = if orig_p.exists() {
         orig_p
@@ -669,7 +862,11 @@ pub fn editor_save_autosave_snapshot(path: String, content: String) -> Result<()
         orig_p.to_path_buf()
     };
 
-    save_autosave_snapshot(&canonical_path, &content)
+    save_autosave_snapshot_for_locale(
+        &canonical_path,
+        &content,
+        current_locale(&state.config_manager),
+    )
 }
 
 /// Get autosave snapshot history (up to 6 newest, sorted descending).
@@ -689,8 +886,11 @@ pub fn editor_get_autosave_history(path: String) -> Result<Vec<AutosaveEntry>, S
 
 /// Load the text content of a specific autosave cache snapshot.
 #[tauri::command]
-pub fn editor_load_autosave_content(cache_id: String) -> Result<String, String> {
-    load_autosave_content(&cache_id)
+pub fn editor_load_autosave_content(
+    state: State<'_, AppState>,
+    cache_id: String,
+) -> Result<String, String> {
+    load_autosave_content_for_locale(&cache_id, current_locale(&state.config_manager))
 }
 
 /// Remove autosave cache file when buffer is cleanly saved or discarded.
@@ -749,9 +949,15 @@ mod tests {
         data[25] = 0u8; // embed null byte
         fs::write(&bin_file, &data).unwrap();
 
-        let res = editor_open_file(bin_file.to_string_lossy().to_string());
-        assert!(res.is_err());
-        assert!(res.unwrap_err().contains("[バイナリ検出]"));
+        let res_ja =
+            editor_open_file_for_locale(bin_file.to_string_lossy().to_string(), Locale::Ja);
+        assert!(res_ja.is_err());
+        assert!(res_ja.unwrap_err().contains("[バイナリ検出]"));
+
+        let res_en =
+            editor_open_file_for_locale(bin_file.to_string_lossy().to_string(), Locale::En);
+        assert!(res_en.is_err());
+        assert!(res_en.unwrap_err().contains("[Binary Detected]"));
 
         let _ = fs::remove_dir_all(&temp_dir);
     }
@@ -767,9 +973,15 @@ mod tests {
         let file = fs::File::create(&big_file).unwrap();
         file.set_len(5 * 1024 * 1024 + 1).unwrap();
 
-        let res = editor_open_file(big_file.to_string_lossy().to_string());
-        assert!(res.is_err());
-        assert!(res.unwrap_err().contains("[サイズ超過]"));
+        let res_ja =
+            editor_open_file_for_locale(big_file.to_string_lossy().to_string(), Locale::Ja);
+        assert!(res_ja.is_err());
+        assert!(res_ja.unwrap_err().contains("[サイズ超過]"));
+
+        let res_en =
+            editor_open_file_for_locale(big_file.to_string_lossy().to_string(), Locale::En);
+        assert!(res_en.is_err());
+        assert!(res_en.unwrap_err().contains("[Size Exceeded]"));
 
         let _ = fs::remove_dir_all(&temp_dir);
     }
@@ -778,9 +990,13 @@ mod tests {
     fn test_virtual_fs_blocked() {
         let proc_path = Path::new("/proc/version");
         if proc_path.exists() {
-            let res = validate_editor_security(proc_path);
-            assert!(res.is_err());
-            assert!(res.unwrap_err().contains("[オープン拒否]"));
+            let res_ja = validate_editor_security_for_locale(proc_path, Locale::Ja);
+            assert!(res_ja.is_err());
+            assert!(res_ja.unwrap_err().contains("[オープン拒否]"));
+
+            let res_en = validate_editor_security_for_locale(proc_path, Locale::En);
+            assert!(res_en.is_err());
+            assert!(res_en.unwrap_err().contains("[Open Denied]"));
         }
     }
 
@@ -796,11 +1012,13 @@ mod tests {
         let target_str = target.to_string_lossy().to_string();
 
         // 1. Save autosave snapshot
-        assert!(editor_save_autosave(target_str.clone(), "key = new_value\n".to_string()).is_ok());
+        assert!(
+            save_autosave_snapshot_for_locale(&target, "key = new_value\n", Locale::En).is_ok()
+        );
 
         let history = editor_get_autosave_history(target_str.clone()).unwrap();
         assert_eq!(history.len(), 1);
-        let content = editor_load_autosave_content(history[0].id.clone()).unwrap();
+        let content = load_autosave_content_for_locale(&history[0].id, Locale::En).unwrap();
         assert_eq!(content, "key = new_value\n");
 
         // Clean up test cache
@@ -824,7 +1042,12 @@ mod tests {
 
         // Save 8 snapshots with slight delay to ensure distinct timestamps
         for i in 1..=8 {
-            assert!(editor_save_autosave(target_str.clone(), format!("version {}\n", i)).is_ok());
+            assert!(save_autosave_snapshot_for_locale(
+                &target,
+                &format!("version {}\n", i),
+                Locale::En
+            )
+            .is_ok());
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
 
@@ -833,11 +1056,11 @@ mod tests {
         assert_eq!(history.len(), 6);
 
         // First item should be the newest snapshot ("version 8")
-        let newest_content = editor_load_autosave_content(history[0].id.clone()).unwrap();
+        let newest_content = load_autosave_content_for_locale(&history[0].id, Locale::En).unwrap();
         assert_eq!(newest_content, "version 8\n");
 
         // Last item should be "version 3" ("version 1" and "version 2" were rotated out)
-        let oldest_content = editor_load_autosave_content(history[5].id.clone()).unwrap();
+        let oldest_content = load_autosave_content_for_locale(&history[5].id, Locale::En).unwrap();
         assert_eq!(oldest_content, "version 3\n");
 
         // Clean up test snapshots
@@ -851,11 +1074,22 @@ mod tests {
 
     #[test]
     fn test_autosave_path_traversal_protection() {
-        assert!(editor_load_autosave_content("../etc/passwd".to_string()).is_err());
-        assert!(editor_load_autosave_content("..".to_string()).is_err());
-        assert!(editor_load_autosave_content("/etc/shadow".to_string()).is_err());
-        assert!(editor_load_autosave_content("sub/path".to_string()).is_err());
-        assert!(editor_load_autosave_content("".to_string()).is_err());
+        assert!(load_autosave_content_for_locale("../etc/passwd", Locale::En).is_err());
+        assert!(load_autosave_content_for_locale("..", Locale::En).is_err());
+        assert!(load_autosave_content_for_locale("/etc/shadow", Locale::En).is_err());
+        assert!(load_autosave_content_for_locale("sub/path", Locale::En).is_err());
+        assert!(load_autosave_content_for_locale("", Locale::En).is_err());
+
+        assert!(
+            load_autosave_content_for_locale("../etc/passwd", Locale::Ja)
+                .unwrap_err()
+                .contains("パストラバーサル防止")
+        );
+        assert!(
+            load_autosave_content_for_locale("../etc/passwd", Locale::En)
+                .unwrap_err()
+                .contains("path traversal prevented")
+        );
     }
 
     #[test]
@@ -889,16 +1123,20 @@ mod tests {
             {
                 let _ = std::os::unix::fs::symlink(&real_file, &symlink_file);
                 if symlink_file.exists() {
-                    let open_res = editor_open_file(symlink_file.to_string_lossy().to_string());
+                    let open_res = editor_open_file_for_locale(
+                        symlink_file.to_string_lossy().to_string(),
+                        Locale::Ja,
+                    );
                     assert!(open_res.is_ok());
                     let res = open_res.unwrap();
                     assert!(res.is_symlink);
                     assert_eq!(res.content, "[settings]\nenabled = true\n");
 
-                    // Save through symlink
-                    let save_res = editor_save_file(
+                    // Save through symlink (Ja)
+                    let save_res = editor_save_file_for_locale(
                         symlink_file.to_string_lossy().to_string(),
                         "[settings]\nenabled = false\n".to_string(),
+                        Locale::Ja,
                     );
                     assert!(save_res.is_ok());
                     let s_res = save_res.unwrap();
@@ -907,6 +1145,18 @@ mod tests {
                         .message
                         .unwrap()
                         .contains("[注意] シンボリックリンク先のファイルを保存しました"));
+
+                    // Save through symlink (En)
+                    let save_res_en = editor_save_file_for_locale(
+                        symlink_file.to_string_lossy().to_string(),
+                        "[settings]\nenabled = false\n".to_string(),
+                        Locale::En,
+                    );
+                    assert!(save_res_en
+                        .unwrap()
+                        .message
+                        .unwrap()
+                        .contains("[Notice] Saved symlink target file:"));
 
                     // Verify real file updated and symlink intact
                     assert_eq!(
@@ -994,7 +1244,10 @@ mod tests {
             let test_shell_file = home.join(".bash_test_waddle_tmp");
             let _ = fs::write(&test_shell_file, "# test shell config\nexport FOO=bar\n");
 
-            let open_res = editor_open_file(test_shell_file.to_string_lossy().to_string());
+            let open_res = editor_open_file_for_locale(
+                test_shell_file.to_string_lossy().to_string(),
+                Locale::Ja,
+            );
             assert!(
                 open_res.is_ok(),
                 "Failed to open shell config: {:?}",
@@ -1014,10 +1267,21 @@ mod tests {
                 "warning_message should contain shell caution"
             );
 
+            let open_res_en = editor_open_file_for_locale(
+                test_shell_file.to_string_lossy().to_string(),
+                Locale::En,
+            )
+            .unwrap();
+            assert!(open_res_en
+                .warning_message
+                .unwrap()
+                .contains("shell configuration file"));
+
             // Verify saving is permitted and not blocked
-            let save_res = editor_save_file(
+            let save_res = editor_save_file_for_locale(
                 test_shell_file.to_string_lossy().to_string(),
                 "# test shell config updated\nexport FOO=baz\n".to_string(),
+                Locale::En,
             );
             assert!(
                 save_res.is_ok(),

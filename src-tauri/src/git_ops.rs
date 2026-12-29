@@ -60,7 +60,8 @@ pub fn git_get_diff(
 pub async fn git_push(state: State<'_, AppState>, repo_path: String) -> Result<String, String> {
     let config = state.config_manager.load();
     let restrict = config.git.restrict_to_github;
-    tokio::task::spawn_blocking(move || pty::git_push(&repo_path, restrict))
+    let locale = crate::messages::Locale::from_language_tag(&config.general.language);
+    tokio::task::spawn_blocking(move || pty::git_push_for_locale(&repo_path, restrict, locale))
         .await
         .map_err(|e| format!("Task error: {}", e))?
 }
@@ -69,7 +70,8 @@ pub async fn git_push(state: State<'_, AppState>, repo_path: String) -> Result<S
 pub async fn git_pull(state: State<'_, AppState>, repo_path: String) -> Result<String, String> {
     let config = state.config_manager.load();
     let restrict = config.git.restrict_to_github;
-    tokio::task::spawn_blocking(move || pty::git_pull(&repo_path, restrict))
+    let locale = crate::messages::Locale::from_language_tag(&config.general.language);
+    tokio::task::spawn_blocking(move || pty::git_pull_for_locale(&repo_path, restrict, locale))
         .await
         .map_err(|e| format!("Task error: {}", e))?
 }
@@ -160,19 +162,25 @@ mod tests {
             .current_dir(&temp_dir)
             .output();
 
-        let push_res = pty::git_push(&path_str, true);
+        let push_res_ja = pty::git_push_for_locale(&path_str, true, crate::messages::Locale::Ja);
         assert!(
-            push_res.is_err(),
+            push_res_ja.is_err(),
             "Push to GitLab should be blocked when restrict_to_github is true"
         );
-        assert!(push_res.unwrap_err().contains("GitHub限定ポリシー"));
+        assert!(push_res_ja.unwrap_err().contains("GitHub限定ポリシー"));
 
-        let pull_res = pty::git_pull(&path_str, true);
+        let push_res_en = pty::git_push_for_locale(&path_str, true, crate::messages::Locale::En);
+        assert!(push_res_en.unwrap_err().contains("GitHub-only policy"));
+
+        let pull_res_ja = pty::git_pull_for_locale(&path_str, true, crate::messages::Locale::Ja);
         assert!(
-            pull_res.is_err(),
+            pull_res_ja.is_err(),
             "Pull from GitLab should be blocked when restrict_to_github is true"
         );
-        assert!(pull_res.unwrap_err().contains("GitHub限定ポリシー"));
+        assert!(pull_res_ja.unwrap_err().contains("GitHub限定ポリシー"));
+
+        let pull_res_en = pty::git_pull_for_locale(&path_str, true, crate::messages::Locale::En);
+        assert!(pull_res_en.unwrap_err().contains("GitHub-only policy"));
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

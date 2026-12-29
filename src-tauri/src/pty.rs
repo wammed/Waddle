@@ -1754,16 +1754,29 @@ pub fn git_get_diff(
 }
 
 pub fn validate_safe_git_repo(path_str: &str) -> Result<std::path::PathBuf, String> {
+    validate_safe_git_repo_for_locale(path_str, crate::messages::Locale::En)
+}
+
+pub fn validate_safe_git_repo_for_locale(
+    path_str: &str,
+    locale: crate::messages::Locale,
+) -> Result<std::path::PathBuf, String> {
     let p = std::path::Path::new(path_str);
     if !p.exists() {
-        return Err(format!(
-            "無効なリポジトリパスです: 指定されたパス '{}' が存在しません。",
-            path_str
-        ));
+        return Err(match locale {
+            crate::messages::Locale::En => {
+                format!("Invalid repository path: '{}' does not exist.", path_str)
+            }
+            crate::messages::Locale::Ja => format!(
+                "無効なリポジトリパスです: 指定されたパス '{}' が存在しません。",
+                path_str
+            ),
+        });
     }
-    let canon = p
-        .canonicalize()
-        .map_err(|e| format!("パスの正規化に失敗しました: {}", e))?;
+    let canon = p.canonicalize().map_err(|e| match locale {
+        crate::messages::Locale::En => format!("Failed to canonicalize path: {}", e),
+        crate::messages::Locale::Ja => format!("パスの正規化に失敗しました: {}", e),
+    })?;
 
     #[cfg(unix)]
     {
@@ -1772,33 +1785,61 @@ pub fn validate_safe_git_repo(path_str: &str) -> Result<std::path::PathBuf, Stri
             let file_uid = meta.uid();
             let process_euid = unsafe { libc::geteuid() };
             if file_uid != process_euid {
-                return Err(format!(
-                    "EACCES: Gitリポジトリ '{}' の所有者 UID ({}) が現在のプロセス EUID ({}) と一致しません。",
-                    canon.display(), file_uid, process_euid
-                ));
+                return Err(match locale {
+                    crate::messages::Locale::En => format!(
+                        "EACCES: Owner UID ({}) of Git repository '{}' does not match current process EUID ({}).",
+                        file_uid,
+                        canon.display(),
+                        process_euid
+                    ),
+                    crate::messages::Locale::Ja => format!(
+                        "EACCES: Gitリポジトリ '{}' の所有者 UID ({}) が現在のプロセス EUID ({}) と一致しません。",
+                        canon.display(),
+                        file_uid,
+                        process_euid
+                    ),
+                });
             }
         }
     }
 
-    let repo_dir = resolve_repo_root(&canon.to_string_lossy()).ok_or_else(|| {
-        format!(
+    let repo_dir = resolve_repo_root(&canon.to_string_lossy()).ok_or_else(|| match locale {
+        crate::messages::Locale::En => format!(
+            "Directory '{}' is not a valid Git repository.",
+            canon.display()
+        ),
+        crate::messages::Locale::Ja => format!(
             "指定されたディレクトリ '{}' は有効な Git リポジトリではありません。",
             canon.display()
-        )
+        ),
     })?;
 
     Ok(repo_dir)
 }
 
 pub fn git_push(path_str: &str, restrict_to_github: bool) -> Result<String, String> {
-    let repo_dir = validate_safe_git_repo(path_str)?;
+    git_push_for_locale(path_str, restrict_to_github, crate::messages::Locale::En)
+}
+
+pub fn git_push_for_locale(
+    path_str: &str,
+    restrict_to_github: bool,
+    locale: crate::messages::Locale,
+) -> Result<String, String> {
+    let repo_dir = validate_safe_git_repo_for_locale(path_str, locale)?;
     if restrict_to_github {
         let (_, blocked) = inspect_github_remotes(&repo_dir);
         if let Some(blocked_url) = blocked {
-            return Err(format!(
-                "GitHub限定ポリシーにより、非GitHubリモート ({}) への push は遮断されています。",
-                blocked_url
-            ));
+            return Err(match locale {
+                crate::messages::Locale::En => format!(
+                    "Push to non-GitHub remote ({}) is blocked by the GitHub-only policy.",
+                    blocked_url
+                ),
+                crate::messages::Locale::Ja => format!(
+                    "GitHub限定ポリシーにより、非GitHubリモート ({}) への push は遮断されています。",
+                    blocked_url
+                ),
+            });
         }
     }
 
@@ -1834,14 +1875,28 @@ pub fn git_push(path_str: &str, restrict_to_github: bool) -> Result<String, Stri
 }
 
 pub fn git_pull(path_str: &str, restrict_to_github: bool) -> Result<String, String> {
-    let repo_dir = validate_safe_git_repo(path_str)?;
+    git_pull_for_locale(path_str, restrict_to_github, crate::messages::Locale::En)
+}
+
+pub fn git_pull_for_locale(
+    path_str: &str,
+    restrict_to_github: bool,
+    locale: crate::messages::Locale,
+) -> Result<String, String> {
+    let repo_dir = validate_safe_git_repo_for_locale(path_str, locale)?;
     if restrict_to_github {
         let (_, blocked) = inspect_github_remotes(&repo_dir);
         if let Some(blocked_url) = blocked {
-            return Err(format!(
-                "GitHub限定ポリシーにより、非GitHubリモート ({}) への pull は遮断されています。",
-                blocked_url
-            ));
+            return Err(match locale {
+                crate::messages::Locale::En => format!(
+                    "Pull from non-GitHub remote ({}) is blocked by the GitHub-only policy.",
+                    blocked_url
+                ),
+                crate::messages::Locale::Ja => format!(
+                    "GitHub限定ポリシーにより、非GitHubリモート ({}) への pull は遮断されています。",
+                    blocked_url
+                ),
+            });
         }
     }
 

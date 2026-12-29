@@ -69,8 +69,9 @@ pub fn get_system_info() -> SystemInfo {
 }
 
 #[tauri::command]
-pub async fn pick_wallpaper_file() -> Result<Option<String>, String> {
-    tokio::task::spawn_blocking(|| {
+pub async fn pick_wallpaper_file(state: State<'_, AppState>) -> Result<Option<String>, String> {
+    let locale = crate::messages::current_locale(&state.config_manager);
+    tokio::task::spawn_blocking(move || {
         let initial_dir = dirs::picture_dir()
             .unwrap_or_else(|| dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("/")));
         let initial_filename = format!("{}/", initial_dir.to_string_lossy().trim_end_matches('/'));
@@ -80,20 +81,35 @@ pub async fn pick_wallpaper_file() -> Result<Option<String>, String> {
         } else {
             "zenity"
         };
+        let zenity_title = crate::messages::pick(
+            locale,
+            "--title=Select wallpaper image",
+            "--title=壁紙画像を選択",
+        );
+        let zenity_image_filter = crate::messages::pick(
+            locale,
+            "--file-filter=Image files (*.png, *.jpg, *.jpeg, *.webp, *.svg, *.bmp) | *.png *.jpg *.jpeg *.webp *.gif *.svg *.bmp *.PNG *.JPG *.JPEG *.WEBP *.SVG *.BMP",
+            "--file-filter=画像ファイル (*.png, *.jpg, *.jpeg, *.webp, *.svg, *.bmp) | *.png *.jpg *.jpeg *.webp *.gif *.svg *.bmp *.PNG *.JPG *.JPEG *.WEBP *.SVG *.BMP",
+        );
+        let zenity_all_filter = crate::messages::pick(
+            locale,
+            "--file-filter=All files (*) | *",
+            "--file-filter=すべてのファイル (*) | *",
+        );
         if let Ok(output) = std::process::Command::new(zenity_bin)
             .args([
                 "--file-selection",
-                "--title=壁紙画像を選択",
+                zenity_title,
                 &format!("--filename={}", initial_filename),
-                "--file-filter=画像ファイル (*.png, *.jpg, *.jpeg, *.webp, *.svg, *.bmp) | *.png *.jpg *.jpeg *.webp *.gif *.svg *.bmp *.PNG *.JPG *.JPEG *.WEBP *.SVG *.BMP",
-                "--file-filter=すべてのファイル (*) | *",
+                zenity_image_filter,
+                zenity_all_filter,
             ])
             .output()
         {
             if output.status.success() {
                 let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
                 if !path.is_empty() {
-                    crate::config::validate_wallpaper_file_path(&path)?;
+                    crate::config::validate_wallpaper_file_path_for_locale(&path, locale)?;
                     return Ok(Some(path));
                 }
             }
@@ -105,33 +121,40 @@ pub async fn pick_wallpaper_file() -> Result<Option<String>, String> {
         } else {
             "kdialog"
         };
+        let kdialog_filter = crate::messages::pick(
+            locale,
+            "*.png *.jpg *.jpeg *.webp *.gif *.svg *.bmp *.PNG *.JPG *.JPEG *.WEBP|Image files (*.png *.jpg *.jpeg *.webp)\n*|All files (*)",
+            "*.png *.jpg *.jpeg *.webp *.gif *.svg *.bmp *.PNG *.JPG *.JPEG *.WEBP|画像ファイル (*.png *.jpg *.jpeg *.webp)\n*|すべてのファイル (*)",
+        );
         if let Ok(output) = std::process::Command::new(kdialog_bin)
-            .args([
-                "--getopenfilename",
-                &initial_filename,
-                "*.png *.jpg *.jpeg *.webp *.gif *.svg *.bmp *.PNG *.JPG *.JPEG *.WEBP|画像ファイル (*.png *.jpg *.jpeg *.webp)\n*|すべてのファイル (*)",
-            ])
+            .args(["--getopenfilename", &initial_filename, kdialog_filter])
             .output()
         {
             if output.status.success() {
                 let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
                 if !path.is_empty() {
-                    crate::config::validate_wallpaper_file_path(&path)?;
+                    crate::config::validate_wallpaper_file_path_for_locale(&path, locale)?;
                     return Ok(Some(path));
                 }
             }
             return Ok(None);
         }
 
-        Err("ファイル選択ダイアログを開けませんでした。パスを手動で入力してください。".to_string())
+        Err(crate::messages::pick(
+            locale,
+            "Failed to open file picker dialog. Please enter the path manually.",
+            "ファイル選択ダイアログを開けませんでした。パスを手動で入力してください。",
+        )
+        .to_string())
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn validate_wallpaper_path(path: String) -> Result<(), String> {
-    crate::config::validate_wallpaper_file_path(&path)
+pub fn validate_wallpaper_path(state: State<'_, AppState>, path: String) -> Result<(), String> {
+    let locale = crate::messages::current_locale(&state.config_manager);
+    crate::config::validate_wallpaper_file_path_for_locale(&path, locale)
 }
 
 #[tauri::command]
@@ -140,9 +163,10 @@ pub fn save_wallpaper_file(
     file_name: String,
     file_data: Vec<u8>,
 ) -> Result<String, String> {
+    let locale = crate::messages::current_locale(&state.config_manager);
     state
         .config_manager
-        .save_wallpaper_data(&file_name, &file_data)
+        .save_wallpaper_data_for_locale(&file_name, &file_data, locale)
 }
 
 #[tauri::command]

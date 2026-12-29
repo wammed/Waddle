@@ -326,9 +326,18 @@ pub struct ConfigManager {
     config_dir: PathBuf,
 }
 
-fn validate_image_data_and_filename(file_name: &str, data: &[u8]) -> Result<String, String> {
+fn validate_image_data_and_filename_for_locale(
+    file_name: &str,
+    data: &[u8],
+    locale: crate::messages::Locale,
+) -> Result<String, String> {
     if data.is_empty() {
-        return Err("EINVAL: 画像データが空です。 (Image data is empty)".to_string());
+        return Err(crate::messages::pick(
+            locale,
+            "EINVAL: Image data is empty.",
+            "EINVAL: 画像データが空です。",
+        )
+        .to_string());
     }
 
     // 1. Validate magic bytes for supported image formats
@@ -348,7 +357,12 @@ fn validate_image_data_and_filename(file_name: &str, data: &[u8]) -> Result<Stri
     {
         "svg"
     } else {
-        return Err("EINVAL: 許可されていないファイル形式です。PNG, JPEG, WebP, GIF, BMP, SVG 画像のみ対応しています。 (Unsupported image format: must be PNG, JPEG, WebP, GIF, BMP, or SVG)".to_string());
+        return Err(crate::messages::pick(
+            locale,
+            "EINVAL: Unsupported image format. Only PNG, JPEG, WebP, GIF, BMP, and SVG images are supported.",
+            "EINVAL: 許可されていないファイル形式です。PNG, JPEG, WebP, GIF, BMP, SVG 画像のみ対応しています。",
+        )
+        .to_string());
     };
 
     // 2. Prevent path traversal by taking only the file name
@@ -401,7 +415,16 @@ impl ConfigManager {
     }
 
     pub fn save_wallpaper_data(&self, file_name: &str, data: &[u8]) -> Result<String, String> {
-        let safe_name = validate_image_data_and_filename(file_name, data)?;
+        self.save_wallpaper_data_for_locale(file_name, data, crate::messages::Locale::En)
+    }
+
+    pub fn save_wallpaper_data_for_locale(
+        &self,
+        file_name: &str,
+        data: &[u8],
+        locale: crate::messages::Locale,
+    ) -> Result<String, String> {
+        let safe_name = validate_image_data_and_filename_for_locale(file_name, data, locale)?;
         let wallpapers_dir = self.config_dir.join("wallpapers");
         let _ = fs::create_dir_all(&wallpapers_dir);
         #[cfg(unix)]
@@ -412,8 +435,10 @@ impl ConfigManager {
 
         let file_path = wallpapers_dir.join(safe_name);
 
-        fs::write(&file_path, data)
-            .map_err(|e| format!("Failed to save wallpaper image: {}", e))?;
+        fs::write(&file_path, data).map_err(|e| match locale {
+            crate::messages::Locale::En => format!("Failed to save wallpaper image: {}", e),
+            crate::messages::Locale::Ja => format!("壁紙画像の保存に失敗しました: {}", e),
+        })?;
         #[cfg(unix)]
         {
             let _ = fs::set_permissions(&file_path, fs::Permissions::from_mode(0o600));
@@ -505,10 +530,11 @@ impl ConfigManager {
 
     pub fn save(&self, config: &AppConfig) -> Result<(), String> {
         let mut cfg = config.clone();
+        let locale = crate::messages::Locale::from_language_tag(&cfg.general.language);
         cfg.ai.validate_all()?;
         cfg.history = cfg.history.normalized();
         if let Some(ref bg) = cfg.terminal.background_image {
-            validate_wallpaper_file_path(bg)?;
+            validate_wallpaper_file_path_for_locale(bg, locale)?;
         }
         self.migrate_base64_wallpaper(&mut cfg);
         self.save_internal(&cfg)
@@ -516,6 +542,13 @@ impl ConfigManager {
 }
 
 pub fn validate_wallpaper_file_path(path_str: &str) -> Result<(), String> {
+    validate_wallpaper_file_path_for_locale(path_str, crate::messages::Locale::En)
+}
+
+pub fn validate_wallpaper_file_path_for_locale(
+    path_str: &str,
+    locale: crate::messages::Locale,
+) -> Result<(), String> {
     let trimmed = path_str.trim();
     if trimmed.is_empty()
         || trimmed == "none"
@@ -541,36 +574,42 @@ pub fn validate_wallpaper_file_path(path_str: &str) -> Result<(), String> {
     };
 
     if !expanded.is_file() {
-        return Err(format!(
-            "ENOENT: 指定された壁紙ファイルが存在しません: {} (Wallpaper file does not exist)",
-            trimmed
-        ));
+        return Err(match locale {
+            crate::messages::Locale::En => {
+                format!("ENOENT: Wallpaper file does not exist: {}", trimmed)
+            }
+            crate::messages::Locale::Ja => {
+                format!("ENOENT: 指定された壁紙ファイルが存在しません: {}", trimmed)
+            }
+        });
     }
 
     use std::io::Read;
-    let mut file = fs::File::open(&expanded).map_err(|e| {
-        format!(
-            "EACCES: 壁紙ファイルを開けませんでした: {} (Failed to open wallpaper file)",
-            e
-        )
+    let mut file = fs::File::open(&expanded).map_err(|e| match locale {
+        crate::messages::Locale::En => format!("EACCES: Failed to open wallpaper file: {}", e),
+        crate::messages::Locale::Ja => format!("EACCES: 壁紙ファイルを開けませんでした: {}", e),
     })?;
     let mut buffer = [0u8; 512];
-    let bytes_read = file.read(&mut buffer).map_err(|e| {
-        format!(
-            "EIO: 壁紙ファイルの読み込みに失敗しました: {} (Failed to read wallpaper file)",
-            e
-        )
+    let bytes_read = file.read(&mut buffer).map_err(|e| match locale {
+        crate::messages::Locale::En => format!("EIO: Failed to read wallpaper file: {}", e),
+        crate::messages::Locale::Ja => format!("EIO: 壁紙ファイルの読み込みに失敗しました: {}", e),
     })?;
     if bytes_read == 0 {
-        return Err("EINVAL: 壁紙ファイルが空です。 (Wallpaper file is empty)".to_string());
+        return Err(crate::messages::pick(
+            locale,
+            "EINVAL: Wallpaper file is empty.",
+            "EINVAL: 壁紙ファイルが空です。",
+        )
+        .to_string());
     }
 
-    validate_image_data_and_filename(
+    validate_image_data_and_filename_for_locale(
         expanded
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("wallpaper.png"),
         &buffer[..bytes_read],
+        locale,
     )
     .map(|_| ())
 }
@@ -712,9 +751,39 @@ mod tests {
         // Fake png with text content must be rejected
         let fake_png_path = temp_dir.join("test.png");
         fs::write(&fake_png_path, b"this is a text file masquerading as png").unwrap();
-        let res = validate_wallpaper_file_path(fake_png_path.to_str().unwrap());
-        assert!(res.is_err());
-        assert!(res.unwrap_err().contains("許可されていないファイル形式"));
+        let res_ja = validate_wallpaper_file_path_for_locale(
+            fake_png_path.to_str().unwrap(),
+            crate::messages::Locale::Ja,
+        );
+        assert!(res_ja.is_err());
+        let err_ja = res_ja.unwrap_err();
+        assert!(err_ja.starts_with("EINVAL:"));
+        assert!(err_ja.contains("許可されていないファイル形式"));
+
+        let res_en = validate_wallpaper_file_path_for_locale(
+            fake_png_path.to_str().unwrap(),
+            crate::messages::Locale::En,
+        );
+        assert!(res_en.is_err());
+        let err_en = res_en.unwrap_err();
+        assert!(err_en.starts_with("EINVAL:"));
+        assert!(err_en.contains("Unsupported image format"));
+
+        let missing_en = validate_wallpaper_file_path_for_locale(
+            temp_dir.join("missing.png").to_str().unwrap(),
+            crate::messages::Locale::En,
+        )
+        .unwrap_err();
+        assert!(missing_en.starts_with("ENOENT:"));
+        assert!(missing_en.contains("Wallpaper file does not exist"));
+
+        let missing_ja = validate_wallpaper_file_path_for_locale(
+            temp_dir.join("missing.png").to_str().unwrap(),
+            crate::messages::Locale::Ja,
+        )
+        .unwrap_err();
+        assert!(missing_ja.starts_with("ENOENT:"));
+        assert!(missing_ja.contains("指定された壁紙ファイルが存在しません"));
 
         // Valid png must be accepted
         let real_png_path = temp_dir.join("real.png");

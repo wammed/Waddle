@@ -19,11 +19,12 @@ use waddle_lib::ai_backend::{
     LocalAiEndpoint, ModelContextInfo,
 };
 use waddle_lib::command_policy::{CommandPolicy, PolicyAction};
-use waddle_lib::editor_ops::editor_save_file;
+use waddle_lib::editor_ops::editor_save_file_for_locale;
 use waddle_lib::fs_ops::{
-    delete_entry, delete_file, read_directory, read_file, rename_entry, rename_file,
-    validate_safe_deletion, validate_safe_read, validate_safe_write, write_file,
+    delete_entry_inner, read_directory_inner, read_file_inner, rename_entry_inner,
+    validate_safe_deletion, validate_safe_read, validate_safe_write, write_file_inner,
 };
+use waddle_lib::messages::Locale;
 
 // ============================================================================
 // Pillar 1: CommandPolicy 3-Tier Security & Bypass Prevention
@@ -201,17 +202,16 @@ fn test_security_pillar3_path_traversal_and_fs_isolation() {
     assert!(validate_safe_deletion(Path::new("/var/log")).is_err());
 
     // 4. Virtual FS read directory prohibition (/proc, /sys, /dev)
-    assert!(read_directory("/proc".to_string(), false, None).is_err());
-    assert!(read_directory("/sys".to_string(), false, None).is_err());
-    assert!(read_directory("/dev".to_string(), false, None).is_err());
-    assert!(read_directory("/tmp/../proc".to_string(), false, None).is_err());
+    assert!(read_directory_inner("/proc", false, None, Locale::En).is_err());
+    assert!(read_directory_inner("/sys", false, None, Locale::En).is_err());
+    assert!(read_directory_inner("/dev", false, None, Locale::En).is_err());
+    assert!(read_directory_inner("/tmp/../proc", false, None, Locale::En).is_err());
 
     // 5. IPC command aliases and boundary checks
-    assert!(write_file("/etc/malicious_entry".to_string(), "bad".to_string()).is_err());
-    assert!(delete_entry("/etc/shadow".to_string()).is_err());
-    assert!(delete_file("/etc/shadow".to_string()).is_err());
-    assert!(rename_entry("/etc/passwd".to_string(), "/tmp/passwd.bak".to_string()).is_err());
-    assert!(rename_file("/tmp/evil".to_string(), "/etc/evil".to_string()).is_err());
+    assert!(write_file_inner("/etc/malicious_entry", "bad".to_string(), Locale::En).is_err());
+    assert!(delete_entry_inner("/etc/shadow", Locale::En).is_err());
+    assert!(rename_entry_inner("/etc/passwd", "/tmp/passwd.bak", Locale::En).is_err());
+    assert!(rename_entry_inner("/tmp/evil", "/etc/evil", Locale::En).is_err());
 }
 
 // ============================================================================
@@ -229,9 +229,10 @@ fn test_security_pillar4_symlink_escape_defenses() {
 
     if symlink_path.exists() {
         // Attempting to save via editor_save_file targeting external symlink target must be rejected
-        let save_res = editor_save_file(
+        let save_res = editor_save_file_for_locale(
             symlink_path.to_str().unwrap().to_string(),
             "127.0.0.1 malicious.domain\n".to_string(),
+            Locale::En,
         );
         assert!(
             save_res.is_err(),
@@ -309,7 +310,7 @@ fn test_security_pillar6_credential_protection_and_read_denial() {
         let ssh_id_ed25519 = home.join(".ssh").join("id_ed25519");
         assert!(validate_safe_read(&ssh_id_rsa).is_err());
         assert!(validate_safe_read(&ssh_id_ed25519).is_err());
-        assert!(read_file(ssh_id_rsa.to_string_lossy().to_string()).is_err());
+        assert!(read_file_inner(&ssh_id_rsa.to_string_lossy(), Locale::En).is_err());
 
         // Safe SSH files allowed (config, known_hosts, authorized_keys, *.pub)
         let ssh_config = home.join(".ssh").join("config");

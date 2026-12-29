@@ -500,7 +500,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     } catch (err: any) {
       console.warn('Native picker error:', err);
       const errMsg = typeof err === 'string' ? err : err?.message || String(err);
-      if (errMsg.includes('許可されていない') || errMsg.includes('マジックバイト') || errMsg.includes('存在しません')) {
+      if (/^(EINVAL|ENOENT|EACCES|EIO):/.test(errMsg.trim())) {
         setWallpaperError(errMsg);
         return;
       }
