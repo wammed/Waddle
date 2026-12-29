@@ -190,6 +190,7 @@ export const LayoutSelectorPopover: React.FC<LayoutSelectorPopoverProps> = ({
                   <div
                     key={opt.layout}
                     className={`layout-option-card ${isActive ? 'active' : ''}`}
+                    title={opt.name}
                     onClick={() => {
                       onSelectLayout(opt.layout);
                       onClose();

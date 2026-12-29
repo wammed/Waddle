@@ -3744,7 +3744,9 @@ input::placeholder {
   position: absolute;
   top: 46px;
   right: 140px;
-  width: 320px;
+  width: 480px;
+  max-width: calc(100vw - 24px);
+  box-sizing: border-box;
   background: var(--bg-card);
   border: 1px solid var(--border-active);
   border-radius: 10px;
@@ -3779,7 +3781,7 @@ input::placeholder {
 
 .layout-grid-options {
   display: grid;
-  grid-template-columns: repeat(2, 1fr);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 6px;
 }
 
@@ -3787,6 +3789,9 @@ input::placeholder {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
+  overflow: hidden;
+  box-sizing: border-box;
   padding: 6px 8px;
   border-radius: 6px;
   border: 1px solid var(--border);
