@@ -1,6 +1,6 @@
 # Maintainer: wammed <https://github.com/wammed/Waddle>
 pkgname=waddle
-pkgver=0.1.0
+pkgver=1.0.0
 pkgrel=1
 pkgdesc="AI-Integrated Next-Generation Linux Terminal Emulator"
 arch=('x86_64')

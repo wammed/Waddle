@@ -867,7 +867,7 @@ flowchart TD
     - `pipeline_allow_file_creation` / `pipeline_allow_tee`: Same opt-in controls independently for Pipelines (capped at `Review`).
     - Current on/off states are displayed (read-only) inside the Agent and Pipeline Dock tabs.
   - **Shell Integration**: `terminal.shell_integration` (`auto` / `off`, default: `auto`; see [§27](#27--shell-integration-osc-133)).
-  - **Build Identifier (D-P10-22)**: Displayed in the Settings modal **About / Licenses** section (full form: `Build <hash> · <date> · clean|dirty`) and the **modal footer left corner** (short form: `v0.1.0+<hash>`). Also logged once to `stderr` at startup (`waddle build: ...`).
+  - **Build Identifier (D-P10-22)**: Displayed in the Settings modal **About / Licenses** section (full form: `Build <hash> · <date> · clean|dirty`) and the **modal footer left corner** (short form: `v1.0.0+<hash>`). Also logged once to `stderr` at startup (`waddle build: ...`).
 
 ---
 

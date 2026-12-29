@@ -2812,7 +2812,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           fontWeight: 600,
                         }}
                       >
-                        v0.1.0 · MIT License
+                        {buildInfo ? `v${buildInfo.version} · MIT License` : 'MIT License'}
                       </span>
                     </div>
                     <div style={{ fontSize: '12px', fontWeight: 500, color: '#a5b4fc', marginTop: '2px' }}>

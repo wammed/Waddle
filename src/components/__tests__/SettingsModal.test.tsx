@@ -89,7 +89,7 @@ describe('SettingsModal - About / Licenses Section', () => {
     expect(html).toContain('settings-about-licenses-section');
     expect(html).toContain('About / Licenses');
     expect(html).toContain('AI-native Linux terminal environment');
-    expect(html).toContain('v0.1.0 · MIT License');
+    expect(html).toContain('MIT License');
 
     // Acknowledgements
     expect(html).toContain('Acknowledgements');
@@ -1002,7 +1002,8 @@ describe('SettingsModal - Build Identifier (D-P10-22)', () => {
       />
     );
     expect(htmlNull).not.toContain('data-testid="settings-build-info-about"');
-    expect(htmlNull).toContain('v0.1.0 · MIT License');
+    expect(htmlNull).toContain('MIT License');
+    expect(htmlNull).not.toContain('v0.1.0 · MIT License');
   });
 
   it('TauriApi.getBuildInfo returns mock outside Tauri and null when invoke rejects', async () => {
@@ -1010,7 +1011,7 @@ describe('SettingsModal - Build Identifier (D-P10-22)', () => {
     delete (globalThis as Record<string, unknown>).window;
     try {
       await expect(TauriApi.getBuildInfo()).resolves.toEqual({
-        version: '0.1.0',
+        version: '1.0.0',
         commit: 'unknown',
         commit_date: 'unknown',
         dirty: false,

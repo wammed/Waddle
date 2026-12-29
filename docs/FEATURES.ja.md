@@ -869,7 +869,7 @@ flowchart TD
     - `pipeline_allow_file_creation` / `pipeline_allow_tee`：Pipeline 経路に対する独立設定（上限は `Review`）。
     - 現在の on/off 状態は Waddle Dock の Agent / Pipeline タブ内に表示されます（表示のみ）。
   - **Shell Integration**：`terminal.shell_integration`（`auto` / `off`、既定 `auto`。[§27](#27--shell-integrationosc-133-連携) 参照）。
-  - **ビルド識別子の表示場所（D-P10-22）**：設定モーダルの **About / ライセンス** 欄（完全形：`Build <hash> · <date> · clean|dirty`）と、**モーダルフッター左隅**（短縮形：`v0.1.0+<hash>`）。起動時にも標準エラーへ 1 行出力されます（`waddle build: ...`）。
+  - **ビルド識別子の表示場所（D-P10-22）**：設定モーダルの **About / ライセンス** 欄（完全形：`Build <hash> · <date> · clean|dirty`）と、**モーダルフッター左隅**（短縮形：`v1.0.0+<hash>`）。起動時にも標準エラーへ 1 行出力されます（`waddle build: ...`）。
 
 ---
 

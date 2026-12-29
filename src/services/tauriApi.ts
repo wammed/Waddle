@@ -450,7 +450,7 @@ export const TauriApi = {
   async getBuildInfo(): Promise<BuildInfo | null> {
     if (!isTauri()) {
       return {
-        version: '0.1.0',
+        version: '1.0.0',
         commit: 'unknown',
         commit_date: 'unknown',
         dirty: false,

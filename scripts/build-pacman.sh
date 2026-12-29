@@ -12,7 +12,7 @@ ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 echo "🐧⚡ [Waddle Pacman Builder] Starting build for Arch Linux..."
 
 # 1. Version Detection
-VERSION=$(node -e "console.log(JSON.parse(require('fs').readFileSync('$ROOT_DIR/src-tauri/tauri.conf.json')).version)" 2>/dev/null || echo "0.1.0")
+VERSION=$(node -e "console.log(JSON.parse(require('fs').readFileSync('$ROOT_DIR/src-tauri/tauri.conf.json')).version)" 2>/dev/null || echo "1.0.0")
 PKGREL="1"
 ARCH="x86_64"
 PKGNAME="waddle"

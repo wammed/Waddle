@@ -131,7 +131,7 @@ Waddle の配布形態は **ソースコードのみ公開**（ビルド済み�
 npm run package
 
 # ローカルビルドしたパッケージのインストール (Arch Linux / CachyOS / Manjaro):
-sudo pacman -U src-tauri/target/release/bundle/pacman/waddle-0.1.0-1-x86_64.pkg.tar.zst
+sudo pacman -U src-tauri/target/release/bundle/pacman/waddle-1.0.0-1-x86_64.pkg.tar.zst
 ```
 *スタンドアロン実行ファイル出力先: `src-tauri/target/release/waddle` (~18 MB)。*
 

@@ -131,7 +131,7 @@ Waddle is distributed as **source code only** (pre-built binaries and packages a
 npm run package
 
 # Install locally built package (Arch Linux / CachyOS / Manjaro):
-sudo pacman -U src-tauri/target/release/bundle/pacman/waddle-0.1.0-1-x86_64.pkg.tar.zst
+sudo pacman -U src-tauri/target/release/bundle/pacman/waddle-1.0.0-1-x86_64.pkg.tar.zst
 ```
 *Standalone binary output: `src-tauri/target/release/waddle` (~18 MB).*
 
