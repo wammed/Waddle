@@ -293,6 +293,7 @@ fn make_delegation_input(
         allow_file_creation: false,
         allow_tee: false,
         home_dir: None,
+        locale: crate::messages::Locale::En,
     }
 }
 

@@ -200,6 +200,9 @@ pub struct AgentNormalizationContext<'a> {
     /// D-P10-18: resolved paths created by earlier consumed steps of the same run
     /// (populated solely from the run's own approval/consumption records; defaults to empty).
     pub same_run_created_paths: BTreeSet<PathBuf>,
+    /// D-P10-25: locale used strictly for human-readable policy evaluation reason strings
+    /// (defaults to `Locale::En`; policy decisions and classification remain locale-invariant).
+    pub locale: crate::messages::Locale,
 }
 
 impl<'a> AgentNormalizationContext<'a> {
@@ -217,6 +220,7 @@ impl<'a> AgentNormalizationContext<'a> {
             allow_tee: false,
             home_dir: None,
             same_run_created_paths: BTreeSet::new(),
+            locale: crate::messages::Locale::En,
         }
     }
 
@@ -234,6 +238,7 @@ impl<'a> AgentNormalizationContext<'a> {
             allow_tee: false,
             home_dir: None,
             same_run_created_paths: BTreeSet::new(),
+            locale: crate::messages::Locale::En,
         }
     }
 
@@ -252,6 +257,7 @@ impl<'a> AgentNormalizationContext<'a> {
             allow_tee: false,
             home_dir: None,
             same_run_created_paths: BTreeSet::new(),
+            locale: crate::messages::Locale::En,
         }
     }
 
@@ -270,7 +276,13 @@ impl<'a> AgentNormalizationContext<'a> {
             allow_tee: false,
             home_dir: None,
             same_run_created_paths: BTreeSet::new(),
+            locale: crate::messages::Locale::En,
         }
+    }
+
+    pub fn with_locale(mut self, locale: crate::messages::Locale) -> Self {
+        self.locale = locale;
+        self
     }
 
     /// Returns a copy with explicit D-P10-16 file-write relaxation flags for a single route
@@ -2822,6 +2834,7 @@ impl TestTrustedBinEnv {
             allow_tee: false,
             home_dir: None,
             same_run_created_paths: BTreeSet::new(),
+            locale: crate::messages::Locale::En,
         }
     }
 }
@@ -2888,6 +2901,7 @@ mod tests {
             allow_tee: false,
             home_dir: None,
             same_run_created_paths: BTreeSet::new(),
+            locale: crate::messages::Locale::En,
         };
         let eval = CommandPolicy::evaluate_for_agent_with_context("ls -la 'hello world'", &ctx);
         assert_eq!(eval.action, AgentPolicyAction::AgentSafe);
@@ -2946,6 +2960,7 @@ mod tests {
                 allow_tee: false,
                 home_dir: None,
                 same_run_created_paths: BTreeSet::new(),
+                locale: crate::messages::Locale::En,
             };
             let git_eval =
                 CommandPolicy::evaluate_for_agent_with_context("git status", &git_hook_ctx);
@@ -3831,6 +3846,7 @@ mod tests {
             allow_tee: false,
             home_dir: None,
             same_run_created_paths: BTreeSet::new(),
+            locale: crate::messages::Locale::En,
         };
 
         // 1. Direct check of intermediate hop dir safety helper (simulates root-owned /etc/alternatives)

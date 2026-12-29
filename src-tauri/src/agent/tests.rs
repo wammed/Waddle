@@ -2229,6 +2229,7 @@ fn build_delegation_input(plan: TaskPlan) -> DelegationInput {
         allow_file_creation: false,
         allow_tee: false,
         home_dir: None,
+        locale: crate::messages::Locale::En,
     }
 }
 
@@ -2580,6 +2581,7 @@ async fn test_delegation_replan_timeout_records_via_replan_and_started_at_ms() {
                     allow_file_creation: false,
                     allow_tee: false,
                     home_dir: None,
+                    locale: crate::messages::Locale::En,
                 };
                 mock.run_review_step(
                     &simple_step(1, SubagentRole::Review, None),
@@ -3394,6 +3396,7 @@ async fn test_step4_8_tampered_evaluated_command_and_plan_cannot_bypass_agent_sa
         allow_file_creation: false,
         allow_tee: false,
         home_dir: None,
+        locale: crate::messages::Locale::En,
     };
     let no_call_backend = MockAgentBackend::new(caps_structured_supported(), vec![]);
     let inv_res = run_investigation(

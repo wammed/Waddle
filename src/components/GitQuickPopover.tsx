@@ -603,14 +603,14 @@ export const GitQuickPopover: React.FC<GitQuickPopoverProps> = ({
               ) ? (
                 <span
                   className="commitlint-badge valid"
-                  title="commitlint: Valid Conventional Commit"
+                  title={t.gitPopover.commitlintValidTooltip}
                 >
                   <Check size={10} /> commitlint: valid
                 </span>
               ) : (
                 <span
                   className="commitlint-badge invalid"
-                  title="commitlint rule: <type>: <subject> (lowercase, no trailing dot)"
+                  title={t.gitPopover.commitlintRuleTooltip}
                 >
                   commitlint: &lt;type&gt;: &lt;subject&gt;
                 </span>

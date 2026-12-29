@@ -284,6 +284,7 @@ pub struct TaskPlannerInput {
     pub revision: u32,
     pub allow_file_creation: bool,
     pub allow_tee: bool,
+    pub locale: crate::messages::Locale,
 }
 
 impl TaskPlannerInput {
@@ -309,6 +310,7 @@ impl TaskPlannerInput {
             revision: 1,
             allow_file_creation: false,
             allow_tee: false,
+            locale: crate::messages::Locale::En,
         }
     }
 }
@@ -603,7 +605,8 @@ pub async fn create_task_plan(
         false,
     )
     .with_file_write_policy(input.allow_file_creation, input.allow_tee)
-    .with_home_dir(dirs::home_dir());
+    .with_home_dir(dirs::home_dir())
+    .with_locale(input.locale);
 
     let actual_steps = model_plan.steps.len();
     let exceeded = actual_steps > input.max_steps_per_run as usize;

@@ -295,7 +295,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
                 title={`${t.settings.githubRestrictionDesc} (${gitStatus.blocked_remote})`}
               >
                 <ShieldAlert size={11} />
-                <span>Blocked</span>
+                <span>{t.statusBar.blocked}</span>
               </span>
             )}
 

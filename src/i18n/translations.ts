@@ -99,6 +99,7 @@ export interface Translations {
     copyAbsolutePath: string;
     loadMore: (remaining: number) => string;
     richPreview: string;
+    rootLabel: string;
   };
   editor: {
     title: string;
@@ -241,6 +242,7 @@ export interface Translations {
       expiredLabel: string;
       ticketNoReuseHint: string;
       blockedNoApproveHint: string;
+      ruleLabel: string;
       permanentBlockBadge: string;
       v1BlockBadge: string;
       teeAppendTitle: string;
@@ -390,6 +392,7 @@ export interface Translations {
       noCommandText: string;
       insertedNotice: string;
       insertedReviewNotice: string;
+      dismissNotification: string;
       deletedCountNotice: (count: number) => string;
     };
   };
@@ -401,6 +404,9 @@ export interface Translations {
     investigateBtn: string;
     details: string;
     cause: string;
+    uncertainties: string;
+    diagnosisUnavailable: (kind: string) => string;
+    watchdogDisabled: string;
     explanation: string;
     fixCommand: string;
     insertFix: string;
@@ -413,6 +419,7 @@ export interface Translations {
     shellIntegrationOffTooltip: string;
     shellIntegrationAutoTooltip: string;
     secretMaskingActiveTooltip: string;
+    blocked: string;
     gitRepoTooltip: string;
     gitModified: string;
     gitUntracked: string;
@@ -465,6 +472,8 @@ export interface Translations {
     pushSuccess: string;
     authTipTitle: string;
     authTipDesc: string;
+    commitlintValidTooltip: string;
+    commitlintRuleTooltip: string;
   };
   diffViewer: {
     title: (file: string) => string;
@@ -768,6 +777,7 @@ export const translations: Record<Language, Translations> = {
       copyAbsolutePath: 'Copy Absolute Path',
       loadMore: (remaining) => `Load more (${remaining} remaining)...`,
       richPreview: 'Rich Preview',
+      rootLabel: 'Root (/)',
     },
     editor: {
       title: 'Editor',
@@ -915,6 +925,7 @@ export const translations: Record<Language, Translations> = {
         expiredLabel: 'Expired',
         ticketNoReuseHint: 'Single-use ticket issued in Rust; cannot be reused or re-approved.',
         blockedNoApproveHint: 'AgentBlock (D-B4): Approval forbidden — no approve action available.',
+        ruleLabel: 'Rule',
         permanentBlockBadge: 'Permanent Block',
         v1BlockBadge: 'v1 Restricted',
         teeAppendTitle: 'tee Append to Existing File',
@@ -1073,6 +1084,7 @@ export const translations: Record<Language, Translations> = {
         insertedNotice: 'Inserted into active terminal input. Press Enter to execute.',
         insertedReviewNotice:
           'Inserted into terminal input for manual review before running.',
+        dismissNotification: 'Dismiss notification',
         deletedCountNotice: (count: number) => `Deleted ${count} record(s).`,
       },
     },
@@ -1084,6 +1096,9 @@ export const translations: Record<Language, Translations> = {
       investigateBtn: 'Investigate & Fix with AI',
       details: 'Details',
       cause: 'Cause:',
+      uncertainties: 'Uncertainties:',
+      diagnosisUnavailable: (kind) => `Watchdog diagnosis unavailable (${kind})`,
+      watchdogDisabled: 'Watchdog is disabled in terminal settings',
       explanation: 'Explanation:',
       fixCommand: 'Fix:',
       insertFix: 'Insert',
@@ -1096,6 +1111,7 @@ export const translations: Record<Language, Translations> = {
       shellIntegrationOffTooltip: 'Shell Integration: Off (disabled in settings / click to open)',
       shellIntegrationAutoTooltip: 'Shell Integration: Auto (waiting for session)',
       secretMaskingActiveTooltip: 'Real-time Secret Masking Active',
+      blocked: 'Blocked',
       gitRepoTooltip: 'Git repository',
       gitModified: 'modified files',
       gitUntracked: 'untracked files',
@@ -1148,6 +1164,8 @@ export const translations: Record<Language, Translations> = {
       pushSuccess: 'Push completed successfully',
       authTipTitle: 'GitHub Auth Tip',
       authTipDesc: 'Check that your SSH key (~/.ssh/id_ed25519) is configured on GitHub or run "gh auth login" in the terminal.',
+      commitlintValidTooltip: 'commitlint: Valid Conventional Commit',
+      commitlintRuleTooltip: 'commitlint rule: <type>: <subject> (lowercase, no trailing dot)',
     },
     diffViewer: {
       title: (file) => `Diff: ${file}`,
@@ -1472,6 +1490,7 @@ export const translations: Record<Language, Translations> = {
       copyAbsolutePath: 'Copy Absolute Path',
       loadMore: (remaining) => `Load more (${remaining} remaining)...`,
       richPreview: 'Rich Preview',
+      rootLabel: 'Root (/)',
     },
     editor: {
       title: 'Editor',
@@ -1619,6 +1638,7 @@ export const translations: Record<Language, Translations> = {
         expiredLabel: 'Expired',
         ticketNoReuseHint: 'Single-use ticket issued in Rust; cannot be reused or re-approved.',
         blockedNoApproveHint: 'AgentBlock (D-B4): Approval forbidden — no approve action available.',
+        ruleLabel: 'Rule',
         permanentBlockBadge: 'Permanent Block',
         v1BlockBadge: 'v1 Restricted',
         teeAppendTitle: 'tee Append to Existing File',
@@ -1777,6 +1797,7 @@ export const translations: Record<Language, Translations> = {
         insertedNotice: 'Inserted into active terminal input. Press Enter to execute.',
         insertedReviewNotice:
           'Inserted into terminal input for manual review before running.',
+        dismissNotification: 'Dismiss notification',
         deletedCountNotice: (count: number) => `Deleted ${count} record(s).`,
       },
     },
@@ -1788,6 +1809,9 @@ export const translations: Record<Language, Translations> = {
       investigateBtn: 'Analyse & Fix with AI',
       details: 'Details',
       cause: 'Cause:',
+      uncertainties: 'Uncertainties:',
+      diagnosisUnavailable: (kind) => `Watchdog diagnosis unavailable (${kind})`,
+      watchdogDisabled: 'Watchdog is disabled in terminal settings',
       explanation: 'Explanation:',
       fixCommand: 'Fix:',
       insertFix: 'Insert',
@@ -1800,6 +1824,7 @@ export const translations: Record<Language, Translations> = {
       shellIntegrationOffTooltip: 'Shell Integration: Off (disabled in settings / click to open)',
       shellIntegrationAutoTooltip: 'Shell Integration: Auto (waiting for session)',
       secretMaskingActiveTooltip: 'Real-time Secret Masking Active',
+      blocked: 'Blocked',
       gitRepoTooltip: 'Git repository',
       gitModified: 'modified files',
       gitUntracked: 'untracked files',
@@ -1852,6 +1877,8 @@ export const translations: Record<Language, Translations> = {
       pushSuccess: 'Push completed successfully',
       authTipTitle: 'GitHub Auth Tip',
       authTipDesc: 'Check that your SSH key (~/.ssh/id_ed25519) is configured on GitHub or run "gh auth login" in the terminal.',
+      commitlintValidTooltip: 'commitlint: Valid Conventional Commit',
+      commitlintRuleTooltip: 'commitlint rule: <type>: <subject> (lowercase, no trailing dot)',
     },
     diffViewer: {
       title: (file) => `Diff: ${file}`,
@@ -2176,6 +2203,7 @@ export const translations: Record<Language, Translations> = {
       copyAbsolutePath: '絶対パスをコピー',
       loadMore: (remaining) => `さらに読み込む (残り ${remaining} 件)...`,
       richPreview: 'リッチプレビュー (Rich Preview)',
+      rootLabel: 'ルート (/)',
     },
     editor: {
       title: 'Editor',
@@ -2323,6 +2351,7 @@ export const translations: Record<Language, Translations> = {
         expiredLabel: '期限切れ',
         ticketNoReuseHint: '単回チケット発行済み（Rust 側保持・再利用や再承認は不可）',
         blockedNoApproveHint: 'AgentBlock (D-B4): 承認対象外のため承認ボタンは表示されません。',
+        ruleLabel: 'ルール',
         permanentBlockBadge: '恒久禁止',
         v1BlockBadge: 'v1 制限',
         teeAppendTitle: '既存ファイルへの tee 追記',
@@ -2481,6 +2510,7 @@ export const translations: Record<Language, Translations> = {
         insertedNotice: 'アクティブペインの入力欄へ挿入しました（実行するには Enter を押してください）。',
         insertedReviewNotice:
           '入力欄へ挿入しました。内容を確認してから Enter で実行してください。',
+        dismissNotification: '通知を閉じる',
         deletedCountNotice: (count: number) => `${count} 件の履歴を削除しました。`,
       },
     },
@@ -2492,6 +2522,9 @@ export const translations: Record<Language, Translations> = {
       investigateBtn: 'AIで原因を調査 & 修正',
       details: '詳細',
       cause: '原因:',
+      uncertainties: '不確実点:',
+      diagnosisUnavailable: (kind) => `Watchdog 診断を利用できません (${kind})`,
+      watchdogDisabled: 'ターミナル設定で Watchdog が無効化されています',
       explanation: '解説:',
       fixCommand: '修正:',
       insertFix: '挿入',
@@ -2504,6 +2537,7 @@ export const translations: Record<Language, Translations> = {
       shellIntegrationOffTooltip: 'Shell Integration: Off (設定で無効化中 / クリックで設定)',
       shellIntegrationAutoTooltip: 'Shell Integration: Auto (セッション待機中)',
       secretMaskingActiveTooltip: 'リアルタイム機密情報マスク有効 (Secret Masking Active)',
+      blocked: 'ブロック済み',
       gitRepoTooltip: 'Git リポジトリ',
       gitModified: '個の変更ファイル',
       gitUntracked: '個の未追跡ファイル',
@@ -2556,6 +2590,8 @@ export const translations: Record<Language, Translations> = {
       pushSuccess: 'Pushが正常に完了しました',
       authTipTitle: 'GitHub認証のヒント',
       authTipDesc: 'SSH秘密鍵 (~/.ssh/id_ed25519) がGitHubアカウントに登録されているか、またはターミナルで「gh auth login」を実行して認証されているか確認してください。',
+      commitlintValidTooltip: 'commitlint: 有効な Conventional Commit です',
+      commitlintRuleTooltip: 'commitlint 規則: <type>: <subject> (小文字・末尾ピリオドなし)',
     },
     diffViewer: {
       title: (file) => `差分: ${file}`,

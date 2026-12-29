@@ -811,7 +811,7 @@ export const FileTreeSidebar: React.FC<FileTreeSidebarProps> = ({
             setRootPath('/');
             setExpandedPaths(new Set(['/']));
           }}
-          title="Root (/)"
+          title={t.fileTree.rootLabel}
         >
           /
         </button>

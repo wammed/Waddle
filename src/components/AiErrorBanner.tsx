@@ -113,7 +113,11 @@ export const AiErrorBanner: React.FC<AiErrorBannerProps> = ({
   const hasDiagnosisOutput = Boolean(result || unexpectedError);
 
   const failureDetails = failure
-    ? formatWatchdogFailureDetails(failure, t.errorBanner.checkConnection)
+    ? formatWatchdogFailureDetails(
+        failure,
+        t.errorBanner.checkConnection,
+        t.errorBanner.diagnosisUnavailable
+      )
     : unexpectedError
       ? {
           summary: t.errorBanner.analysisFailed,
@@ -258,7 +262,7 @@ export const AiErrorBanner: React.FC<AiErrorBannerProps> = ({
 
               {report.uncertainties.length > 0 && (
                 <div style={{ color: '#fbbf24', fontSize: '12px', lineHeight: 1.5 }}>
-                  <strong>Uncertainties:</strong> {report.uncertainties.join(' / ')}
+                  <strong>{t.errorBanner.uncertainties}</strong> {report.uncertainties.join(' / ')}
                 </div>
               )}
 

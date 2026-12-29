@@ -115,11 +115,13 @@ export async function processTerminalEventForWatchdog(
  */
 export function formatWatchdogFailureDetails(
   failure: WatchdogDiagnosisFailure,
-  fallbackExplanation: string
+  fallbackExplanation: string,
+  formatSummary: (kindLabel: string) => string = (kindLabel) =>
+    `Watchdog diagnosis unavailable (${kindLabel})`
 ): { summary: string; cause: string; explanation: string } {
   const kindLabel = failure.kind.replace(/_/g, ' ');
   return {
-    summary: `Watchdog diagnosis unavailable (${kindLabel})`,
+    summary: formatSummary(kindLabel),
     cause: failure.message,
     explanation: fallbackExplanation,
   };
@@ -133,6 +135,7 @@ export async function runExplicitWatchdogDiagnosis(params: {
   cwd?: string;
   shell?: string;
   userNote?: string;
+  disabledMessage?: string;
   runFn: (args: {
     clusterId?: string | null;
     record?: ExecutionRecord | null;
@@ -150,7 +153,7 @@ export async function runExplicitWatchdogDiagnosis(params: {
         request_id: '',
         cluster_id: params.clusterId ?? '',
         kind: 'invalid_request',
-        message: 'Watchdog is disabled in terminal settings',
+        message: params.disabledMessage ?? 'Watchdog is disabled in terminal settings',
         claims_server_stopped: false,
         server_stopped_claim_permitted: false,
       },

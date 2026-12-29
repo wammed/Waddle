@@ -733,6 +733,7 @@ pub async fn start_wired_run_with_cancel(
     input.allow_file_creation = handles.norm_ctx.allow_file_creation;
     input.allow_tee = handles.norm_ctx.allow_tee;
     input.home_dir = handles.norm_ctx.home_dir.clone();
+    input.locale = handles.norm_ctx.locale;
     let fallback_cwd = input.cwd.clone();
 
     let delegation_res = run_delegation(driver, Some(&recorder), config, input).await;
@@ -1031,6 +1032,7 @@ pub async fn resume_wired_run_after_approvals_with_cancel(
                 step_input.allow_file_creation = handles.norm_ctx.allow_file_creation;
                 step_input.allow_tee = handles.norm_ctx.allow_tee;
                 step_input.home_dir = handles.norm_ctx.home_dir.clone();
+                step_input.locale = handles.norm_ctx.locale;
 
                 let del_res = run_delegation(driver, Some(&recorder), config, step_input).await;
                 let step_recorded = recorder.take_recorded();
@@ -1680,6 +1682,7 @@ mod tests {
             allow_file_creation: false,
             allow_tee: false,
             home_dir: None,
+            locale: crate::messages::Locale::En,
         }
     }
 

@@ -104,6 +104,7 @@ pub struct DelegationRunContext {
     pub allow_file_creation: bool,
     pub allow_tee: bool,
     pub home_dir: Option<std::path::PathBuf>,
+    pub locale: crate::messages::Locale,
 }
 
 /// Output produced by a `DelegationDriver` for a single Investigation / Analysis / Review step.
@@ -187,6 +188,7 @@ impl<'a> DelegationDriver for AiBackendDelegationDriver<'a> {
             inv_input.allow_file_creation = ctx.allow_file_creation;
             inv_input.allow_tee = ctx.allow_tee;
             inv_input.home_dir = ctx.home_dir.clone();
+            inv_input.locale = ctx.locale;
 
             run_investigation(
                 self.backend,
@@ -300,6 +302,7 @@ impl<'a> DelegationDriver for AiBackendDelegationDriver<'a> {
             planner_input.revision = next_revision;
             planner_input.allow_file_creation = ctx.allow_file_creation;
             planner_input.allow_tee = ctx.allow_tee;
+            planner_input.locale = ctx.locale;
 
             let res =
                 create_task_plan(self.backend, self.registry, self.routing, &planner_input).await?;
@@ -364,6 +367,7 @@ pub struct DelegationInput {
     pub allow_file_creation: bool,
     pub allow_tee: bool,
     pub home_dir: Option<std::path::PathBuf>,
+    pub locale: crate::messages::Locale,
 }
 
 /// Executes Step 4.6 Subagent Delegation and §7.3 bounded Autopilot loop:
@@ -447,6 +451,7 @@ pub async fn run_delegation(
         allow_file_creation: input.allow_file_creation,
         allow_tee: input.allow_tee,
         home_dir: input.home_dir,
+        locale: input.locale,
     };
 
     let mut plan_revisions: Vec<TaskPlan> = Vec::new();
@@ -498,7 +503,8 @@ pub async fn run_delegation(
                     false,
                 )
                 .with_file_write_policy(ctx.allow_file_creation, ctx.allow_tee)
-                .with_home_dir(ctx.home_dir.clone());
+                .with_home_dir(ctx.home_dir.clone())
+                .with_locale(ctx.locale);
             if let Some((gate_status, stop_reason, blocking_msg)) =
                 check_step_policy_gate(&step_snapshot, &gate_ctx)
             {

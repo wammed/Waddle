@@ -165,6 +165,19 @@ impl AgentPolicyEvaluation {
 pub struct CommandPolicy;
 
 impl CommandPolicy {
+    /// Evaluates an input command or data buffer according to the 3-tier security policy
+    /// using the requested locale strictly for the returned human-readable `reason`.
+    pub fn evaluate_for_locale(
+        cmd: &str,
+        locale: crate::messages::Locale,
+    ) -> CommandPolicyEvaluation {
+        let mut eval = Self::evaluate(cmd);
+        if locale != crate::messages::Locale::En {
+            eval.reason = crate::policy_messages::localize_policy_reason(&eval.reason, locale);
+        }
+        eval
+    }
+
     /// Evaluates an input command or data buffer according to the 3-tier security policy.
     pub fn evaluate(cmd: &str) -> CommandPolicyEvaluation {
         let trimmed = cmd.trim();
@@ -732,24 +745,56 @@ impl CommandPolicy {
         ctx: &AgentNormalizationContext<'_>,
         stdin_source: StdinSource,
     ) -> AgentPolicyEvaluation {
+        let (mut eval, already_localized_targets) =
+            Self::evaluate_execution_policy_canonical(cmd, ctx, stdin_source);
+        if ctx.locale != crate::messages::Locale::En {
+            if !already_localized_targets {
+                eval.reason =
+                    crate::policy_messages::localize_policy_reason(&eval.reason, ctx.locale);
+            }
+            if let Some(hint) = eval.decompose_hint.take() {
+                eval.decompose_hint = Some(crate::policy_messages::localize_decompose_hint(
+                    &hint, ctx.locale,
+                ));
+            }
+            if let Some(cls) = eval.block_classification.as_mut() {
+                cls.summary =
+                    crate::policy_messages::localize_policy_reason(&cls.summary, ctx.locale);
+            }
+        }
+        eval
+    }
+
+    fn evaluate_execution_policy_canonical(
+        cmd: &str,
+        ctx: &AgentNormalizationContext<'_>,
+        stdin_source: StdinSource,
+    ) -> (AgentPolicyEvaluation, bool) {
         const AGENT_CMD_MAX_LEN: usize = 4096;
 
         if cmd.bytes().any(|b| b < 0x20 || b == 0x7f) {
-            return agent_block(
-                "Control characters, newlines, or tabs are forbidden in Agent commands",
-                "control_char",
+            return (
+                agent_block(
+                    "Control characters, newlines, or tabs are forbidden in Agent commands",
+                    "control_char",
+                ),
+                false,
             );
         }
         if cmd.len() > AGENT_CMD_MAX_LEN {
-            return agent_block("Agent command exceeds maximum allowed length", "max_length");
+            return (
+                agent_block("Agent command exceeds maximum allowed length", "max_length"),
+                false,
+            );
         }
 
         let trimmed = cmd.trim();
         if trimmed.is_empty() {
-            return agent_review("Empty command", None, None);
+            return (agent_review("Empty command", None, None), false);
         }
 
         // 1. Existing CommandPolicy floor: Block always stays AgentBlock
+        // Always classify on canonical English reason so block_policy remains locale-invariant.
         let base_eval = Self::evaluate(trimmed);
         if base_eval.action == PolicyAction::Block {
             let pat = base_eval
@@ -757,20 +802,23 @@ impl CommandPolicy {
                 .clone()
                 .unwrap_or_else(|| "permanent_destructive".to_string());
             let classification = classify_block_pattern(&pat, &base_eval.reason);
-            return AgentPolicyEvaluation {
-                action: AgentPolicyAction::AgentBlock,
-                reason: base_eval.reason,
-                matched_pattern: base_eval.matched_pattern,
-                parsed_argv: None,
-                decompose_hint: None,
-                normalized_command: None,
-                normalized_executable: None,
-                workspace_anchor: None,
-                cwd_anchor: None,
-                verified_paths: Vec::new(),
-                block_classification: Some(classification),
-                file_write_targets: Vec::new(),
-            };
+            return (
+                AgentPolicyEvaluation {
+                    action: AgentPolicyAction::AgentBlock,
+                    reason: base_eval.reason,
+                    matched_pattern: base_eval.matched_pattern,
+                    parsed_argv: None,
+                    decompose_hint: None,
+                    normalized_command: None,
+                    normalized_executable: None,
+                    workspace_anchor: None,
+                    cwd_anchor: None,
+                    verified_paths: Vec::new(),
+                    block_classification: Some(classification),
+                    file_write_targets: Vec::new(),
+                },
+                false,
+            );
         }
 
         // 2. Scan syntax for command/process substitution, redirections, and metacharacters
@@ -782,12 +830,12 @@ impl CommandPolicy {
                     relaxed_targets.extend(redir_targets);
                     (s, Some(stripped))
                 }
-                Err(block_eval) => return *block_eval,
+                Err(block_eval) => return (*block_eval, false),
             }
         } else {
             match scan_agent_syntax(trimmed) {
                 Ok(s) => (s, None),
-                Err(block_eval) => return *block_eval,
+                Err(block_eval) => return (*block_eval, false),
             }
         };
 
@@ -798,7 +846,7 @@ impl CommandPolicy {
             .map(split_agent_segments)
             .unwrap_or_else(|| segments.clone());
         if let Some((reason, pat)) = detect_piped_blocked_execution(trimmed, &segments) {
-            return agent_block(&reason, pat);
+            return (agent_block(&reason, pat), false);
         }
         for (raw_seg, check_seg) in segments.iter().zip(check_segments.iter()) {
             let loose_tokens = extract_loose_tokens(raw_seg);
@@ -806,7 +854,7 @@ impl CommandPolicy {
                 check_lexical_d_p0_08_block_targets(loose_tokens.iter().map(String::as_str))
             {
                 let (_, reason, pattern) = path_block.into_action_reason_pattern();
-                return agent_block(&reason, pattern);
+                return (agent_block(&reason, pattern), false);
             }
             if ctx.allow_file_creation || ctx.allow_tee {
                 match check_segment_agent_block_with_policy(check_seg, ctx) {
@@ -814,16 +862,16 @@ impl CommandPolicy {
                         relaxed_targets.extend(seg_targets);
                         saw_tee_relax |= seg_saw_tee;
                     }
-                    Err(block_eval) => return *block_eval,
+                    Err(block_eval) => return (*block_eval, false),
                 }
             } else if let Some(block_eval) = check_segment_agent_block(check_seg) {
-                return block_eval;
+                return (block_eval, false);
             }
         }
         if let Some(raw_cwd) = ctx.cwd {
             if let Err(err) = check_cwd_lexical_boundary(raw_cwd, ctx.workspace_root) {
                 if err.is_block() {
-                    return path_error_to_agent_eval(err);
+                    return (path_error_to_agent_eval(err), false);
                 }
             }
         }
@@ -833,7 +881,7 @@ impl CommandPolicy {
         if !relaxed_targets.is_empty() {
             if base_eval.action == PolicyAction::Review {
                 if let Some(block_eval) = check_d_p0_08_block_on_loose_args(trimmed, ctx) {
-                    return block_eval;
+                    return (block_eval, false);
                 }
             }
             let has_overwrite = relaxed_targets.iter().any(|t| t.is_tee_overwrite);
@@ -849,81 +897,97 @@ impl CommandPolicy {
             };
             let details: Vec<String> = relaxed_targets
                 .iter()
-                .map(RelaxedFileWriteTarget::format_reason_ja)
+                .map(|t| t.format_reason_for_locale(ctx.locale))
                 .collect();
             let reason = if base_eval.action == PolicyAction::Review {
-                format!("{} / {}", details.join("; "), base_eval.reason)
+                format!(
+                    "{} / {}",
+                    details.join("; "),
+                    crate::policy_messages::localize_policy_reason(&base_eval.reason, ctx.locale)
+                )
             } else {
                 details.join("; ")
             };
-            return AgentPolicyEvaluation {
-                action: AgentPolicyAction::AgentReview,
-                reason,
-                matched_pattern: Some(matched_pattern.to_string()),
-                parsed_argv: None,
-                decompose_hint: None,
-                normalized_command: None,
-                normalized_executable: None,
-                workspace_anchor: None,
-                cwd_anchor: None,
-                verified_paths: Vec::new(),
-                block_classification: None,
-                file_write_targets: relaxed_targets,
-            };
+            return (
+                AgentPolicyEvaluation {
+                    action: AgentPolicyAction::AgentReview,
+                    reason,
+                    matched_pattern: Some(matched_pattern.to_string()),
+                    parsed_argv: None,
+                    decompose_hint: None,
+                    normalized_command: None,
+                    normalized_executable: None,
+                    workspace_anchor: None,
+                    cwd_anchor: None,
+                    verified_paths: Vec::new(),
+                    block_classification: None,
+                    file_write_targets: relaxed_targets,
+                },
+                true,
+            );
         }
 
         // 4. Non-mutating shell metacharacters (pipes / chains): Review with decompose hint
         if scan.has_metachar || segments.len() > 1 {
-            return agent_review(
-                "Shell metacharacters or compound operators require decomposition or approval",
-                Some("shell_metachar"),
-                Some(
-                    "Split compound or piped commands into individual read-only simple commands to qualify for AgentSafe.",
+            return (
+                agent_review(
+                    "Shell metacharacters or compound operators require decomposition or approval",
+                    Some("shell_metachar"),
+                    Some(
+                        "Split compound or piped commands into individual read-only simple commands to qualify for AgentSafe.",
+                    ),
                 ),
+                false,
             );
         }
 
         // 5. Existing CommandPolicy::Review acts as a strict lower bound
         if base_eval.action == PolicyAction::Review {
             if let Some(block_eval) = check_d_p0_08_block_on_loose_args(trimmed, ctx) {
-                return block_eval;
+                return (block_eval, false);
             }
-            return AgentPolicyEvaluation {
-                action: AgentPolicyAction::AgentReview,
-                reason: base_eval.reason,
-                matched_pattern: base_eval.matched_pattern,
-                parsed_argv: None,
-                decompose_hint: None,
-                normalized_command: None,
-                normalized_executable: None,
-                workspace_anchor: None,
-                cwd_anchor: None,
-                verified_paths: Vec::new(),
-                block_classification: None,
-                file_write_targets: Vec::new(),
-            };
+            return (
+                AgentPolicyEvaluation {
+                    action: AgentPolicyAction::AgentReview,
+                    reason: base_eval.reason,
+                    matched_pattern: base_eval.matched_pattern,
+                    parsed_argv: None,
+                    decompose_hint: None,
+                    normalized_command: None,
+                    normalized_executable: None,
+                    workspace_anchor: None,
+                    cwd_anchor: None,
+                    verified_paths: Vec::new(),
+                    block_classification: None,
+                    file_write_targets: Vec::new(),
+                },
+                false,
+            );
         }
 
         // 6. Strict D-P0-06 simple-command grammar (3-shell argv equivalence guarantee)
         let argv = match parse_strict_agent_argv(trimmed) {
             Ok(tokens) if !tokens.is_empty() => tokens,
-            Ok(_) => return agent_review("Empty command", None, None),
+            Ok(_) => return (agent_review("Empty command", None, None), false),
             Err(reason) => {
                 if let Some(block_eval) = check_d_p0_08_block_on_loose_args(trimmed, ctx) {
-                    return block_eval;
+                    return (block_eval, false);
                 }
-                return agent_review(&reason, Some("strict_grammar"), None);
+                return (agent_review(&reason, Some("strict_grammar"), None), false);
             }
         };
         let raw_first_token = trimmed.split(' ').next().unwrap_or("");
         if raw_first_token != argv[0] {
             if let Some(block_eval) = check_d_p0_08_block_on_args(&argv[1..], ctx) {
-                return block_eval;
+                return (block_eval, false);
             }
-            return agent_review(
-                "Quoted executable token is excluded from AgentSafe (D-P0-06)",
-                Some("quoted_exec"),
-                None,
+            return (
+                agent_review(
+                    "Quoted executable token is excluded from AgentSafe (D-P0-06)",
+                    Some("quoted_exec"),
+                    None,
+                ),
+                false,
             );
         }
 
@@ -936,10 +1000,10 @@ impl CommandPolicy {
             Ok(exec) => exec,
             Err(err) => {
                 if let Some(block_eval) = check_d_p0_08_block_on_args(&argv[1..], ctx) {
-                    return block_eval;
+                    return (block_eval, false);
                 }
                 let (reason, pat) = err.into_reason_and_pattern();
-                return agent_review(&reason, Some(pat), None);
+                return (agent_review(&reason, Some(pat), None), false);
             }
         };
 
@@ -950,25 +1014,31 @@ impl CommandPolicy {
             stdin_source,
         ) {
             if let Some(block_eval) = check_d_p0_08_block_on_args(&argv[1..], ctx) {
-                return block_eval;
+                return (block_eval, false);
             }
-            return agent_review(&reason, Some(pat), None);
+            return (agent_review(&reason, Some(pat), None), false);
         }
 
         // 9. Workspace & CWD boundary verification + component-wise openat + O_NOFOLLOW (D-P0-08 / Step 6.4)
         let boundary = evaluate_workspace_boundary(&argv[1..], ctx);
         match boundary.decision {
             BoundaryDecision::AgentBlock => {
-                return agent_block(
-                    &boundary.reason,
-                    boundary
-                        .matched_pattern
-                        .as_deref()
-                        .unwrap_or("virtual_fs_target"),
+                return (
+                    agent_block(
+                        &boundary.reason,
+                        boundary
+                            .matched_pattern
+                            .as_deref()
+                            .unwrap_or("virtual_fs_target"),
+                    ),
+                    false,
                 );
             }
             BoundaryDecision::AgentReview => {
-                return agent_review(&boundary.reason, boundary.matched_pattern.as_deref(), None);
+                return (
+                    agent_review(&boundary.reason, boundary.matched_pattern.as_deref(), None),
+                    false,
+                );
             }
             BoundaryDecision::Allowed => {}
         }
@@ -983,7 +1053,7 @@ impl CommandPolicy {
             if let Some(anchor) = active_anchor.as_ref() {
                 match verify_git_repo_isolation(anchor) {
                     Ok(git_cfg_record) => verified_paths.push(git_cfg_record),
-                    Err((reason, pat)) => return agent_review(&reason, Some(pat), None),
+                    Err((reason, pat)) => return (agent_review(&reason, Some(pat), None), false),
                 }
             }
         }
@@ -992,24 +1062,27 @@ impl CommandPolicy {
         let mut normalized_argv = argv;
         normalized_argv[0] = norm_exec.resolved_path.to_string_lossy().to_string();
 
-        AgentPolicyEvaluation {
-            action: AgentPolicyAction::AgentSafe,
-            reason: format!(
-                "Verified read-only simple command '{}' -> '{}' within AgentSafe grammar",
-                norm_exec.command_name,
-                norm_exec.resolved_path.display()
-            ),
-            matched_pattern: None,
-            parsed_argv: Some(normalized_argv),
-            decompose_hint: None,
-            normalized_command: Some(normalized_command),
-            normalized_executable: Some(norm_exec),
-            workspace_anchor: active_anchor,
-            cwd_anchor: active_cwd_anchor,
-            verified_paths,
-            block_classification: None,
-            file_write_targets: Vec::new(),
-        }
+        (
+            AgentPolicyEvaluation {
+                action: AgentPolicyAction::AgentSafe,
+                reason: format!(
+                    "Verified read-only simple command '{}' -> '{}' within AgentSafe grammar",
+                    norm_exec.command_name,
+                    norm_exec.resolved_path.display()
+                ),
+                matched_pattern: None,
+                parsed_argv: Some(normalized_argv),
+                decompose_hint: None,
+                normalized_command: Some(normalized_command),
+                normalized_executable: Some(norm_exec),
+                workspace_anchor: active_anchor,
+                cwd_anchor: active_cwd_anchor,
+                verified_paths,
+                block_classification: None,
+                file_write_targets: Vec::new(),
+            },
+            false,
+        )
     }
 
     /// Re-evaluates a previously checked command against pinned executable, PATH, workspace anchor,
@@ -3329,13 +3402,25 @@ impl CommandPolicy {
         ctx: &AgentNormalizationContext<'_>,
     ) -> Result<PipelinePolicyEvaluation, String> {
         if segments.is_empty() {
-            return Err("Pipeline must contain at least one segment".to_string());
+            return Err(crate::messages::pick(
+                ctx.locale,
+                "Pipeline must contain at least one segment",
+                "パイプラインには少なくとも 1 つのセグメントが必要です",
+            )
+            .to_string());
         }
         let mut trimmed_segments = Vec::with_capacity(segments.len());
         for (idx, raw) in segments.iter().enumerate() {
             let trimmed = raw.trim();
             if trimmed.is_empty() {
-                return Err(format!("Pipeline segment #{} must not be empty", idx + 1));
+                return Err(match ctx.locale {
+                    crate::messages::Locale::En => {
+                        format!("Pipeline segment #{} must not be empty", idx + 1)
+                    }
+                    crate::messages::Locale::Ja => {
+                        format!("パイプラインセグメント #{} は空にできません", idx + 1)
+                    }
+                });
             }
             trimmed_segments.push(trimmed.to_string());
         }
@@ -3374,10 +3459,22 @@ impl CommandPolicy {
                 ));
             }
             if eval.action == AgentPolicyAction::AgentReview {
-                review_reasons.push(format!("segment #{}: {}", idx + 1, eval.reason));
+                review_reasons.push(match ctx.locale {
+                    crate::messages::Locale::En => format!("segment #{}: {}", idx + 1, eval.reason),
+                    crate::messages::Locale::Ja => {
+                        format!("セグメント #{}: {}", idx + 1, eval.reason)
+                    }
+                });
             }
             if let Err(reason) = inspect_pipeline_segment_operators(seg) {
-                composition_failures.push(format!("segment #{}: {}", idx + 1, reason));
+                let loc_reason =
+                    crate::policy_messages::localize_policy_reason(&reason, ctx.locale);
+                composition_failures.push(match ctx.locale {
+                    crate::messages::Locale::En => format!("segment #{}: {}", idx + 1, loc_reason),
+                    crate::messages::Locale::Ja => {
+                        format!("セグメント #{}: {}", idx + 1, loc_reason)
+                    }
+                });
             }
             normalized_segments.push(
                 eval.normalized_command
@@ -3413,7 +3510,16 @@ impl CommandPolicy {
             let seg_reason = &segment_evals[idx].reason;
             return Ok(PipelinePolicyEvaluation {
                 action: AgentPolicyAction::AgentBlock,
-                reason: format!("Pipeline segment #{} is blocked: {}", idx + 1, seg_reason),
+                reason: match ctx.locale {
+                    crate::messages::Locale::En => {
+                        format!("Pipeline segment #{} is blocked: {}", idx + 1, seg_reason)
+                    }
+                    crate::messages::Locale::Ja => format!(
+                        "パイプラインセグメント #{} がブロックされました: {}",
+                        idx + 1,
+                        seg_reason
+                    ),
+                },
                 matched_pattern,
                 composed_command,
                 segments: segment_evals,
@@ -3437,8 +3543,12 @@ impl CommandPolicy {
             != Some(trimmed_segments.as_slice())
         {
             composition_failures.push(
-                "composed pipeline does not match a linear sequence of single '|' pipes"
-                    .to_string(),
+                crate::messages::pick(
+                    ctx.locale,
+                    "composed pipeline does not match a linear sequence of single '|' pipes",
+                    "合成パイプラインが単一 '|' パイプの線形連結と一致しません",
+                )
+                .to_string(),
             );
         }
 
@@ -3449,15 +3559,27 @@ impl CommandPolicy {
             && file_write_targets.is_empty()
         {
             let reason = if trimmed_segments.len() == 1 {
-                format!(
-                    "Single pipeline segment passed AgentSafe: {}",
-                    segment_evals[0].reason
-                )
+                match ctx.locale {
+                    crate::messages::Locale::En => format!(
+                        "Single pipeline segment passed AgentSafe: {}",
+                        segment_evals[0].reason
+                    ),
+                    crate::messages::Locale::Ja => format!(
+                        "単一パイプラインセグメントが AgentSafe を通過しました: {}",
+                        segment_evals[0].reason
+                    ),
+                }
             } else {
-                format!(
-                    "All {} pipeline segments passed AgentSafe with linear single-pipe stdout->stdin composition",
-                    trimmed_segments.len()
-                )
+                match ctx.locale {
+                    crate::messages::Locale::En => format!(
+                        "All {} pipeline segments passed AgentSafe with linear single-pipe stdout->stdin composition",
+                        trimmed_segments.len()
+                    ),
+                    crate::messages::Locale::Ja => format!(
+                        "全 {} 個のパイプラインセグメントが線形単一パイプ (stdout->stdin) として AgentSafe を通過しました",
+                        trimmed_segments.len()
+                    ),
+                }
             };
             let normalized_composed_command = normalized_segments.join(" | ");
             let policy_decision = PolicyDecision {
@@ -3485,7 +3607,14 @@ impl CommandPolicy {
         let mut details = Vec::new();
         details.extend(composition_failures);
         details.extend(review_reasons);
-        let reason = format!("Pipeline requires approval ({})", details.join("; "));
+        let reason = match ctx.locale {
+            crate::messages::Locale::En => {
+                format!("Pipeline requires approval ({})", details.join("; "))
+            }
+            crate::messages::Locale::Ja => {
+                format!("パイプラインの承認が必要です ({})", details.join("; "))
+            }
+        };
         let matched_pattern = if !file_write_targets.is_empty() {
             composed_eval
                 .matched_pattern
@@ -4938,12 +5067,19 @@ mod tests {
             tee_app.matched_pattern.as_deref(),
             Some("tee_append_allowed_by_setting")
         );
-        assert!(tee_app.reason.contains("追記"));
+        assert!(tee_app.reason.contains("append"));
         assert!(tee_app.reason.contains("12 bytes"));
         assert_eq!(
             tee_app.file_write_targets[0].kind,
             RelaxedFileWriteKind::TeeAppendExisting { size_bytes: 12 }
         );
+
+        let tee_app_ja = CommandPolicy::evaluate_for_agent_with_context(
+            "tee -a existing.txt",
+            &ctx_tee.clone().with_locale(crate::messages::Locale::Ja),
+        );
+        assert!(tee_app_ja.reason.contains("追記"));
+        assert!(tee_app_ja.reason.contains("12 bytes"));
 
         let tee_ov = CommandPolicy::evaluate_for_agent_with_context("tee existing.txt", &ctx_tee);
         assert_eq!(tee_ov.action, AgentPolicyAction::AgentReview);
@@ -4951,8 +5087,14 @@ mod tests {
             tee_ov.matched_pattern.as_deref(),
             Some("tee_overwrite_allowed_by_setting")
         );
-        assert!(tee_ov.reason.contains("上書き"));
+        assert!(tee_ov.reason.contains("overwrite"));
         assert!(tee_ov.file_write_targets[0].is_tee_overwrite);
+
+        let tee_ov_ja = CommandPolicy::evaluate_for_agent_with_context(
+            "tee existing.txt",
+            &ctx_tee.clone().with_locale(crate::messages::Locale::Ja),
+        );
+        assert!(tee_ov_ja.reason.contains("上書き"));
 
         // Wrapper recursion still works for tee
         let env_tee =
@@ -5156,5 +5298,71 @@ mod tests {
         assert_eq!(strict_ls.matched_pattern.as_deref(), Some("strict_grammar"));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_policy_reasons_localized_and_classification_invariant() {
+        use crate::messages::Locale;
+
+        let ctx_en = AgentNormalizationContext::from_workspace_path_opt(None, false);
+        let ctx_ja = ctx_en.clone().with_locale(Locale::Ja);
+
+        // 1. Outside AgentSafe allowlist (D-A2)
+        let cargo_en = CommandPolicy::evaluate_execution_policy("cargo check", &ctx_en);
+        let cargo_ja = CommandPolicy::evaluate_execution_policy("cargo check", &ctx_ja);
+        assert_eq!(cargo_en.action, AgentPolicyAction::AgentReview);
+        assert_eq!(cargo_ja.action, AgentPolicyAction::AgentReview);
+        assert_eq!(cargo_en.matched_pattern, cargo_ja.matched_pattern);
+        assert!(cargo_en
+            .reason
+            .contains("outside the AgentSafe read-only allowlist (D-A2)"));
+        assert!(cargo_ja.reason.contains("'cargo'"));
+        assert!(cargo_ja.reason.contains("(D-A2)"));
+        assert!(cargo_ja.reason.contains("許可リスト外"));
+
+        // 2. Permanent destructive block classification invariance under Locale::Ja
+        let rm_en = CommandPolicy::evaluate_execution_policy("rm -rf /", &ctx_en);
+        let rm_ja = CommandPolicy::evaluate_execution_policy("rm -rf /", &ctx_ja);
+        assert_eq!(rm_en.action, AgentPolicyAction::AgentBlock);
+        assert_eq!(rm_ja.action, AgentPolicyAction::AgentBlock);
+        let cls_en = rm_en.block_classification.as_ref().unwrap();
+        let cls_ja = rm_ja.block_classification.as_ref().unwrap();
+        assert_eq!(cls_en.category, cls_ja.category);
+        assert_eq!(cls_en.permanent, cls_ja.permanent);
+        assert_eq!(cls_en.rule_id, cls_ja.rule_id);
+        assert_eq!(cls_en.policy_ref, cls_ja.policy_ref);
+        assert!(rm_ja.reason.contains("取り返しのつかない破壊的操作"));
+        assert!(cls_ja.summary.contains("取り返しのつかない破壊的操作"));
+
+        // 3. Stdin-requiring filter command (D-A2 / argv schema)
+        let cat_en = CommandPolicy::evaluate_execution_policy("cat", &ctx_en);
+        let cat_ja = CommandPolicy::evaluate_execution_policy("cat", &ctx_ja);
+        assert_eq!(cat_en.action, AgentPolicyAction::AgentReview);
+        assert_eq!(cat_ja.action, AgentPolicyAction::AgentReview);
+        assert!(cat_en.reason.contains("requires explicit operand"));
+        assert!(cat_ja.reason.contains("'cat'"));
+        assert!(cat_ja.reason.contains("オペランド"));
+
+        // 4. Lightweight evaluate_for_locale (History / PTY guard)
+        let lw_en = CommandPolicy::evaluate_for_locale("sudo ls", Locale::En);
+        let lw_ja = CommandPolicy::evaluate_for_locale("sudo ls", Locale::Ja);
+        assert_eq!(lw_en.action, PolicyAction::Review);
+        assert_eq!(lw_ja.action, PolicyAction::Review);
+        assert!(lw_en.reason.contains("Privilege elevation required"));
+        assert!(lw_ja.reason.contains("権限昇格が必要です"));
+        assert!(lw_ja.reason.contains("'sudo'"));
+
+        // 5. Pipeline evaluation in Japanese
+        let pipe_ja = CommandPolicy::evaluate_pipeline_policy(
+            &["ls".to_string(), "tee out.txt".to_string()],
+            &ctx_ja,
+        )
+        .unwrap();
+        assert_eq!(pipe_ja.action, AgentPolicyAction::AgentBlock);
+        assert!(pipe_ja.reason.contains("'tee'"));
+        assert!(pipe_ja.reason.contains("(D-B4)"));
+        assert!(pipe_ja.reason.contains("禁止"));
+        assert!(pipe_ja.segments[1].reason.contains("'tee'"));
+        assert!(pipe_ja.segments[1].reason.contains("禁止"));
     }
 }

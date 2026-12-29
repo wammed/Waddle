@@ -429,6 +429,7 @@ impl ApprovalRequest {
             allow_tee: ctx.allow_tee,
             home_dir: ctx.home_dir.clone(),
             same_run_created_paths: ctx.same_run_created_paths.clone(),
+            locale: ctx.locale,
         };
 
         let boundary_verdict = evaluate_workspace_boundary(&[], &boundary_ctx);
@@ -450,6 +451,7 @@ impl ApprovalRequest {
             allow_tee: ctx.allow_tee,
             home_dir: ctx.home_dir.clone(),
             same_run_created_paths: ctx.same_run_created_paths.clone(),
+            locale: ctx.locale,
         };
 
         let evaluation =
@@ -804,14 +806,27 @@ impl ApprovalRequest {
         let policy_reason = if !self.evaluation.file_write_targets.is_empty()
             && matches!(
                 self.evaluation.matched_pattern.as_deref(),
-                Some("file_creation_allowed_by_setting") | Some("tee_allowed_by_setting")
+                Some("file_creation_allowed_by_setting")
+                    | Some("tee_allowed_by_setting")
+                    | Some("tee_append_allowed_by_setting")
+                    | Some("tee_overwrite_allowed_by_setting")
             ) {
-            self.evaluation
+            let formatted = self
+                .evaluation
                 .file_write_targets
                 .iter()
                 .map(|t| t.format_reason_for_locale(locale))
                 .collect::<Vec<_>>()
-                .join("; ")
+                .join("; ");
+            if let Some((_, suffix)) = self.evaluation.reason.split_once(" / ") {
+                format!(
+                    "{} / {}",
+                    formatted,
+                    crate::policy_messages::localize_policy_reason(suffix, locale)
+                )
+            } else {
+                formatted
+            }
         } else {
             self.evaluation.reason.clone()
         };
@@ -1070,6 +1085,7 @@ fn verify_live_policy_and_toctou_anchors(
         allow_tee: ctx.allow_tee,
         home_dir: ctx.home_dir.clone(),
         same_run_created_paths: ctx.same_run_created_paths.clone(),
+        locale: ctx.locale,
     };
     let live_eval = CommandPolicy::evaluate_for_agent_with_context(raw_command, &eval_ctx);
     if live_eval.action == AgentPolicyAction::AgentBlock {
@@ -4849,6 +4865,76 @@ mod tests {
                 .label_for_locale(crate::messages::Locale::Ja)
                 .contains("v1 禁止")
         );
+
+        // Verify tee_append_allowed_by_setting / tee_overwrite_allowed_by_setting also localize
+        // cleanly without leaking Japanese into Locale::En (and preserve trailing ` / <base>`).
+        let target_file = ws.join("existing_tee.txt");
+        std::fs::write(&target_file, b"123456").unwrap();
+        let tee_ctx = ctx
+            .clone()
+            .with_file_write_policy(false, true)
+            .with_locale(crate::messages::Locale::Ja);
+        for (id, step_idx, cmd, en_kw, ja_kw) in [
+            (
+                "apr_tee_app",
+                2,
+                "tee -a existing_tee.txt",
+                "append",
+                "追記",
+            ),
+            (
+                "apr_tee_ov",
+                3,
+                "tee existing_tee.txt",
+                "overwrite",
+                "上書き",
+            ),
+        ] {
+            let res = reg
+                .submit_step_command_with_audit(
+                    ApprovalRequestParams {
+                        approval_id: id.to_string(),
+                        run_id: "run_i18n".to_string(),
+                        step_index: step_idx,
+                        session_id: "sess_i18n".to_string(),
+                        pane_id: None,
+                        workspace_root: Some(ws.to_string_lossy().to_string()),
+                        cwd: ws.to_string_lossy().to_string(),
+                        raw_command: cmd.to_string(),
+                        created_at_ms: 1_766_000_000_000,
+                        timeout_ms: Some(60_000),
+                    },
+                    &tee_ctx,
+                    None,
+                )
+                .unwrap();
+            let base_disp = match res {
+                AgentApprovalSubmitResult::Pending { display } => display,
+                other => panic!("expected Pending, got {other:?}"),
+            };
+            let disp_en =
+                reg.localize_display_for_locale(id, base_disp.clone(), crate::messages::Locale::En);
+            let disp_ja =
+                reg.localize_display_for_locale(id, base_disp, crate::messages::Locale::Ja);
+            assert!(
+                disp_en.policy_reason.contains(en_kw),
+                "expected English keyword {en_kw:?} in {:?}",
+                disp_en.policy_reason
+            );
+            assert!(
+                !disp_en
+                    .policy_reason
+                    .chars()
+                    .any(|c| ('\u{3040}'..='\u{9fff}').contains(&c)),
+                "unexpected Japanese leakage in {:?}",
+                disp_en.policy_reason
+            );
+            assert!(
+                disp_ja.policy_reason.contains(ja_kw),
+                "expected Japanese keyword {ja_kw:?} in {:?}",
+                disp_ja.policy_reason
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&ws);
     }

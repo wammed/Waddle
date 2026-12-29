@@ -277,6 +277,7 @@ export const HistoryStatusNoticeBanner: React.FC<{
   notice: HistoryStatusNotice;
   onDismiss: () => void;
 }> = ({ notice, onDismiss }) => {
+  const { t } = useI18n();
   const Icon =
     notice.tone === 'review'
       ? ShieldAlert
@@ -307,7 +308,7 @@ export const HistoryStatusNoticeBanner: React.FC<{
         type="button"
         className="history-status-notice-close"
         onClick={onDismiss}
-        aria-label="Dismiss notification"
+        aria-label={t.copilot.history.dismissNotification}
       >
         ×
       </button>

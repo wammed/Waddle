@@ -323,6 +323,7 @@ pub struct AgentRunHandle {
     state: tokio::sync::Mutex<AgentRunRecord>,
     snapshot_cache: Mutex<AgentRunSnapshot>,
     policy_provider: Option<FileWritePolicyProvider>,
+    locale_provider: Option<LocaleProvider>,
 }
 
 impl AgentRunHandle {
@@ -331,6 +332,13 @@ impl AgentRunHandle {
             .as_ref()
             .map(|p| p())
             .unwrap_or((false, false))
+    }
+
+    fn current_locale(&self) -> crate::messages::Locale {
+        self.locale_provider
+            .as_ref()
+            .map(|p| p())
+            .unwrap_or(crate::messages::Locale::En)
     }
 
     fn refresh_snapshot(&self, rec: &AgentRunRecord) -> AgentRunSnapshot {
@@ -347,6 +355,9 @@ impl AgentRunHandle {
 /// Dynamic provider returning live `(agent_allow_file_creation, agent_allow_tee)` flags.
 pub type FileWritePolicyProvider = Arc<dyn Fn() -> (bool, bool) + Send + Sync>;
 
+/// Dynamic provider returning live UI `Locale` for policy evaluation reason strings.
+pub type LocaleProvider = Arc<dyn Fn() -> crate::messages::Locale + Send + Sync>;
+
 /// Registry owned by Tauri `AppState` coordinating active & retained terminal Agent runs.
 pub struct AgentRunRegistry {
     supervisor: Arc<ProcessSupervisor>,
@@ -354,6 +365,7 @@ pub struct AgentRunRegistry {
     runs: Mutex<HashMap<String, Arc<AgentRunHandle>>>,
     order: Mutex<Vec<String>>,
     file_write_policy_provider: Option<FileWritePolicyProvider>,
+    locale_provider: Option<LocaleProvider>,
 }
 
 impl Default for AgentRunRegistry {
@@ -382,12 +394,19 @@ impl AgentRunRegistry {
             runs: Mutex::new(HashMap::new()),
             order: Mutex::new(Vec::new()),
             file_write_policy_provider: None,
+            locale_provider: None,
         }
     }
 
     /// Attaches a live provider for Agent D-P10-16 `(agent_allow_file_creation, agent_allow_tee)`.
     pub fn with_file_write_policy_provider(mut self, provider: FileWritePolicyProvider) -> Self {
         self.file_write_policy_provider = Some(provider);
+        self
+    }
+
+    /// Attaches a live provider for UI `Locale` used in policy evaluation reason strings.
+    pub fn with_locale_provider(mut self, provider: LocaleProvider) -> Self {
+        self.locale_provider = Some(provider);
         self
     }
 
@@ -537,6 +556,7 @@ impl AgentRunRegistry {
             allow_file_creation: false,
             allow_tee: false,
             home_dir: None,
+            locale: crate::messages::Locale::En,
         };
 
         let record = AgentRunRecord {
@@ -563,6 +583,7 @@ impl AgentRunRegistry {
             state: tokio::sync::Mutex::new(record),
             snapshot_cache: Mutex::new(initial_snapshot.clone()),
             policy_provider: self.file_write_policy_provider.clone(),
+            locale_provider: self.locale_provider.clone(),
         });
 
         // Insert uniquely and prune oldest terminal runs if over retention cap.
@@ -997,9 +1018,11 @@ async fn drive_start_once(
     let cfg = rec.config.clone();
     let ws_path = rec.workspace_root.clone();
     let (allow_create, allow_tee) = handle.current_file_write_policy();
+    let locale = handle.current_locale();
     let norm_ctx = AgentNormalizationContext::from_workspace_path_opt(ws_path.as_deref(), true)
         .with_file_write_policy(allow_create, allow_tee)
-        .with_home_dir(dirs::home_dir());
+        .with_home_dir(dirs::home_dir())
+        .with_locale(locale);
 
     let AgentRunRecord {
         run,
@@ -1089,9 +1112,11 @@ async fn drive_resume_once(
     let cfg = rec.config.clone();
     let ws_path = rec.workspace_root.clone();
     let (allow_create, allow_tee) = handle.current_file_write_policy();
+    let locale = handle.current_locale();
     let norm_ctx = AgentNormalizationContext::from_workspace_path_opt(ws_path.as_deref(), true)
         .with_file_write_policy(allow_create, allow_tee)
-        .with_home_dir(dirs::home_dir());
+        .with_home_dir(dirs::home_dir())
+        .with_locale(locale);
 
     let AgentRunRecord {
         run,

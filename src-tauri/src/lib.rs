@@ -13,6 +13,7 @@ pub mod git_ops;
 pub mod history_store;
 pub mod kitty;
 pub mod messages;
+pub mod policy_messages;
 pub mod project_rules;
 pub mod pty;
 pub mod secret_masker;
@@ -180,18 +181,32 @@ async fn resume_pty(state: State<'_, AppState>, session_id: String) -> Result<()
     state.pty_manager.resume_pty(&session_id).await
 }
 
+#[cfg(test)]
 pub(crate) fn enforce_pty_write_policy(data: &str, confirmed: Option<bool>) -> Result<(), String> {
-    let eval = CommandPolicy::evaluate(data);
+    enforce_pty_write_policy_for_locale(data, confirmed, messages::Locale::En)
+}
+
+pub(crate) fn enforce_pty_write_policy_for_locale(
+    data: &str,
+    confirmed: Option<bool>,
+    locale: messages::Locale,
+) -> Result<(), String> {
+    let eval = CommandPolicy::evaluate_for_locale(data, locale);
     match eval.action {
         PolicyAction::Block => {
             eprintln!(
                 "[CommandPolicy::Block] Blocked execution of destructive command: {}",
                 eval.reason
             );
-            Err(format!(
-                "Command blocked by Rust security policy: {}",
-                eval.reason
-            ))
+            Err(match locale {
+                messages::Locale::En => {
+                    format!("Command blocked by Rust security policy: {}", eval.reason)
+                }
+                messages::Locale::Ja => format!(
+                    "Rust セキュリティポリシーによりコマンドがブロックされました: {}",
+                    eval.reason
+                ),
+            })
         }
         PolicyAction::Review => {
             if confirmed != Some(true) {
@@ -199,10 +214,16 @@ pub(crate) fn enforce_pty_write_policy(data: &str, confirmed: Option<bool>) -> R
                     "[CommandPolicy::Review] Execution requires user confirmation: {}",
                     eval.reason
                 );
-                return Err(format!(
-                    "Command requires explicit user confirmation: {}",
-                    eval.reason
-                ));
+                return Err(match locale {
+                    messages::Locale::En => format!(
+                        "Command requires explicit user confirmation: {}",
+                        eval.reason
+                    ),
+                    messages::Locale::Ja => format!(
+                        "このコマンドは明示的なユーザー確認が必要です: {}",
+                        eval.reason
+                    ),
+                });
             }
             Ok(())
         }
@@ -217,13 +238,18 @@ async fn write_pty(
     data: String,
     confirmed: Option<bool>,
 ) -> Result<(), String> {
-    enforce_pty_write_policy(&data, confirmed)?;
+    let locale = messages::current_locale(&state.config_manager);
+    enforce_pty_write_policy_for_locale(&data, confirmed, locale)?;
     state.pty_manager.write(&session_id, &data).await
 }
 
 #[tauri::command]
-fn evaluate_command_policy(command: String) -> Result<CommandPolicyEvaluation, String> {
-    Ok(CommandPolicy::evaluate(&command))
+fn evaluate_command_policy(
+    state: State<'_, AppState>,
+    command: String,
+) -> Result<CommandPolicyEvaluation, String> {
+    let locale = messages::current_locale(&state.config_manager);
+    Ok(CommandPolicy::evaluate_for_locale(&command, locale))
 }
 
 #[tauri::command]
@@ -794,6 +820,7 @@ async fn agent_create_approval_request(
         .filter(|s| !s.is_empty())
         .map(std::path::PathBuf::from);
     let cfg = state.config_manager.load();
+    let locale = messages::Locale::from_language_tag(&cfg.general.language);
     let cwd_path = std::path::Path::new(&cwd);
     let ctx = AgentNormalizationContext::with_workspace_and_cwd_paths(
         ws_path.as_deref(),
@@ -801,8 +828,8 @@ async fn agent_create_approval_request(
         false,
     )
     .with_file_write_policy(cfg.ai.agent_allow_file_creation, cfg.ai.agent_allow_tee)
-    .with_home_dir(dirs::home_dir());
-    let locale = messages::Locale::from_language_tag(&cfg.general.language);
+    .with_home_dir(dirs::home_dir())
+    .with_locale(locale);
     let mut registry = state.approval_registry.lock().await;
     let res = registry
         .submit_step_command_with_audit(
@@ -882,7 +909,8 @@ async fn agent_approve_approval_request(
     let ctx =
         AgentNormalizationContext::with_workspace_and_cwd_paths(ws_path.as_deref(), cwd_opt, false)
             .with_file_write_policy(allow_create, allow_tee)
-            .with_home_dir(dirs::home_dir());
+            .with_home_dir(dirs::home_dir())
+            .with_locale(locale);
     let display = registry
         .approve_single_step_display_with_ack_and_audit(
             &approval_id,
@@ -987,6 +1015,7 @@ async fn agent_start_run(
     analysis_input.history_context = state.history_store.query_ai_context(&session_id, None).ok();
     analysis_input.allow_file_creation = cfg.ai.agent_allow_file_creation;
     analysis_input.allow_tee = cfg.ai.agent_allow_tee;
+    analysis_input.locale = locale;
 
     let request_analysis = match analyze_request(
         backend.as_ref(),
@@ -1014,6 +1043,7 @@ async fn agent_start_run(
     planner_input.history_context = analysis_input.history_context.clone();
     planner_input.allow_file_creation = cfg.ai.agent_allow_file_creation;
     planner_input.allow_tee = cfg.ai.agent_allow_tee;
+    planner_input.locale = locale;
 
     let plan_result = match create_task_plan(
         backend.as_ref(),
@@ -1183,12 +1213,32 @@ pub(crate) async fn pipeline_evaluate_impl(
     pipeline_evaluate_impl_with_policy(pty, session_id, segments, false, false).await
 }
 
+#[cfg(test)]
 pub(crate) async fn pipeline_evaluate_impl_with_policy(
     pty: &PtyManager,
     session_id: &str,
     segments: &[String],
     allow_file_creation: bool,
     allow_tee: bool,
+) -> Result<PipelinePolicyEvaluation, String> {
+    pipeline_evaluate_impl_with_policy_and_locale(
+        pty,
+        session_id,
+        segments,
+        allow_file_creation,
+        allow_tee,
+        messages::Locale::En,
+    )
+    .await
+}
+
+pub(crate) async fn pipeline_evaluate_impl_with_policy_and_locale(
+    pty: &PtyManager,
+    session_id: &str,
+    segments: &[String],
+    allow_file_creation: bool,
+    allow_tee: bool,
+    locale: messages::Locale,
 ) -> Result<PipelinePolicyEvaluation, String> {
     let live_cwd = resolve_pipeline_live_cwd(pty, session_id).await?;
     let cwd_path = std::path::Path::new(&live_cwd);
@@ -1198,7 +1248,8 @@ pub(crate) async fn pipeline_evaluate_impl_with_policy(
         false,
     )
     .with_file_write_policy(allow_file_creation, allow_tee)
-    .with_home_dir(dirs::home_dir());
+    .with_home_dir(dirs::home_dir())
+    .with_locale(locale);
     CommandPolicy::evaluate_pipeline_policy(segments, &ctx)
 }
 
@@ -1226,6 +1277,7 @@ pub(crate) async fn pipeline_execute_safe_impl(
     .await
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn pipeline_execute_safe_impl_with_policy(
     pty: &PtyManager,
@@ -1238,6 +1290,34 @@ pub(crate) async fn pipeline_execute_safe_impl_with_policy(
     allow_file_creation: bool,
     allow_tee: bool,
 ) -> Result<PipelineSafeExecuteResponse, String> {
+    pipeline_execute_safe_impl_with_policy_and_locale(
+        pty,
+        supervisor,
+        history_store,
+        session_id,
+        pane_id,
+        segments,
+        now_ms,
+        allow_file_creation,
+        allow_tee,
+        messages::Locale::En,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn pipeline_execute_safe_impl_with_policy_and_locale(
+    pty: &PtyManager,
+    supervisor: &agent::ProcessSupervisor,
+    history_store: &HistoryStore,
+    session_id: &str,
+    pane_id: Option<String>,
+    segments: &[String],
+    now_ms: i64,
+    allow_file_creation: bool,
+    allow_tee: bool,
+    locale: messages::Locale,
+) -> Result<PipelineSafeExecuteResponse, String> {
     let live_cwd = resolve_pipeline_live_cwd(pty, session_id).await?;
     let cwd_path = std::path::Path::new(&live_cwd);
     let ctx = AgentNormalizationContext::with_workspace_and_cwd_paths(
@@ -1246,7 +1326,8 @@ pub(crate) async fn pipeline_execute_safe_impl_with_policy(
         false,
     )
     .with_file_write_policy(allow_file_creation, allow_tee)
-    .with_home_dir(dirs::home_dir());
+    .with_home_dir(dirs::home_dir())
+    .with_locale(locale);
     // Always re-evaluate server-side; never trust a client-supplied evaluation result.
     let evaluation = CommandPolicy::evaluate_pipeline_policy(segments, &ctx)?;
     if evaluation.action != AgentPolicyAction::AgentSafe {
@@ -1315,6 +1396,7 @@ pub(crate) async fn pipeline_submit_approval_impl(
     .await
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn pipeline_submit_approval_impl_with_policy(
     pty: &PtyManager,
@@ -1327,6 +1409,34 @@ pub(crate) async fn pipeline_submit_approval_impl_with_policy(
     allow_file_creation: bool,
     allow_tee: bool,
 ) -> Result<PipelineApprovalSubmitResponse, String> {
+    pipeline_submit_approval_impl_with_policy_and_locale(
+        pty,
+        approval_registry,
+        history_store,
+        session_id,
+        pane_id,
+        segments,
+        now_ms,
+        allow_file_creation,
+        allow_tee,
+        messages::Locale::En,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn pipeline_submit_approval_impl_with_policy_and_locale(
+    pty: &PtyManager,
+    approval_registry: &tokio::sync::Mutex<ApprovalRegistry>,
+    history_store: &HistoryStore,
+    session_id: &str,
+    pane_id: Option<String>,
+    segments: &[String],
+    now_ms: i64,
+    allow_file_creation: bool,
+    allow_tee: bool,
+    locale: messages::Locale,
+) -> Result<PipelineApprovalSubmitResponse, String> {
     let live_cwd = resolve_pipeline_live_cwd(pty, session_id).await?;
     let cwd_path = std::path::Path::new(&live_cwd);
     let ctx = AgentNormalizationContext::with_workspace_and_cwd_paths(
@@ -1335,7 +1445,8 @@ pub(crate) async fn pipeline_submit_approval_impl_with_policy(
         false,
     )
     .with_file_write_policy(allow_file_creation, allow_tee)
-    .with_home_dir(dirs::home_dir());
+    .with_home_dir(dirs::home_dir())
+    .with_locale(locale);
     // Always re-evaluate server-side; only AgentReview pipelines may be submitted.
     let evaluation = CommandPolicy::evaluate_pipeline_policy(segments, &ctx)?;
     if evaluation.action != AgentPolicyAction::AgentReview {
@@ -1417,6 +1528,7 @@ pub(crate) async fn pipeline_execute_approved_impl(
     .await
 }
 
+#[cfg(test)]
 pub(crate) async fn pipeline_execute_approved_impl_with_policy(
     pty: &PtyManager,
     supervisor: &agent::ProcessSupervisor,
@@ -1425,6 +1537,30 @@ pub(crate) async fn pipeline_execute_approved_impl_with_policy(
     params: PipelineApprovedExecParams<'_>,
     allow_file_creation: bool,
     allow_tee: bool,
+) -> Result<CommandResult, String> {
+    pipeline_execute_approved_impl_with_policy_and_locale(
+        pty,
+        supervisor,
+        approval_registry,
+        history_store,
+        params,
+        allow_file_creation,
+        allow_tee,
+        messages::Locale::En,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn pipeline_execute_approved_impl_with_policy_and_locale(
+    pty: &PtyManager,
+    supervisor: &agent::ProcessSupervisor,
+    approval_registry: &tokio::sync::Mutex<ApprovalRegistry>,
+    history_store: &HistoryStore,
+    params: PipelineApprovedExecParams<'_>,
+    allow_file_creation: bool,
+    allow_tee: bool,
+    locale: messages::Locale,
 ) -> Result<CommandResult, String> {
     let PipelineApprovedExecParams {
         session_id,
@@ -1465,7 +1601,8 @@ pub(crate) async fn pipeline_execute_approved_impl_with_policy(
         false,
     )
     .with_file_write_policy(allow_file_creation, allow_tee)
-    .with_home_dir(dirs::home_dir());
+    .with_home_dir(dirs::home_dir())
+    .with_locale(locale);
     supervisor
         .execute_pipeline_approved_request(
             pty,
@@ -1488,12 +1625,14 @@ async fn pipeline_evaluate(
     segments: Vec<String>,
 ) -> Result<PipelinePolicyEvaluation, String> {
     let cfg = state.config_manager.load();
-    pipeline_evaluate_impl_with_policy(
+    let locale = messages::Locale::from_language_tag(&cfg.general.language);
+    pipeline_evaluate_impl_with_policy_and_locale(
         &state.pty_manager,
         &session_id,
         &segments,
         cfg.ai.pipeline_allow_file_creation,
         cfg.ai.pipeline_allow_tee,
+        locale,
     )
     .await
 }
@@ -1506,8 +1645,9 @@ async fn pipeline_execute_safe(
     segments: Vec<String>,
 ) -> Result<PipelineSafeExecuteResponse, String> {
     let cfg = state.config_manager.load();
+    let locale = messages::Locale::from_language_tag(&cfg.general.language);
     let supervisor = state.agent_run_registry.supervisor();
-    pipeline_execute_safe_impl_with_policy(
+    pipeline_execute_safe_impl_with_policy_and_locale(
         &state.pty_manager,
         supervisor.as_ref(),
         &state.history_store,
@@ -1517,6 +1657,7 @@ async fn pipeline_execute_safe(
         current_epoch_ms(),
         cfg.ai.pipeline_allow_file_creation,
         cfg.ai.pipeline_allow_tee,
+        locale,
     )
     .await
 }
@@ -1530,7 +1671,7 @@ async fn pipeline_submit_approval(
 ) -> Result<PipelineApprovalSubmitResponse, String> {
     let cfg = state.config_manager.load();
     let locale = messages::Locale::from_language_tag(&cfg.general.language);
-    let mut res = pipeline_submit_approval_impl_with_policy(
+    let mut res = pipeline_submit_approval_impl_with_policy_and_locale(
         &state.pty_manager,
         &state.approval_registry,
         &state.history_store,
@@ -1540,6 +1681,7 @@ async fn pipeline_submit_approval(
         current_epoch_ms(),
         cfg.ai.pipeline_allow_file_creation,
         cfg.ai.pipeline_allow_tee,
+        locale,
     )
     .await?;
     if let (Some(approval_id), Some(display)) = (res.approval_id.clone(), res.display.take()) {
@@ -1558,8 +1700,9 @@ async fn pipeline_execute_approved(
     segments: Vec<String>,
 ) -> Result<CommandResult, String> {
     let cfg = state.config_manager.load();
+    let locale = messages::Locale::from_language_tag(&cfg.general.language);
     let supervisor = state.agent_run_registry.supervisor();
-    pipeline_execute_approved_impl_with_policy(
+    pipeline_execute_approved_impl_with_policy_and_locale(
         &state.pty_manager,
         supervisor.as_ref(),
         &state.approval_registry,
@@ -1573,6 +1716,7 @@ async fn pipeline_execute_approved(
         },
         cfg.ai.pipeline_allow_file_creation,
         cfg.ai.pipeline_allow_tee,
+        locale,
     )
     .await
 }
@@ -1621,6 +1765,7 @@ pub fn run() {
             .with_event_sink(watchdog_sink),
     );
     let config_for_agent_policy = config_manager.clone();
+    let config_for_agent_locale = config_manager.clone();
     let agent_run_registry = AgentRunRegistry::with_components(
         supervisor,
         Arc::new(parking_lot::Mutex::new(
@@ -1630,6 +1775,9 @@ pub fn run() {
     .with_file_write_policy_provider(Arc::new(move || {
         let ai = config_for_agent_policy.load().ai;
         (ai.agent_allow_file_creation, ai.agent_allow_tee)
+    }))
+    .with_locale_provider(Arc::new(move || {
+        messages::current_locale(&config_for_agent_locale)
     }));
     let startup_cfg = config_manager.load();
     history_store.set_retention_policy((&startup_cfg.history).into());

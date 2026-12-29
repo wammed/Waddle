@@ -65,10 +65,26 @@ describe('AiErrorBanner (Step 5.5)', () => {
     );
 
     expect(html).toContain('Process crashed with SIGSEGV (139)');
+    expect(html).toContain('Uncertainties:');
     expect(html).toContain('Middle lines truncated by Head/Tail budget');
     expect(html).toContain('coredumpctl info');
     expect(html).toContain('Insert');
     expect(html).toContain('Run Fix');
+
+    const jaHtml = renderToStaticMarkup(
+      <I18nProvider language="ja">
+        <AiErrorBanner
+          alert={alert}
+          context={context}
+          autoAnalyze={false}
+          onDismiss={() => {}}
+          onInsertCommand={() => {}}
+          onExecuteCommand={() => {}}
+        />
+      </I18nProvider>
+    );
+    expect(jaHtml).toContain('不確実点:');
+    expect(jaHtml).not.toContain('Uncertainties:');
   });
 
   it('renders structured diagnosis failure without unverified server-stopped assertions', () => {

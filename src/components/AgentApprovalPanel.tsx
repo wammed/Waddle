@@ -259,7 +259,7 @@ export const AgentApprovalPanel: React.FC<AgentApprovalPanelProps> = ({
 
         {cls && (
           <div className="agent-approval-detail-line">
-            <strong>Rule:</strong> <code>{cls.rule_id}</code> ({cls.category})
+            <strong>{a.ruleLabel}:</strong> <code>{cls.rule_id}</code> ({cls.category})
           </div>
         )}
 

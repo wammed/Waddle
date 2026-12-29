@@ -98,6 +98,7 @@ pub struct InvestigationInput {
     pub allow_file_creation: bool,
     pub allow_tee: bool,
     pub home_dir: Option<PathBuf>,
+    pub locale: crate::messages::Locale,
 }
 
 impl InvestigationInput {
@@ -134,6 +135,7 @@ impl InvestigationInput {
             allow_file_creation: false,
             allow_tee: false,
             home_dir: None,
+            locale: crate::messages::Locale::En,
         }
     }
 
@@ -154,6 +156,7 @@ impl InvestigationInput {
             allow_file_creation: false,
             allow_tee: false,
             home_dir: None,
+            locale: crate::messages::Locale::En,
         }
     }
 }
@@ -297,7 +300,8 @@ pub async fn run_investigation(
             false,
         )
         .with_file_write_policy(input.allow_file_creation, input.allow_tee)
-        .with_home_dir(input.home_dir.clone());
+        .with_home_dir(input.home_dir.clone())
+        .with_locale(input.locale);
 
     for c in &input.evaluated_commands {
         let live = crate::agent::types::evaluate_phase4_command_gate_with_context(
@@ -915,6 +919,7 @@ mod tests {
             allow_file_creation: allow_create,
             allow_tee: false,
             home_dir: home,
+            locale: crate::messages::Locale::En,
         };
 
         // Flags ON + home_dir: halts as RequiresApprovalNotExecuted (NOT BlockedByPolicy)

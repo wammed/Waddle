@@ -88,6 +88,7 @@ pub struct RequestAnalysisInput {
     pub older_step_summaries: Vec<AgentStepSummaryContext>,
     pub allow_file_creation: bool,
     pub allow_tee: bool,
+    pub locale: crate::messages::Locale,
 }
 
 impl RequestAnalysisInput {
@@ -106,6 +107,7 @@ impl RequestAnalysisInput {
             older_step_summaries: Vec::new(),
             allow_file_creation: false,
             allow_tee: false,
+            locale: crate::messages::Locale::En,
         }
     }
 }
@@ -390,7 +392,8 @@ pub async fn analyze_request(
         false,
     )
     .with_file_write_policy(input.allow_file_creation, input.allow_tee)
-    .with_home_dir(dirs::home_dir());
+    .with_home_dir(dirs::home_dir())
+    .with_locale(input.locale);
 
     let evaluated_commands = analysis
         .extracted_entities
