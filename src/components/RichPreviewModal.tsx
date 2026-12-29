@@ -13,6 +13,7 @@ import {
   ArrowUp,
   ArrowDown,
 } from 'lucide-react';
+import { useI18n } from '../i18n';
 
 interface RichPreviewModalProps {
   isOpen: boolean;
@@ -29,6 +30,7 @@ export const RichPreviewModal: React.FC<RichPreviewModalProps> = ({
   fileName,
   content,
 }) => {
+  const { t } = useI18n();
   const [copied, setCopied] = useState(false);
   const [csvSearch, setCsvSearch] = useState('');
   const [sortCol, setSortCol] = useState<number | null>(null);
@@ -251,7 +253,7 @@ export const RichPreviewModal: React.FC<RichPreviewModalProps> = ({
               }}
             >
               {copied ? <Check size={13} /> : <Copy size={13} />}
-              {copied ? 'コピー完了' : 'コピー'}
+              {copied ? t.richPreview.copied : t.richPreview.copy}
             </button>
 
             <button
@@ -309,7 +311,7 @@ export const RichPreviewModal: React.FC<RichPreviewModalProps> = ({
                   />
                   <input
                     type="text"
-                    placeholder="テーブル内を絞り込み..."
+                    placeholder={t.richPreview.filterPlaceholder}
                     value={csvSearch}
                     onChange={(e) => setCsvSearch(e.target.value)}
                     style={{
@@ -325,7 +327,7 @@ export const RichPreviewModal: React.FC<RichPreviewModalProps> = ({
                   />
                 </div>
                 <div style={{ fontSize: '11px', color: '#a6adc8' }}>
-                  表示中: {displayedRows.length} / 全 {parsedCsv.rows.length} 行 ({parsedCsv.headers.length} 列)
+                  {t.richPreview.rowCount(displayedRows.length, parsedCsv.rows.length, parsedCsv.headers.length)}
                 </div>
               </div>
 

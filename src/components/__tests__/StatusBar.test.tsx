@@ -137,6 +137,18 @@ describe('StatusBar - Shell Integration Indicator', () => {
       color: '#94a3b8',
       tooltip: 'Shell Integration: Disabled (ZSH)',
     });
+
+    const offConfig: AppConfig = {
+      ...baseConfig,
+      terminal: { ...baseConfig.terminal, shell_integration: 'off' },
+    };
+    const enOff = getShellIntegrationBadgeInfo(offConfig, undefined, translations['en-US']);
+    expect(enOff.tooltip).not.toMatch(/[\u3040-\u30ff\u3400-\u9fff]/);
+    expect(getShellIntegrationBadgeInfo(baseConfig, undefined, translations['en-US']).tooltip).not.toMatch(
+      /[\u3040-\u30ff\u3400-\u9fff]/
+    );
+    expect(getShellIntegrationBadgeInfo(offConfig, undefined, translations.ja).tooltip).toContain('設定で無効化中');
+    expect(getShellIntegrationBadgeInfo(baseConfig, undefined, translations.ja).tooltip).toContain('セッション待機中');
   });
 });
 

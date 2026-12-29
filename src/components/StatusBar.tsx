@@ -13,7 +13,7 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import { AppConfig, GitStatus, SystemInfo, ProjectRulesInfo, ShellIntegrationStatus } from '../types';
-import { useI18n } from '../i18n';
+import { useI18n, translations } from '../i18n';
 import type { Translations } from '../i18n/translations';
 import { TauriApi } from '../services/tauriApi';
 import { getAiProviderStatusLabel } from '../services/aiSettingsState';
@@ -49,14 +49,15 @@ export interface ShellIntegrationBadgeInfo {
 
 export function getShellIntegrationBadgeInfo(
   config: AppConfig,
-  shellIntegration?: ShellIntegrationStatus
+  shellIntegration?: ShellIntegrationStatus,
+  t: Translations = translations['en-US']
 ): ShellIntegrationBadgeInfo {
   const configuredMode = config.terminal?.shell_integration ?? 'auto';
   if (configuredMode === 'off') {
     return {
       label: 'Shell: Off',
       color: '#94a3b8',
-      tooltip: 'Shell Integration: Off (設定で無効化中 / クリックで設定)',
+      tooltip: t.statusBar.shellIntegrationOffTooltip,
     };
   }
 
@@ -64,7 +65,7 @@ export function getShellIntegrationBadgeInfo(
     return {
       label: 'Shell: Auto',
       color: '#94a3b8',
-      tooltip: 'Shell Integration: Auto (セッション待機中)',
+      tooltip: t.statusBar.shellIntegrationAutoTooltip,
     };
   }
 
@@ -358,7 +359,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
       <div className="statusbar-right">
         {/* Shell Integration Status Indicator (D-A1) */}
         {(() => {
-          const badge = getShellIntegrationBadgeInfo(config, shellIntegration);
+          const badge = getShellIntegrationBadgeInfo(config, shellIntegration, t);
           return (
             <div
               className="status-item"
@@ -377,7 +378,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
         {config.terminal?.mask_secrets !== false && (
           <div
             className="status-item"
-            title="リアルタイム機密情報マスク有効 (Secret Masking Active)"
+            title={t.statusBar.secretMaskingActiveTooltip}
             style={{ color: '#a6e3a1', gap: '4px' }}
           >
             <ShieldCheck size={12} />

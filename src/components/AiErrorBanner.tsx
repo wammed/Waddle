@@ -139,7 +139,7 @@ export const AiErrorBanner: React.FC<AiErrorBannerProps> = ({
             }}
           >
             <Loader2 size={12} className="animate-spin" />
-            Watchdog 自動分析中...
+            {t.errorBanner.autoAnalyzing}
           </span>
         )}
       </div>
@@ -168,10 +168,10 @@ export const AiErrorBanner: React.FC<AiErrorBannerProps> = ({
                 onDismiss();
               }
             }}
-            title="1-Click Quick Fix: 修正コマンドを即座に実行"
+            title={t.errorBanner.quickFixTooltip}
           >
             <Play size={10} fill="#fff" />
-            ⚡ 1-Click 修正
+            {t.errorBanner.quickFixLabel}
           </button>
         )}
 

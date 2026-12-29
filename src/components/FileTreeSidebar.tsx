@@ -976,7 +976,7 @@ export const FileTreeSidebar: React.FC<FileTreeSidebarProps> = ({
               }}
             >
               <Eye size={13} color="#a6e3a1" />
-              <span>リッチプレビュー (Rich Preview)</span>
+              <span>{t.fileTree.richPreview}</span>
             </button>
           )}
 

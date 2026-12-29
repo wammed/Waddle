@@ -370,7 +370,8 @@ Waddle supports three local server styles across two backend providers (`ollama`
 - **Selectable UI Languages**:
   - English (US), English (GB / UK), and Japanese (日本語).
 - **Comprehensive Coverage**:
-  - All dialogs, settings, error banners, tooltips, file tree context menus, and diff viewers adapt in real time without restarting.
+  - All product-authored UI labels, dialogs, settings, error banners, tooltips, file tree context menus, diff viewers, and backend messages (approval cards, policy labels, file/editor/git/AI errors) follow the selected language in real time without restarting.
+  - LLM-generated text (plans, summaries, Watchdog diagnosis) follows the language of the user's request.
 - **Persistence**:
   - Language selection is saved to `~/.config/waddle/config.json`.
 

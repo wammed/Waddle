@@ -80,21 +80,29 @@ function formatBytes(bytes: number): string {
   return `${(bytes / 1024).toFixed(1)} KB`;
 }
 
-function formatRelativeTime(timestampMs: number, lang: string): string {
+function formatRelativeTime(
+  timestampMs: number,
+  labels: {
+    relativeSecondsAgo: (n: number) => string;
+    relativeMinutesAgo: (n: number) => string;
+    relativeHoursAgo: (n: number) => string;
+    relativeDaysAgo: (n: number) => string;
+  }
+): string {
   const diffSec = Math.max(0, Math.floor((Date.now() - timestampMs) / 1000));
   if (diffSec < 60) {
-    return lang === 'ja' ? `${diffSec}秒前` : `${diffSec}s ago`;
+    return labels.relativeSecondsAgo(diffSec);
   }
   const diffMin = Math.floor(diffSec / 60);
   if (diffMin < 60) {
-    return lang === 'ja' ? `${diffMin}分前` : `${diffMin}m ago`;
+    return labels.relativeMinutesAgo(diffMin);
   }
   const diffHours = Math.floor(diffMin / 60);
   if (diffHours < 24) {
-    return lang === 'ja' ? `${diffHours}時間前` : `${diffHours}h ago`;
+    return labels.relativeHoursAgo(diffHours);
   }
   const diffDays = Math.floor(diffHours / 24);
-  return lang === 'ja' ? `${diffDays}日前` : `${diffDays}d ago`;
+  return labels.relativeDaysAgo(diffDays);
 }
 
 function formatDateTime(timestampMs: number): string {
@@ -196,7 +204,7 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
   targetOpenSeq,
   onRichPreview,
 }) => {
-  const { t, language } = useI18n();
+  const { t } = useI18n();
 
   // Tabs management
   const [tabs, setTabs] = useState<EditorTab[]>([]);
@@ -500,7 +508,7 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
     if (hist) {
       hist.push(content);
     }
-    showToast('前回の未保存バックアップデータを復元しました', 'info');
+    showToast(t.editor.recoveryRestoredToast, 'info');
     setRecoveryData(null);
   };
 
@@ -700,7 +708,7 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
       if (res.message) {
         showToast(res.message, 'warning');
       } else {
-        showToast(t.common.saved || '保存しました', 'success');
+        showToast(t.common.saved, 'success');
       }
 
       loadDirectoryFiles();
@@ -882,7 +890,7 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
     if (count > 0) {
       updateActiveTabContent(newContent);
       pushImmediateHistory(activeTab.id, newContent);
-      showToast(`${count} 箇所を置換しました`, 'success');
+      showToast(t.editor.replacedCountToast(count), 'success');
     }
   };
 
@@ -920,9 +928,9 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
     const selectedText = el.value.substring(start, end);
     const ok = await writeClipboardText(selectedText);
     if (ok) {
-      showToast(language === 'ja' ? '選択範囲をコピーしました' : 'Selection copied to clipboard', 'info');
+      showToast(t.editor.selectionCopiedToast, 'info');
     }
-  }, [language, showToast]);
+  }, [showToast, t.editor.selectionCopiedToast]);
 
   // Cut selection from active tab to clipboard
   const handleCutSelection = useCallback(async () => {
@@ -942,9 +950,9 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
           textareaRef.current.focus();
         }
       }, 0);
-      showToast(language === 'ja' ? '選択範囲を切り取りました' : 'Selection cut to clipboard', 'info');
+      showToast(t.editor.selectionCutToast, 'info');
     }
-  }, [activeTab, language, showToast, updateActiveTabContent, pushImmediateHistory]);
+  }, [activeTab, showToast, t.editor.selectionCutToast, updateActiveTabContent, pushImmediateHistory]);
 
   // Paste from clipboard into active tab
   const handlePasteSelection = useCallback(async (pastedText?: string) => {
@@ -1460,7 +1468,7 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
                 background: '#38bdf8',
                 flexShrink: 0,
               }}
-              title="未保存の変更"
+              title={t.editor.unsavedChangesTooltip}
             />
           )}
 
@@ -1496,7 +1504,7 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
                 borderRadius: '3px',
                 flexShrink: 0,
               }}
-              title="シンボリックリンク"
+              title={t.editor.symlinkTooltip}
             >
               symlink
             </span>
@@ -1535,10 +1543,10 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
               className="action-btn"
               style={{ padding: '3px 8px', fontSize: '11px' }}
               onClick={() => onRichPreview(activeTab.filePath, activeTab.fileName, activeTab.content)}
-              title="リッチプレビュー (Markdown / CSV / JSON)"
+              title={t.editor.richPreviewTooltip}
             >
               <Eye size={13} color="#a6e3a1" />
-              <span>プレビュー</span>
+              <span>{t.editor.previewLabel}</span>
             </button>
           )}
 
@@ -1623,7 +1631,7 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
                         borderRadius: '4px',
                         display: 'flex',
                       }}
-                      title={t.common?.close || '閉じる'}
+                      title={t.common.close}
                     >
                       <X size={13} />
                     </button>
@@ -1675,7 +1683,7 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
                                 color: '#94a3b8',
                               }}
                             >
-                              <span>{formatRelativeTime(entry.timestamp, language)}</span>
+                              <span>{formatRelativeTime(entry.timestamp, t.editor)}</span>
                               <span>•</span>
                               <span>{formatBytes(entry.size_bytes)}</span>
                             </div>
@@ -2230,7 +2238,7 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
                       e.clipboardData.setData('text/plain', text);
                     } catch {}
                     writeClipboardText(text);
-                    showToast(language === 'ja' ? '選択範囲をコピーしました' : 'Selection copied to clipboard', 'info');
+                    showToast(t.editor.selectionCopiedToast, 'info');
                   }
                 }}
                 onCut={(e) => {
@@ -2307,13 +2315,13 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
             }}
           >
             <FileCode size={40} strokeWidth={1.5} color="#475569" />
-            <div style={{ fontSize: '13px' }}>タブが開かれていません</div>
+            <div style={{ fontSize: '13px' }}>{t.editor.noTabsOpen}</div>
             <button
               className="btn-primary"
               style={{ padding: '6px 14px', fontSize: '12px' }}
               onClick={handleNewTab}
             >
-              新規ファイルを作成
+              {t.editor.createNewFile}
             </button>
           </div>
         )}
@@ -2396,7 +2404,7 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
           >
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px', color: '#fbbf24', fontWeight: 600, fontSize: '13px' }}>
               <AlertTriangle size={16} />
-              <span>上限超過</span>
+              <span>{t.editor.maxTabsTitle}</span>
             </div>
             <div style={{ fontSize: '12px', color: 'var(--fg-main)', lineHeight: 1.5 }}>
               {t.editor.maxTabsExceeded}
@@ -2494,7 +2502,7 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
               <span>{t.editor.unsavedTitle}</span>
             </div>
             <div style={{ fontSize: '12px', color: 'var(--fg-main)', lineHeight: 1.5 }}>
-              保存されていない変更があるタブが存在します。破棄してエディタを閉じますか？
+              {t.editor.confirmCloseAllDirtyMessage}
             </div>
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px' }}>
               <button className="btn-secondary" onClick={() => setConfirmCloseAllDirty(false)}>
@@ -2630,7 +2638,7 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
             }}
           >
             <Scissors size={13} />
-            <span>{language === 'ja' ? '切り取り' : 'Cut'}</span>
+            <span>{t.editor.contextCut}</span>
             <span className="context-menu-shortcut">Ctrl+X</span>
           </button>
           <button
@@ -2642,7 +2650,7 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
             }}
           >
             <Copy size={13} />
-            <span>{language === 'ja' ? 'コピー' : 'Copy'}</span>
+            <span>{t.editor.contextCopy}</span>
             <span className="context-menu-shortcut">Ctrl+C</span>
           </button>
           <button
@@ -2654,7 +2662,7 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
             }}
           >
             <Clipboard size={13} />
-            <span>{language === 'ja' ? '貼り付け' : 'Paste'}</span>
+            <span>{t.editor.contextPaste}</span>
             <span className="context-menu-shortcut">Ctrl+V</span>
           </button>
           <div className="context-menu-sep" />
@@ -2666,7 +2674,7 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
             }}
           >
             <CheckSquare size={13} />
-            <span>{language === 'ja' ? 'すべて選択' : 'Select All'}</span>
+            <span>{t.editor.contextSelectAll}</span>
             <span className="context-menu-shortcut">Ctrl+A</span>
           </button>
           {activeTab && (
@@ -2680,7 +2688,7 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
                 }}
               >
                 <Play size={13} color="#10b981" />
-                <span>{language === 'ja' ? 'ターミナルで実行' : t.editor.runTooltip}</span>
+                <span>{t.editor.contextRunInTerminal}</span>
               </button>
             </>
           )}

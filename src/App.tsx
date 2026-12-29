@@ -25,7 +25,7 @@ import {
 import { THEMES, hexToRgbString } from './theme';
 import { convertFileSrc } from '@tauri-apps/api/core';
 import waddleWallpaper from './assets/waddle-wallpaper.png';
-import { I18nProvider } from './i18n';
+import { I18nProvider, translations } from './i18n';
 import { useTerminalTabs } from './hooks/useTerminalTabs';
 import {
   useGlobalShortcuts,
@@ -195,7 +195,9 @@ export function App() {
       try {
         fileContent = await TauriApi.readFile(filePath);
       } catch (e) {
-        fileContent = `(ファイルの読み出しに失敗しました: ${e})`;
+        const rawLang = config.general?.language;
+        const lang = rawLang && rawLang in translations ? rawLang : 'en-US';
+        fileContent = translations[lang].richPreview.readFailed(String(e));
       }
     }
     setRichPreviewState({
@@ -204,7 +206,7 @@ export function App() {
       fileName,
       content: fileContent,
     });
-  }, []);
+  }, [config.general?.language]);
 
   // Git Popover and Diff Modal
   const [isGitPopoverOpen, setIsGitPopoverOpen] = useState(false);

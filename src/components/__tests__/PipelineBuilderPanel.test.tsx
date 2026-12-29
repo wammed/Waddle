@@ -177,8 +177,23 @@ describe('Phase 8 Step 8.5/8.8 & Phase 9 Step 9.4: PipelineBuilderPanel', () => 
     expect(html).toContain('Add Pipe (|)');
     expect(html).toContain('Copy Command');
     expect(html).toContain('Run in Terminal');
+    expect(html).toContain('Top 10 IPs (access log)');
+    expect(html).not.toMatch(/[\u3040-\u30ff\u3400-\u9fff]/);
     expect(html).not.toContain('pipeline-modal-backdrop');
     expect(html).not.toContain('aria-label="Close"');
+  });
+
+  it('renders localized Japanese preset names and labels when language is ja', () => {
+    const html = renderToStaticMarkup(
+      <I18nProvider language="ja">
+        <PipelineBuilderPanel initialCommand="ps aux | grep node | wc -l" />
+      </I18nProvider>
+    );
+    expect(html).toContain('プリセット:');
+    expect(html).toContain('Top 10 IP 集計 (アクセスログ)');
+    expect(html).toContain('パイプ (|) を追加');
+    expect(html).toContain('コマンドをコピー');
+    expect(html).toContain('ターミナルで即時実行');
   });
 
   it('supports controlled stages for tab persistence and provides aria-labels on icon-only controls', () => {

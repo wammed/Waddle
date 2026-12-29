@@ -484,8 +484,7 @@ export const PipelineBuilderPanel: React.FC<PipelineBuilderPanelProps> = ({
   allowFileCreation = false,
   allowTee = false,
 }) => {
-  const { language, t } = useI18n();
-  const isJa = language === 'ja';
+  const { t } = useI18n();
   const [internalStages, setInternalStages] = useState<PipelineStage[]>(
     () => parseInitialPipelineStages(initialCommand) ?? DEFAULT_PIPELINE_STAGES
   );
@@ -605,7 +604,7 @@ export const PipelineBuilderPanel: React.FC<PipelineBuilderPanelProps> = ({
       <div className="pipeline-presets-bar">
         <span className="pipeline-presets-label">
           <Sparkles size={12} />
-          {isJa ? 'プリセット:' : 'Presets:'}
+          {t.pipeline.presetsLabel}
         </span>
         {COMMON_PRESETS.map((p, idx) => (
           <button
@@ -614,7 +613,7 @@ export const PipelineBuilderPanel: React.FC<PipelineBuilderPanelProps> = ({
             className="pipeline-preset-btn"
             onClick={() => updateStages(applyPipelinePreset(p))}
           >
-            {p.name}
+            {t.pipeline.presetNames[idx] ?? p.name}
           </button>
         ))}
       </div>
@@ -631,8 +630,8 @@ export const PipelineBuilderPanel: React.FC<PipelineBuilderPanelProps> = ({
                 className="pipeline-stage-input"
                 value={stage.command}
                 onChange={(e) => updateStages((prev) => updatePipelineStage(prev, stage.id, e.target.value))}
-                placeholder="例: grep 'error'"
-                aria-label={isJa ? `ステージ ${idx + 1} のコマンド` : `Stage ${idx + 1} command`}
+                placeholder={t.pipeline.stagePlaceholder}
+                aria-label={t.pipeline.stageCommandAria(idx + 1)}
               />
 
               <div className="pipeline-stage-controls">
@@ -641,8 +640,8 @@ export const PipelineBuilderPanel: React.FC<PipelineBuilderPanelProps> = ({
                   className="pipeline-icon-btn"
                   onClick={() => updateStages((prev) => movePipelineStage(prev, idx, 'up'))}
                   disabled={idx === 0}
-                  title={isJa ? '上へ移動' : 'Move stage up'}
-                  aria-label={isJa ? '上へ移動' : 'Move stage up'}
+                  title={t.pipeline.moveUp}
+                  aria-label={t.pipeline.moveUp}
                 >
                   <ChevronUp size={14} />
                 </button>
@@ -651,8 +650,8 @@ export const PipelineBuilderPanel: React.FC<PipelineBuilderPanelProps> = ({
                   className="pipeline-icon-btn"
                   onClick={() => updateStages((prev) => movePipelineStage(prev, idx, 'down'))}
                   disabled={idx === stages.length - 1}
-                  title={isJa ? '下へ移動' : 'Move stage down'}
-                  aria-label={isJa ? '下へ移動' : 'Move stage down'}
+                  title={t.pipeline.moveDown}
+                  aria-label={t.pipeline.moveDown}
                 >
                   <ChevronDown size={14} />
                 </button>
@@ -661,8 +660,8 @@ export const PipelineBuilderPanel: React.FC<PipelineBuilderPanelProps> = ({
                   className="pipeline-icon-btn danger"
                   onClick={() => updateStages((prev) => removePipelineStage(prev, stage.id))}
                   disabled={stages.length <= 1}
-                  title={isJa ? 'ステージを削除' : 'Remove stage'}
-                  aria-label={isJa ? 'ステージを削除' : 'Remove stage'}
+                  title={t.pipeline.removeStage}
+                  aria-label={t.pipeline.removeStage}
                 >
                   <Trash2 size={14} />
                 </button>
@@ -686,7 +685,7 @@ export const PipelineBuilderPanel: React.FC<PipelineBuilderPanelProps> = ({
             onClick={() => updateStages((prev) => addPipelineStage(prev))}
           >
             <Plus size={14} />
-            {isJa ? 'パイプ (|) を追加' : 'Add Pipe (|)'}
+            {t.pipeline.addPipe}
           </button>
 
           <div className="pipeline-snippets-scroll">
@@ -768,10 +767,10 @@ export const PipelineBuilderPanel: React.FC<PipelineBuilderPanelProps> = ({
       <div className="pipeline-footer">
         <div>
           <div className="pipeline-preview-label">
-            {isJa ? '合成コマンドプレビュー:' : 'Composed Command Preview:'}
+            {t.pipeline.previewLabel}
           </div>
           <div className="pipeline-preview-box" data-testid="pipeline-preview">
-            $ {fullPipelineCommand || (isJa ? '# コマンドを入力してください' : '# Enter command steps')}
+            $ {fullPipelineCommand || t.pipeline.emptyPreviewHint}
           </div>
         </div>
 
@@ -783,7 +782,7 @@ export const PipelineBuilderPanel: React.FC<PipelineBuilderPanelProps> = ({
             onClick={handleCopy}
           >
             {copied ? <Check size={14} /> : <Copy size={14} />}
-            {copied ? (isJa ? 'コピー完了' : 'Copied!') : (isJa ? 'コマンドをコピー' : 'Copy Command')}
+            {copied ? t.pipeline.copied : t.pipeline.copyCommand}
           </button>
 
           <button
@@ -798,9 +797,7 @@ export const PipelineBuilderPanel: React.FC<PipelineBuilderPanelProps> = ({
               ? t.pipeline.checkApprovalBtn
               : runState.phase === 'approved_ready'
                 ? t.pipeline.runApprovedBtn
-                : isJa
-                  ? 'ターミナルで即時実行'
-                  : 'Run in Terminal'}
+                : t.pipeline.runInTerminal}
           </button>
         </div>
       </div>

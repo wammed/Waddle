@@ -98,6 +98,7 @@ export interface Translations {
     copyRelativePath: string;
     copyAbsolutePath: string;
     loadMore: (remaining: number) => string;
+    richPreview: string;
   };
   editor: {
     title: string;
@@ -139,9 +140,30 @@ export interface Translations {
     closeSearch: string;
     noMatches: string;
     maxTabsExceeded: string;
+    maxTabsTitle: string;
     unsavedTitle: string;
     unsavedMessage: string;
+    confirmCloseAllDirtyMessage: string;
     discardAndClose: string;
+    relativeSecondsAgo: (count: number) => string;
+    relativeMinutesAgo: (count: number) => string;
+    relativeHoursAgo: (count: number) => string;
+    relativeDaysAgo: (count: number) => string;
+    recoveryRestoredToast: string;
+    replacedCountToast: (count: number) => string;
+    selectionCopiedToast: string;
+    selectionCutToast: string;
+    unsavedChangesTooltip: string;
+    symlinkTooltip: string;
+    richPreviewTooltip: string;
+    previewLabel: string;
+    noTabsOpen: string;
+    createNewFile: string;
+    contextCut: string;
+    contextCopy: string;
+    contextPaste: string;
+    contextSelectAll: string;
+    contextRunInTerminal: string;
     recoveryTitle: string;
     recoveryMessage: string;
     restoreBackup: string;
@@ -373,6 +395,9 @@ export interface Translations {
   };
   errorBanner: {
     detected: (command: string) => string;
+    autoAnalyzing: string;
+    quickFixTooltip: string;
+    quickFixLabel: string;
     investigateBtn: string;
     details: string;
     cause: string;
@@ -385,6 +410,9 @@ export interface Translations {
   };
   statusBar: {
     copyPathTooltip: string;
+    shellIntegrationOffTooltip: string;
+    shellIntegrationAutoTooltip: string;
+    secretMaskingActiveTooltip: string;
     gitRepoTooltip: string;
     gitModified: string;
     gitUntracked: string;
@@ -617,6 +645,26 @@ export interface Translations {
     teeFlagLabel: string;
     flagOn: string;
     flagOff: string;
+    presetsLabel: string;
+    presetNames: string[];
+    stagePlaceholder: string;
+    stageCommandAria: (index: number) => string;
+    moveUp: string;
+    moveDown: string;
+    removeStage: string;
+    addPipe: string;
+    previewLabel: string;
+    emptyPreviewHint: string;
+    copyCommand: string;
+    copied: string;
+    runInTerminal: string;
+  };
+  richPreview: {
+    copy: string;
+    copied: string;
+    filterPlaceholder: string;
+    rowCount: (shown: number, total: number, cols: number) => string;
+    readFailed: (error: string) => string;
   };
 }
 
@@ -719,6 +767,7 @@ export const translations: Record<Language, Translations> = {
       copyRelativePath: 'Copy Relative Path',
       copyAbsolutePath: 'Copy Absolute Path',
       loadMore: (remaining) => `Load more (${remaining} remaining)...`,
+      richPreview: 'Rich Preview',
     },
     editor: {
       title: 'Editor',
@@ -760,9 +809,30 @@ export const translations: Record<Language, Translations> = {
       closeSearch: 'Close Search (Esc)',
       noMatches: 'No matches',
       maxTabsExceeded: 'You can only open up to 5 tabs. Please close unused tabs before opening more.',
+      maxTabsTitle: 'Tab Limit Reached',
       unsavedTitle: 'Unsaved Changes',
       unsavedMessage: 'There are unsaved changes. Discard and close?',
+      confirmCloseAllDirtyMessage: 'Some tabs have unsaved changes. Discard them and close the editor?',
       discardAndClose: 'Discard and Close',
+      relativeSecondsAgo: (count) => `${count}s ago`,
+      relativeMinutesAgo: (count) => `${count}m ago`,
+      relativeHoursAgo: (count) => `${count}h ago`,
+      relativeDaysAgo: (count) => `${count}d ago`,
+      recoveryRestoredToast: 'Restored previous unsaved backup data.',
+      replacedCountToast: (count) => `Replaced ${count} occurrence(s).`,
+      selectionCopiedToast: 'Selection copied to clipboard',
+      selectionCutToast: 'Selection cut to clipboard',
+      unsavedChangesTooltip: 'Unsaved changes',
+      symlinkTooltip: 'Symlink',
+      richPreviewTooltip: 'Rich Preview (Markdown / CSV / JSON)',
+      previewLabel: 'Preview',
+      noTabsOpen: 'No tabs open',
+      createNewFile: 'Create New File',
+      contextCut: 'Cut',
+      contextCopy: 'Copy',
+      contextPaste: 'Paste',
+      contextSelectAll: 'Select All',
+      contextRunInTerminal: 'Run in Terminal',
       recoveryTitle: 'Unsaved Backup Found',
       recoveryMessage: 'An unsaved backup from a previous session was found. Would you like to restore it?',
       restoreBackup: 'Restore',
@@ -1008,6 +1078,9 @@ export const translations: Record<Language, Translations> = {
     },
     errorBanner: {
       detected: (command) => `Command \`${command}\` failed with an error`,
+      autoAnalyzing: 'Watchdog analyzing...',
+      quickFixTooltip: '1-Click Quick Fix: Run suggested command immediately',
+      quickFixLabel: '⚡ 1-Click Fix',
       investigateBtn: 'Investigate & Fix with AI',
       details: 'Details',
       cause: 'Cause:',
@@ -1020,6 +1093,9 @@ export const translations: Record<Language, Translations> = {
     },
     statusBar: {
       copyPathTooltip: 'Click to copy path',
+      shellIntegrationOffTooltip: 'Shell Integration: Off (disabled in settings / click to open)',
+      shellIntegrationAutoTooltip: 'Shell Integration: Auto (waiting for session)',
+      secretMaskingActiveTooltip: 'Real-time Secret Masking Active',
       gitRepoTooltip: 'Git repository',
       gitModified: 'modified files',
       gitUntracked: 'untracked files',
@@ -1268,6 +1344,32 @@ export const translations: Record<Language, Translations> = {
       teeFlagLabel: 'tee',
       flagOn: 'ON',
       flagOff: 'OFF',
+      presetsLabel: 'Presets:',
+      presetNames: [
+        'Top 10 IPs (access log)',
+        'Largest Disk Usage',
+        'Top Memory Processes',
+        'Git Commits by Author',
+        'Extract JSON Array (jq)',
+      ],
+      stagePlaceholder: "e.g. grep 'error'",
+      stageCommandAria: (index) => `Stage ${index} command`,
+      moveUp: 'Move stage up',
+      moveDown: 'Move stage down',
+      removeStage: 'Remove stage',
+      addPipe: 'Add Pipe (|)',
+      previewLabel: 'Composed Command Preview:',
+      emptyPreviewHint: '# Enter command steps',
+      copyCommand: 'Copy Command',
+      copied: 'Copied!',
+      runInTerminal: 'Run in Terminal',
+    },
+    richPreview: {
+      copy: 'Copy',
+      copied: 'Copied',
+      filterPlaceholder: 'Filter table rows...',
+      rowCount: (shown, total, cols) => `Showing ${shown} / ${total} rows (${cols} cols)`,
+      readFailed: (error) => `(Failed to read file: ${error})`,
     },
   },
 
@@ -1369,6 +1471,7 @@ export const translations: Record<Language, Translations> = {
       copyRelativePath: 'Copy Relative Path',
       copyAbsolutePath: 'Copy Absolute Path',
       loadMore: (remaining) => `Load more (${remaining} remaining)...`,
+      richPreview: 'Rich Preview',
     },
     editor: {
       title: 'Editor',
@@ -1410,9 +1513,30 @@ export const translations: Record<Language, Translations> = {
       closeSearch: 'Close Search (Esc)',
       noMatches: 'No matches',
       maxTabsExceeded: 'You can only open up to 5 tabs. Please close unused tabs before opening more.',
+      maxTabsTitle: 'Tab Limit Reached',
       unsavedTitle: 'Unsaved Changes',
       unsavedMessage: 'There are unsaved changes. Discard and close?',
+      confirmCloseAllDirtyMessage: 'Some tabs have unsaved changes. Discard them and close the editor?',
       discardAndClose: 'Discard and Close',
+      relativeSecondsAgo: (count) => `${count}s ago`,
+      relativeMinutesAgo: (count) => `${count}m ago`,
+      relativeHoursAgo: (count) => `${count}h ago`,
+      relativeDaysAgo: (count) => `${count}d ago`,
+      recoveryRestoredToast: 'Restored previous unsaved backup data.',
+      replacedCountToast: (count) => `Replaced ${count} occurrence(s).`,
+      selectionCopiedToast: 'Selection copied to clipboard',
+      selectionCutToast: 'Selection cut to clipboard',
+      unsavedChangesTooltip: 'Unsaved changes',
+      symlinkTooltip: 'Symlink',
+      richPreviewTooltip: 'Rich Preview (Markdown / CSV / JSON)',
+      previewLabel: 'Preview',
+      noTabsOpen: 'No tabs open',
+      createNewFile: 'Create New File',
+      contextCut: 'Cut',
+      contextCopy: 'Copy',
+      contextPaste: 'Paste',
+      contextSelectAll: 'Select All',
+      contextRunInTerminal: 'Run in Terminal',
       recoveryTitle: 'Unsaved Backup Found',
       recoveryMessage: 'An unsaved backup from a previous session was found. Would you like to restore it?',
       restoreBackup: 'Restore',
@@ -1658,6 +1782,9 @@ export const translations: Record<Language, Translations> = {
     },
     errorBanner: {
       detected: (command) => `Command \`${command}\` failed with an error`,
+      autoAnalyzing: 'Watchdog analysing...',
+      quickFixTooltip: '1-Click Quick Fix: Run suggested command immediately',
+      quickFixLabel: '⚡ 1-Click Fix',
       investigateBtn: 'Analyse & Fix with AI',
       details: 'Details',
       cause: 'Cause:',
@@ -1670,6 +1797,9 @@ export const translations: Record<Language, Translations> = {
     },
     statusBar: {
       copyPathTooltip: 'Click to copy path',
+      shellIntegrationOffTooltip: 'Shell Integration: Off (disabled in settings / click to open)',
+      shellIntegrationAutoTooltip: 'Shell Integration: Auto (waiting for session)',
+      secretMaskingActiveTooltip: 'Real-time Secret Masking Active',
       gitRepoTooltip: 'Git repository',
       gitModified: 'modified files',
       gitUntracked: 'untracked files',
@@ -1918,6 +2048,32 @@ export const translations: Record<Language, Translations> = {
       teeFlagLabel: 'tee',
       flagOn: 'ON',
       flagOff: 'OFF',
+      presetsLabel: 'Presets:',
+      presetNames: [
+        'Top 10 IPs (access log)',
+        'Largest Disk Usage',
+        'Top Memory Processes',
+        'Git Commits by Author',
+        'Extract JSON Array (jq)',
+      ],
+      stagePlaceholder: "e.g. grep 'error'",
+      stageCommandAria: (index) => `Stage ${index} command`,
+      moveUp: 'Move stage up',
+      moveDown: 'Move stage down',
+      removeStage: 'Remove stage',
+      addPipe: 'Add Pipe (|)',
+      previewLabel: 'Composed Command Preview:',
+      emptyPreviewHint: '# Enter command steps',
+      copyCommand: 'Copy Command',
+      copied: 'Copied!',
+      runInTerminal: 'Run in Terminal',
+    },
+    richPreview: {
+      copy: 'Copy',
+      copied: 'Copied',
+      filterPlaceholder: 'Filter table rows...',
+      rowCount: (shown, total, cols) => `Showing ${shown} / ${total} rows (${cols} cols)`,
+      readFailed: (error) => `(Failed to read file: ${error})`,
     },
   },
 
@@ -2019,6 +2175,7 @@ export const translations: Record<Language, Translations> = {
       copyRelativePath: '相対パスをコピー',
       copyAbsolutePath: '絶対パスをコピー',
       loadMore: (remaining) => `さらに読み込む (残り ${remaining} 件)...`,
+      richPreview: 'リッチプレビュー (Rich Preview)',
     },
     editor: {
       title: 'Editor',
@@ -2060,9 +2217,30 @@ export const translations: Record<Language, Translations> = {
       closeSearch: '検索バーを閉じる (Esc)',
       noMatches: '一致なし',
       maxTabsExceeded: '一度に開けるタブは最大 5 件までです。不要なタブを閉じてから再度お試しください。',
+      maxTabsTitle: '上限超過',
       unsavedTitle: '未保存の変更',
       unsavedMessage: '保存されていない変更があります。破棄して閉じますか？',
+      confirmCloseAllDirtyMessage: '保存されていない変更があるタブが存在します。破棄してエディタを閉じますか？',
       discardAndClose: '破棄して閉じる',
+      relativeSecondsAgo: (count) => `${count}秒前`,
+      relativeMinutesAgo: (count) => `${count}分前`,
+      relativeHoursAgo: (count) => `${count}時間前`,
+      relativeDaysAgo: (count) => `${count}日前`,
+      recoveryRestoredToast: '前回の未保存バックアップデータを復元しました',
+      replacedCountToast: (count) => `${count} 箇所を置換しました`,
+      selectionCopiedToast: '選択範囲をコピーしました',
+      selectionCutToast: '選択範囲を切り取りました',
+      unsavedChangesTooltip: '未保存の変更',
+      symlinkTooltip: 'シンボリックリンク',
+      richPreviewTooltip: 'リッチプレビュー (Markdown / CSV / JSON)',
+      previewLabel: 'プレビュー',
+      noTabsOpen: 'タブが開かれていません',
+      createNewFile: '新規ファイルを作成',
+      contextCut: '切り取り',
+      contextCopy: 'コピー',
+      contextPaste: '貼り付け',
+      contextSelectAll: 'すべて選択',
+      contextRunInTerminal: 'ターミナルで実行',
       recoveryTitle: 'リカバリ検知',
       recoveryMessage: '前回の未保存バックアップデータが見つかりました。復元しますか？',
       restoreBackup: '復元する',
@@ -2308,6 +2486,9 @@ export const translations: Record<Language, Translations> = {
     },
     errorBanner: {
       detected: (command) => `コマンド \`${command}\` でエラーが検出されました`,
+      autoAnalyzing: 'Watchdog 自動分析中...',
+      quickFixTooltip: '1-Click Quick Fix: 修正コマンドを即座に実行',
+      quickFixLabel: '⚡ 1-Click 修正',
       investigateBtn: 'AIで原因を調査 & 修正',
       details: '詳細',
       cause: '原因:',
@@ -2320,6 +2501,9 @@ export const translations: Record<Language, Translations> = {
     },
     statusBar: {
       copyPathTooltip: 'クリックしてパスをコピー',
+      shellIntegrationOffTooltip: 'Shell Integration: Off (設定で無効化中 / クリックで設定)',
+      shellIntegrationAutoTooltip: 'Shell Integration: Auto (セッション待機中)',
+      secretMaskingActiveTooltip: 'リアルタイム機密情報マスク有効 (Secret Masking Active)',
       gitRepoTooltip: 'Git リポジトリ',
       gitModified: '個の変更ファイル',
       gitUntracked: '個の未追跡ファイル',
@@ -2569,6 +2753,32 @@ export const translations: Record<Language, Translations> = {
       teeFlagLabel: 'tee',
       flagOn: 'ON',
       flagOff: 'OFF',
+      presetsLabel: 'プリセット:',
+      presetNames: [
+        'Top 10 IP 集計 (アクセスログ)',
+        '大容量ディスク消費調査',
+        'メモリ消費プロセス上位',
+        'Git コミット著者別ランキング',
+        'JSON 配列の抽出・整形 (jq)',
+      ],
+      stagePlaceholder: "例: grep 'error'",
+      stageCommandAria: (index) => `ステージ ${index} のコマンド`,
+      moveUp: '上へ移動',
+      moveDown: '下へ移動',
+      removeStage: 'ステージを削除',
+      addPipe: 'パイプ (|) を追加',
+      previewLabel: '合成コマンドプレビュー:',
+      emptyPreviewHint: '# コマンドを入力してください',
+      copyCommand: 'コマンドをコピー',
+      copied: 'コピー完了',
+      runInTerminal: 'ターミナルで即時実行',
+    },
+    richPreview: {
+      copy: 'コピー',
+      copied: 'コピー完了',
+      filterPlaceholder: 'テーブル内を絞り込み...',
+      rowCount: (shown, total, cols) => `表示中: ${shown} / 全 ${total} 行 (${cols} 列)`,
+      readFailed: (error) => `(ファイルの読み出しに失敗しました: ${error})`,
     },
   },
 };
