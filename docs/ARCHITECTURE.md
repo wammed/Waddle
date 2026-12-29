@@ -80,7 +80,7 @@ Waddle is built on a hybrid architecture combining a high-performance **Rust bac
 
 ### 2. IPC & Bridge Layer (Tauri v2)
 - **Events & Invocations**:
-  - Asynchronous bidirectional communication via Tauri `invoke` and event emitters (`pty:data:{session_id}`, `pty:exit:{session_id}`).
+  - Asynchronous bidirectional communication via Tauri `invoke` and event emitters (`pty-output-{session_id}`, `pty-exit-{session_id}`).
   - Tauri custom URI scheme (`asset://`) for high-speed local image streaming without Base64 overhead.
 
 ### 3. Native Services Layer (Rust Backend)
@@ -109,7 +109,7 @@ Waddle is built on a hybrid architecture combining a high-performance **Rust bac
 |         |                                      |            |
 |         v                                      v            |
 |  [Child Shell]                           [Tauri IPC]        |
-|  (/bin/bash, etc.)                       pty:data event     |
+|  (/bin/bash, etc.)                       pty-output event   |
 +-------------------------------------------------------------+
 ```
 

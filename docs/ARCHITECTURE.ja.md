@@ -80,7 +80,7 @@ Waddle は、高速・堅牢な **Rust バックエンド** と、最新の **Re
 
 ### 2. IPC & ブリッジ層 (Tauri v2)
 - **イベント & コマンド**:
-  - `invoke` による非同期コマンド呼び出しと、高速イベントストリーム（`pty:data:{session_id}`, `pty:exit:{session_id}`）。
+  - `invoke` による非同期コマンド呼び出しと、高速イベントストリーム（`pty-output-{session_id}`, `pty-exit-{session_id}`）。
   - Tauri カスタム URI スキーム (`asset://`) によるローカル画像ストリーミング。
 
 ### 3. ネイティブサービス層 (Rust バックエンド)
@@ -109,7 +109,7 @@ Waddle は、高速・堅牢な **Rust バックエンド** と、最新の **Re
 |         |                                      |            |
 |         v                                      v            |
 |   [子プロセス]                            [Tauri IPC]       |
-|  (/bin/bash 等)                          pty:data イベント  |
+|  (/bin/bash 等)                          pty-output イベント|
 +-------------------------------------------------------------+
 ```
 
