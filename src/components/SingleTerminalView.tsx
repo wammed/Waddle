@@ -1,4 +1,5 @@
-import React, { useEffect, useRef, useCallback, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useCallback, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { WebLinksAddon } from '@xterm/addon-web-links';
@@ -99,7 +100,24 @@ export const SingleTerminalView: React.FC<SingleTerminalViewProps> = ({
   const kittyManagerRef = useRef<KittyGraphicsManager | null>(null);
 
   const [terminalContextMenu, setTerminalContextMenu] = useState<{ x: number; y: number } | null>(null);
+  const [terminalContextMenuPos, setTerminalContextMenuPos] = useState<{ left: number; top: number } | null>(null);
   const terminalContextMenuRef = useRef<HTMLDivElement>(null);
+
+  useLayoutEffect(() => {
+    if (!terminalContextMenu) {
+      setTerminalContextMenuPos(null);
+      return;
+    }
+    const menu = terminalContextMenuRef.current;
+    if (!menu) return;
+    const margin = 8;
+    const maxLeft = Math.max(margin, window.innerWidth - menu.offsetWidth - margin);
+    const maxTop = Math.max(margin, window.innerHeight - menu.offsetHeight - margin);
+    setTerminalContextMenuPos({
+      left: Math.min(Math.max(margin, terminalContextMenu.x), maxLeft),
+      top: Math.min(Math.max(margin, terminalContextMenu.y), maxTop),
+    });
+  }, [terminalContextMenu]);
 
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
@@ -1182,6 +1200,7 @@ export const SingleTerminalView: React.FC<SingleTerminalViewProps> = ({
           id={`terminal-pane-${pane.id}`}
           onContextMenu={(e) => {
             e.preventDefault();
+            setTerminalContextMenuPos(null);
             setTerminalContextMenu({ x: e.clientX, y: e.clientY });
           }}
           style={{
@@ -1196,67 +1215,70 @@ export const SingleTerminalView: React.FC<SingleTerminalViewProps> = ({
         <TerminalOverlayScrollbar term={terminalInstance} />
 
         {/* Terminal Context Menu */}
-        {terminalContextMenu && (
-          <div
-            ref={terminalContextMenuRef}
-            className="filetree-context-menu"
-            style={{
-              position: 'fixed',
-              left: `${Math.min(terminalContextMenu.x, window.innerWidth - 190)}px`,
-              top: `${Math.min(terminalContextMenu.y, window.innerHeight - 200)}px`,
-              zIndex: 10000,
-            }}
-          >
-            <div className="context-menu-header">
-              Terminal ({pane.title || 'bash'})
-            </div>
-            <button
-              className="context-menu-item"
-              disabled={!termRef.current || !termRef.current.hasSelection()}
-              onClick={() => {
-                handleTerminalCopy();
-                setTerminalContextMenu(null);
+        {terminalContextMenu &&
+          createPortal(
+            <div
+              ref={terminalContextMenuRef}
+              className="filetree-context-menu"
+              style={{
+                position: 'fixed',
+                left: `${terminalContextMenuPos ? terminalContextMenuPos.left : terminalContextMenu.x}px`,
+                top: `${terminalContextMenuPos ? terminalContextMenuPos.top : terminalContextMenu.y}px`,
+                visibility: terminalContextMenuPos ? 'visible' : 'hidden',
+                zIndex: 10000,
               }}
             >
-              <Copy size={13} />
-              <span>Copy</span>
-              <span className="context-menu-shortcut">Ctrl+Shift+C</span>
-            </button>
-            <button
-              className="context-menu-item"
-              onClick={() => {
-                handleTerminalPaste();
-                setTerminalContextMenu(null);
-              }}
-            >
-              <Clipboard size={13} />
-              <span>Paste</span>
-              <span className="context-menu-shortcut">Ctrl+V</span>
-            </button>
-            <div className="context-menu-sep" />
-            <button
-              className="context-menu-item"
-              onClick={() => {
-                handleTerminalSelectAll();
-                setTerminalContextMenu(null);
-              }}
-            >
-              <CheckSquare size={13} />
-              <span>Select All</span>
-              <span className="context-menu-shortcut">Ctrl+Shift+A</span>
-            </button>
-            <button
-              className="context-menu-item"
-              onClick={() => {
-                handleTerminalClear();
-                setTerminalContextMenu(null);
-              }}
-            >
-              <Trash2 size={13} />
-              <span>Clear Terminal</span>
-            </button>
-          </div>
-        )}
+              <div className="context-menu-header">
+                Terminal ({pane.title || 'bash'})
+              </div>
+              <button
+                className="context-menu-item"
+                disabled={!termRef.current || !termRef.current.hasSelection()}
+                onClick={() => {
+                  handleTerminalCopy();
+                  setTerminalContextMenu(null);
+                }}
+              >
+                <Copy size={13} />
+                <span>Copy</span>
+                <span className="context-menu-shortcut">Ctrl+Shift+C</span>
+              </button>
+              <button
+                className="context-menu-item"
+                onClick={() => {
+                  handleTerminalPaste();
+                  setTerminalContextMenu(null);
+                }}
+              >
+                <Clipboard size={13} />
+                <span>Paste</span>
+                <span className="context-menu-shortcut">Ctrl+V</span>
+              </button>
+              <div className="context-menu-sep" />
+              <button
+                className="context-menu-item"
+                onClick={() => {
+                  handleTerminalSelectAll();
+                  setTerminalContextMenu(null);
+                }}
+              >
+                <CheckSquare size={13} />
+                <span>Select All</span>
+                <span className="context-menu-shortcut">Ctrl+Shift+A</span>
+              </button>
+              <button
+                className="context-menu-item"
+                onClick={() => {
+                  handleTerminalClear();
+                  setTerminalContextMenu(null);
+                }}
+              >
+                <Trash2 size={13} />
+                <span>Clear Terminal</span>
+              </button>
+            </div>,
+            document.body
+          )}
       </div>
     </div>
   );
